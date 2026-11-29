@@ -115,6 +115,14 @@ def build_parser():
                       help="retention refresh interval in hours (spec section 9: 24 h; 0 turns it off)")
     wear.add_argument("--prefix-reads", choices=("per_request", "once"), default="per_request",
                       help="a shared prefix is read once per sharing request per step, or once per step")
+    wear.add_argument("--prefix-mode", choices=("group", "block"), default="group",
+                      help="prefix cache management: group (whole-group control, default) or block (hash-chain LRU)")
+    wear.add_argument("--prefix-block-tokens", type=int, default=512,
+                      help="block prefix cache granularity in tokens (16..512, default 512)")
+    wear.add_argument("--retain-kv", choices=("none", "prompt", "all"), default="all",
+                      help="finished request KV retention: all (default), prompt (prompt only), or none")
+    wear.add_argument("--prefix-scope", choices=("stack", "global"), default="stack",
+                      help="multi-stack shared prefix placement: stack (per-stack copy, default) or global (single copy)")
     device = parser.add_argument_group("device (defaults from hbf/configs/parameters.json and the OCP spec)")
     device.add_argument("--topology", default="ocp",
                         help="device topology preset (default ocp; also ocp-16x64, ocp-16x32, ocp-8ch)")
@@ -127,6 +135,8 @@ def build_parser():
                         help="multi-stack placement: none (single-stack share, default), per_request, or striped")
     device.add_argument("--stack-assign", choices=("least_loaded", "hash"), default="least_loaded",
                         help="stack assignment for --stack-policy per_request: least_loaded or hash")
+    device.add_argument("--stack-hash-key", choices=("session", "prefix", "request"), default="session",
+                        help="hash key for --stack-assign hash: session (default, fallback request), prefix, or request")
     device.add_argument("--ucie-grade", type=int, choices=(1, 2, 3),
                         help="optional per-stack UCIe speed grade (1/2/3) link cap")
     device.add_argument("--shared-link-gb-s", type=float,
@@ -173,6 +183,14 @@ def build_parser():
                      help="pre-open free segments in idle time (takes non-replay erases off M5 interference)")
     sim.add_argument("--separate-prefix", action="store_true",
                      help="place shared prefixes on their own write frontier per partition (hot/cold separation)")
+    sim.add_argument("--lifetime-bucket", choices=("none", "start_time", "output_len"), default="none",
+                     help="lifetime-bucketed write frontiers (HBFlex §5.4): none, start_time, or output_len")
+    sim.add_argument("--lifetime-bucket-count", type=int, default=4,
+                     help="start_time frontier ring count (default 4)")
+    sim.add_argument("--lifetime-bucket-window-s", type=float, default=10.0,
+                     help="start_time frontier window duration in seconds (default 10)")
+    sim.add_argument("--lifetime-bucket-bounds", default="64,256,1024",
+                     help="output_len comma-separated token thresholds between buckets (default 64,256,1024)")
     sim.add_argument("--block-tokens", type=int,
                      help="vllm_pool: tokens per vLLM block (default: lcm of HBF tensors' tokens per page)")
     sim.add_argument("--free-order", default="fresh",
@@ -181,6 +199,12 @@ def build_parser():
                      help="vllm_pool: freed block-id reuse order (fifo default, or lifo)")
     sim.add_argument("--low-watermark", type=int,
                      help="free segments per partition kept by reclaim (default 2 + one maximal request)")
+    sim.add_argument("--admission-cap", action="store_true",
+                     help="queue admissions exceeding (capacity - low_watermark reserve); forced reclaim preserves reserve")
+    sim.add_argument("--evict-watermark", type=float,
+                     help="occupancy fraction in (0, 1) to start evicting idle entries without compaction (e.g. 0.90)")
+    sim.add_argument("--compact-watermark", type=float,
+                     help="occupancy fraction in (0, 1) to start active-page compaction (e.g. 0.95)")
     sim.add_argument("--report-s", type=float, default=60.0, help="timeseries interval, simulated s (default 60)")
     sim.add_argument("--quantum-s", type=float, default=1.0, help="longest quantum in seconds (default 1)")
     sim.add_argument("--rd-slack", type=float, default=.01,
@@ -269,6 +293,11 @@ def configure(args):
         raise ValueError("--read-share must be in (0, 1]")
     if args.partition != "none" and args.alloc not in ("packed", "dedicated", "hbm_decode"):
         raise ValueError("--partition applies to packed, dedicated and hbm_decode")
+    if args.stack_policy != "none" and args.stacks > 1 and args.alloc in ("layer_major", "vllm_pool"):
+        raise ValueError(
+            f"--stack-policy {args.stack_policy} with --stacks {args.stacks} does not support "
+            f"--alloc {args.alloc}; use packed, dedicated, or hbm_decode"
+        )
     if args.m5 == "suspend" and args.suspend_ns is None:
         raise ValueError("--m5 suspend needs --suspend-ns (OCP v0.7.0 has no suspend; the value is product specific)")
     val_ctx = _calib_context(workloads[0], args.calib_context)
@@ -309,9 +338,14 @@ def configure(args):
             "requests_format": args.requests_format, "pages_per_block": ppbs, "x_values": xs, "pe_limits": limits,
             "hot": args.rd_hot, "read_share": args.read_share,
             "retention_s": args.retention_h * 3600 if args.retention_h else 0.0,
-            "prefix_reads": args.prefix_reads, "capacity_gib": args.capacity_gib, "stacks": args.stacks,
+            "prefix_reads": args.prefix_reads,
+            "prefix_mode": args.prefix_mode,
+            "prefix_block_tokens": args.prefix_block_tokens,
+            "retain_kv": args.retain_kv,
+            "prefix_scope": args.prefix_scope,
+            "capacity_gib": args.capacity_gib, "stacks": args.stacks,
             "stack_policy": None if args.stack_policy == "none" else args.stack_policy,
-            "stack_assign": args.stack_assign,
+            "stack_assign": args.stack_assign, "stack_hash_key": args.stack_hash_key,
             "ucie_grade": args.ucie_grade, "shared_link_gb_s": args.shared_link_gb_s,
             "read_ns": args.read_ns or params["read_ns"], "device_flags": device_flags,
             "t_prog": args.program_ns or params["program_ns"], "t_bers": args.erase_ns or params["erase_ns"],
@@ -321,9 +355,18 @@ def configure(args):
             "analytic": args.analytic, "hours": args.hours, "warmup_h": args.warmup_h, "wear": args.wear,
             "refresh": args.refresh, "refresh_idle": args.refresh_idle, "reclaim": args.reclaim,
             "victim": args.victim, "prefill": args.prefill, "pre_open": args.pre_open,
-            "separate_prefix": args.separate_prefix, "block_tokens": args.block_tokens,
+            "separate_prefix": args.separate_prefix,
+            "lifetime_bucket": args.lifetime_bucket,
+            "lifetime_bucket_count": args.lifetime_bucket_count,
+            "lifetime_bucket_window_s": args.lifetime_bucket_window_s,
+            "lifetime_bucket_bounds": tuple(_list(args.lifetime_bucket_bounds, int, "lifetime-bucket-bounds")),
+            "block_tokens": args.block_tokens,
             "free_order": args.free_order, "vllm_reuse": args.vllm_reuse,
-            "low_watermark": args.low_watermark, "report_s": args.report_s, "quantum_s": args.quantum_s,
+            "low_watermark": args.low_watermark,
+            "admission_cap": args.admission_cap,
+            "evict_watermark": args.evict_watermark,
+            "compact_watermark": args.compact_watermark,
+            "report_s": args.report_s, "quantum_s": args.quantum_s,
             "rd_slack": args.rd_slack, "slots": args.slots, "align": args.align, "stagger": not args.no_stagger}
 
 
@@ -460,17 +503,31 @@ def _simulation_run(directory, config):
             device = _device_for(config, ppb)
             options = SimOptions(
                 policy=config["policy"], x=x, hot=config["hot"], share=share, retention_s=config["retention_s"],
-                prefix_reads=config["prefix_reads"], hours=config["hours"], warmup_h=config["warmup_h"],
+                prefix_reads=config["prefix_reads"],
+                prefix_mode=config.get("prefix_mode", "group"),
+                prefix_block_tokens=config.get("prefix_block_tokens", 512),
+                retain_kv=config.get("retain_kv", "all"),
+                prefix_scope=config.get("prefix_scope", "stack"),
+                hours=config["hours"], warmup_h=config["warmup_h"],
                 quantum_s=config["quantum_s"], report_s=config["report_s"], rd_slack=config["rd_slack"],
                 wear=config["wear"], refresh=config["refresh"], refresh_idle=config["refresh_idle"],
                 reclaim=config["reclaim"], victim=config.get("victim", "greedy"),
                 prefill=config.get("prefill", "disaggregated"), pre_open=config.get("pre_open", False),
                 separate_prefix=config.get("separate_prefix", False),
+                lifetime_bucket=config.get("lifetime_bucket", "none"),
+                lifetime_bucket_count=config.get("lifetime_bucket_count", 4),
+                lifetime_bucket_window_s=config.get("lifetime_bucket_window_s", 10.0),
+                lifetime_bucket_bounds=tuple(config.get("lifetime_bucket_bounds", (64, 256, 1024))),
                 block_tokens=config.get("block_tokens"), free_order=config.get("free_order", "fresh"),
                 vllm_reuse=config.get("vllm_reuse", "fifo"),
-                low_watermark=config["low_watermark"], align=config["align"],
+                low_watermark=config["low_watermark"],
+                admission_cap=config.get("admission_cap", False),
+                evict_watermark=config.get("evict_watermark"),
+                compact_watermark=config.get("compact_watermark"),
+                align=config["align"],
                 slots=config["slots"], stagger=config["stagger"], stacks=config["stacks"],
                 stack_policy=stack_policy, stack_assign=config.get("stack_assign", "least_loaded"),
+                stack_hash_key=config.get("stack_hash_key", "session"),
                 m5=config["m5"],
                 t_prog=config["t_prog"], t_bers=config["t_bers"], suspend_ns=config["suspend_ns"],
                 block_unit=config["block_unit"], pe_limits=tuple(config["pe_limits"]))

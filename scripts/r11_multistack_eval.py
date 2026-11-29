@@ -8,9 +8,11 @@ stack load imbalance, fraction of running requests affected by write-read interf
 Uses the first 3,600 requests of Mooncake ``conversation_trace.jsonl`` (1,182 s, 3.05 req/s).
 Primary comparison runs at 0.5x arrival rate (1.52 req/s, below the saturation knee for all
 N in {2, 4, 8}) with quantum_s=0.05 s so individual write/flush waves resolve per stack.
-For conversation hashing, single-turn requests that only share the generic 512-token system prompt
-(prefix_id=0, 48.7% of traffic) are given distinct conversation keys so they do not collapse onto
-a single stack; a naive prefix-bucket hash contrast is also reported at N=4.
+All placement strategies run on the exact same unmodified Mooncake workload: ``import_mooncake_jsonl``
+passes conversation ``session_id`` and shared ``prefix_id`` separately, so ``stack_hash_key='session'``
+hashes multi-turn conversations by session ID and single-turn requests by request ID while retaining
+their 512-token shared system prompt (``prefix_id=0``); ``stack_hash_key='prefix'`` is also reported
+at N=4 as a contrast showing wear imbalance from hashing on the universal system prompt.
 """
 from __future__ import annotations
 
@@ -47,20 +49,10 @@ def ensure_mooncake() -> Path:
     return MOONCAKE_JSONL
 
 
-def scale_records(recs, rate_scale: float, *, split_sysprompt_zero: bool = False):
-    """Scale arrival timestamps by ``1 / rate_scale``; optionally give single-turn prefix 0 unique IDs."""
+def scale_records(recs, rate_scale: float):
+    """Scale arrival timestamps by ``1 / rate_scale`` without modifying prefix or session metadata."""
     t0 = recs[0].arrival_s
-    out = []
-    next_id = max((r.prefix_id for r in recs if r.prefix_id is not None), default=0) + 1
-    for r in recs:
-        arr = (r.arrival_s - t0) / rate_scale
-        if split_sysprompt_zero and r.prefix_id == 0:
-            # Keep exact prompt_tokens, but give single-turn requests distinct conversation keys.
-            out.append(replace(r, arrival_s=arr, prefix_id=next_id, prefix_tokens=0))
-            next_id += 1
-        else:
-            out.append(replace(r, arrival_s=arr))
-    return out
+    return [replace(r, arrival_s=(r.arrival_s - t0) / rate_scale) for r in recs]
 
 
 def run_case(
@@ -73,6 +65,7 @@ def run_case(
     stacks: int,
     stack_policy: str,
     stack_assign: str,
+    stack_hash_key: str = "session",
     x: float,
     ucie_grade: int | None = 2,
     shared_link_gb_s: float | None = None,
@@ -92,6 +85,7 @@ def run_case(
         m5="gaps", block_unit="die",
         slots=64 * stacks, stacks=stacks,
         stack_policy=stack_policy, stack_assign=stack_assign,
+        stack_hash_key=stack_hash_key,
     )
     sim = simulate(geo, clock, workload, dev, opts, model=model, gpu=gpu)
     r = sim.result
@@ -101,6 +95,7 @@ def run_case(
         "stacks": stacks,
         "stack_policy": stack_policy,
         "stack_assign": stack_assign if stack_policy == "per_request" else "-",
+        "stack_hash_key": stack_hash_key if (stack_policy == "per_request" and stack_assign == "hash") else "-",
         "x": f"{x:.0e}",
         "ucie_grade": ucie_grade if ucie_grade is not None else "",
         "shared_link_gb_s": shared_link_gb_s if shared_link_gb_s is not None else "",
@@ -129,13 +124,9 @@ def main() -> int:
     path = ensure_mooncake()
     raw_recs = load_requests(path, fmt="mooncake", prefix_mode="conversation", max_requests=MAX_REQUESTS)
 
-    # Primary unsaturated workload (0.5x rate = 1.52 req/s): all N in {2, 4, 8} stay below the knee.
+    # Primary unsaturated workload (0.5x rate = 1.52 req/s): identical workload across all placement modes.
     w_unsat = workload_from_requests(
         scale_records(raw_recs, 0.5), name="mooncake_0.5x", retain_s=RETAIN_S, loop=True, max_batch=512,
-    )
-    w_unsat_conv = workload_from_requests(
-        scale_records(raw_recs, 0.5, split_sysprompt_zero=True),
-        name="mooncake_0.5x_conv", retain_s=RETAIN_S, loop=True, max_batch=512,
     )
     # Full 1.0x rate (3.05 req/s) for N=4 / N=8 high-load & daisy-chain shared-link contrast.
     w_full = workload_from_requests(
@@ -147,21 +138,22 @@ def main() -> int:
     geo, _ = geometry_for(model, "bf16")
 
     rows = []
-    # 1. Primary below-knee sweep: N = 2 / 4 / 8, X = 1e6 and 1e5, 3 placement modes.
+    # 1. Primary below-knee sweep: N = 2 / 4 / 8, X = 1e6 and 1e5, 3 placement modes on identical workload.
     for x in (1e6, 1e5):
         for n in (2, 4, 8):
-            for pol, assign, wl, tag in (
-                ("striped", "least_loaded", w_unsat, "striped"),
-                ("per_request", "least_loaded", w_unsat, "per_req_least"),
-                ("per_request", "hash", w_unsat_conv, "per_req_conv_hash"),
+            for pol, assign, hkey, tag in (
+                ("striped", "least_loaded", "session", "striped"),
+                ("per_request", "least_loaded", "session", "per_req_least"),
+                ("per_request", "hash", "session", "per_req_session_hash"),
             ):
                 row = run_case(
-                    wl, model, gpu, geo, regime="0.5x_unsat",
-                    stacks=n, stack_policy=pol, stack_assign=assign, x=x, label=f"0.5x_N{n}_{tag}",
+                    w_unsat, model, gpu, geo, regime="0.5x_unsat",
+                    stacks=n, stack_policy=pol, stack_assign=assign, stack_hash_key=hkey,
+                    x=x, label=f"0.5x_N{n}_{tag}",
                 )
                 rows.append(row)
                 print(
-                    f"[{row['regime']:10s}] X={row['x']} N={n} {tag:17s} | "
+                    f"[{row['regime']:10s}] X={row['x']} N={n} {tag:20s} | "
                     f"B={row['mean_batch']:5.1f} | TPOT P50/P90/P99={row['tpot_p50_ms']:5.1f}/{row['tpot_p90_ms']:5.1f}/{row['tpot_p99_ms']:5.1f} ms | "
                     f"imb={row['stack_imbalance_mean']:.2f}/{row['stack_imbalance_p90']:.2f} | "
                     f"m5_aff(all/wr)={row['m5_affected_req_frac']:.2f}/{row['m5_affected_when_writing']:.2f} | "
@@ -170,20 +162,20 @@ def main() -> int:
                 )
 
     # 2. Diagnostic contrasts:
-    # (a) Naive prefix-root hash (where 48.7% single-turn prefix_id=0 pile onto 1 stack) at N=4.
-    for label, wl, n, pol, assign, shared in (
-        ("0.5x_N4_naive_prefix0_hash", w_unsat, 4, "per_request", "hash", None),
-        ("1.0x_N4_striped", w_full, 4, "striped", "least_loaded", None),
-        ("1.0x_N4_per_req_least", w_full, 4, "per_request", "least_loaded", None),
-        ("1.0x_N8_striped", w_full, 8, "striped", "least_loaded", None),
-        ("1.0x_N8_per_req_least", w_full, 8, "per_request", "least_loaded", None),
-        ("1.0x_N8_striped_shared1536", w_full, 8, "striped", "least_loaded", 1536.0),
-        ("0.5x_N8_striped_shared1536", w_unsat, 8, "striped", "least_loaded", 1536.0),
+    # (a) Prefix-ID hash (where 48.7% single-turn prefix_id=0 pile onto 1 stack) at N=4, same workload.
+    for label, wl, n, pol, assign, hkey, shared in (
+        ("0.5x_N4_prefix_hash", w_unsat, 4, "per_request", "hash", "prefix", None),
+        ("1.0x_N4_striped", w_full, 4, "striped", "least_loaded", "session", None),
+        ("1.0x_N4_per_req_least", w_full, 4, "per_request", "least_loaded", "session", None),
+        ("1.0x_N8_striped", w_full, 8, "striped", "least_loaded", "session", None),
+        ("1.0x_N8_per_req_least", w_full, 8, "per_request", "least_loaded", "session", None),
+        ("1.0x_N8_striped_shared1536", w_full, 8, "striped", "least_loaded", "session", 1536.0),
+        ("0.5x_N8_striped_shared1536", w_unsat, 8, "striped", "least_loaded", "session", 1536.0),
     ):
         reg = "diag_1.0x" if label.startswith("1.0x") else "diag_0.5x"
         row = run_case(
             wl, model, gpu, geo, regime=reg,
-            stacks=n, stack_policy=pol, stack_assign=assign, x=1e6,
+            stacks=n, stack_policy=pol, stack_assign=assign, stack_hash_key=hkey, x=1e6,
             shared_link_gb_s=shared, label=label,
         )
         rows.append(row)

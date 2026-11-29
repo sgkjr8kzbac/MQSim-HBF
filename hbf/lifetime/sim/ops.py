@@ -1,4 +1,5 @@
 """Request admission/completion, waves, refresh, relocation, and reclaim for Simulator."""
+import hashlib
 import math
 
 import numpy as np
@@ -8,6 +9,44 @@ from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESS
 
 
 class _OpsMixin:
+    def _req_block_chain(self, req, pre_tokens, start):
+        """Return ordered ``[(chain_hash, tok_lo, tok_hi), ...]`` for block-level prefix caching (R12.4)."""
+        bt = self.opt.prefix_block_tokens
+        max_blocks = start // bt
+        if max_blocks <= 0:
+            return []
+        raw_hashes = getattr(req, "prefix_hashes", ())
+        if raw_hashes:
+            src_bt = int(getattr(req, "prefix_hash_block_tokens", 512) or 512)
+            if src_bt == bt:
+                seq = list(raw_hashes[:max_blocks])
+            elif src_bt > bt and src_bt % bt == 0:
+                sub = src_bt // bt
+                seq = [(h, j) for h in raw_hashes for j in range(sub)][:max_blocks]
+            elif src_bt < bt and bt % src_bt == 0:
+                grp = bt // src_bt
+                n_grp = min(max_blocks, len(raw_hashes) // grp)
+                seq = [raw_hashes[k * grp:(k + 1) * grp] for k in range(n_grp)]
+            else:
+                n_blk = min(max_blocks, (len(raw_hashes) * src_bt) // bt)
+                seq = [(raw_hashes[min((k * bt) // src_bt, len(raw_hashes) - 1)], k) for k in range(n_blk)]
+        elif req.prefix >= 0 and pre_tokens >= bt:
+            n_blk = min(max_blocks, pre_tokens // bt)
+            seq = [("g", req.prefix, k) for k in range(n_blk)]
+        else:
+            return []
+        chain = []
+        parent = b""
+        for k, h in enumerate(seq):
+            tok_lo = k * bt
+            tok_hi = (k + 1) * bt
+            if tok_hi > start:
+                break
+            cur = hashlib.blake2b(parent + f"|{h}".encode("utf-8"), digest_size=16).digest()
+            chain.append((cur, tok_lo, tok_hi))
+            parent = cur
+        return chain
+
     def _admit(self, req):
         """Start a request: prefix and session entries, prefill writes. False when space is short."""
         w = self.workload
@@ -24,7 +63,96 @@ class _OpsMixin:
         else:
             part = self._partition()
             st = 0
-        pre_key = (st, req.prefix) if (self.multi_stack and not self.striped_stacks) else req.prefix
+        per_stack_prefix = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "stack"
+        cross_global = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
+
+        use_block_prefix = self.opt.prefix_mode == "block" and sess < 0
+        req_bucket, req_epoch = self._bucket_for(req, is_prefix=False)
+        pre_bucket, pre_epoch = self._bucket_for(req, is_prefix=True)
+
+        if use_block_prefix:
+            chain = self._req_block_chain(req, pre_tokens, start)
+            hit_entries = []
+            for chash, _, _ in chain:
+                bkey = (st, chash) if per_stack_prefix else chash
+                be = self.block_prefix_entry.get(bkey, -1)
+                if be < 0:
+                    break
+                hit_entries.append(be)
+            hit_n = len(hit_entries)
+            miss_chain = chain[hit_n:]
+            hit_tokens = hit_n * self.opt.prefix_block_tokens
+            chain_tokens = len(chain) * self.opt.prefix_block_tokens
+            miss_pages = [self._written(lo, hi) for _, lo, hi in miss_chain]
+            pre_need = float(sum(miss_pages))
+            have = chain_tokens
+            own = min(self._written(have, start), self.pages(start)) if have > 0 else self._written(0, start)
+            need = own + (self._written(start, end) if self.writes_decode else 0.0)
+            if not self.opt.separate_prefix:
+                need += pre_need
+                pre_need = 0.0
+            vllm_need = 0
+            if self.vllm is not None:
+                bt = self.block_tokens
+                v_hi = self._vllm_tokens(end if self.writes_decode else start)
+                vllm_need += max(0, v_hi // bt - self._vllm_tokens(hit_tokens) // bt)
+                vllm_need += self._vllm_outstanding()
+            keep = list(hit_entries)
+            self.protected.update(keep)
+            try:
+                if not self._space(part, need, pre_need, bucket=req_bucket,
+                                   req_epoch=req_epoch, pre_bucket=pre_bucket) or not self._vllm_ensure(vllm_need):
+                    return False
+            finally:
+                self.protected.difference_update(keep)
+            for be in hit_entries:
+                self._read_once(be)
+                self.e_state[be], self.e_ttl[be], self.e_last_used[be] = ACTIVE, math.inf, self.t
+                self.e_readers[be] += 1
+                self.n["prefix_blocks_hit"] += 1
+                if cross_global and (int(self.e_part[be]) // self.intra_parts) != st:
+                    self.n["cross_stack_read_pages"] += float(self.e_pages[be])
+            new_entries = []
+            for offset_k, ((chash, lo, hi), bp) in enumerate(zip(miss_chain, miss_pages)):
+                be = self._new_entry(PREFIX, part, hi - lo, bucket=pre_bucket, epoch=pre_epoch)
+                self.e_depth[be] = hit_n + offset_k
+                bkey = (st, chash) if per_stack_prefix else chash
+                self.block_prefix_entry[bkey] = be
+                self.e_key[be] = ("block_prefix", bkey)
+                if bp > EPS:
+                    self._write(be, bp, "prefill", align=(offset_k == 0 and hit_n == 0))
+                    self.n["prefix_write_pages"] += bp
+                self._vllm_write(be, lo, hi)
+                self.e_state[be], self.e_ttl[be], self.e_last_used[be] = ACTIVE, math.inf, self.t
+                self.e_readers[be] = 1.0
+                self.n["prefix_blocks_miss"] += 1
+                new_entries.append(be)
+            e = self._new_entry(PRIVATE, part, 0, bucket=req_bucket, epoch=req_epoch)
+            self.e_state[e], self.e_readers[e], self.e_ttl[e] = ACTIVE, 1.0, math.inf
+            self.e_tokens[e], self.e_stored[e] = start - chain_tokens, start
+            if own > EPS:
+                self._write(e, own, "prefill", align=True)
+            self._vllm_write(e, have, start)
+            if self.opt.prefill == "colocated":
+                prefill_toks = start - hit_tokens
+                if prefill_toks > 0:
+                    pf_scale = 1 if self.opt.stack_policy is not None else self.opt.stacks
+                    dt = pf_scale * prefill_toks / resolve_prefill_tok_s(
+                        self.model, self.gpu, hit_tokens + start, prefill_rate=self.opt.prefill_rate)
+                    self.prefill_dt += dt
+                    self.acc["prefill_s"] += dt
+            slot = self.free_slots.pop()
+            self.sl_on[slot], self.sl_req[slot] = True, req
+            self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, -1, part
+            self.sl_prefix_blocks[slot] = hit_entries + new_entries
+            self.sl_prompt_pages[slot] = own
+            self.sl_ctx[slot], self.sl_end[slot], self.sl_gen[slot], self.sl_staged[slot] = start, end, 0, 0.0
+            self.sl_dead[slot] = 0.0
+            self.n_running += 1
+            self.n["admitted"] += 1
+            return True
+
+        pre_key = (st, req.prefix) if per_stack_prefix else req.prefix
         pre = self.prefix_entry.get(pre_key, -1) if req.prefix >= 0 else -1
         new_prefix = req.prefix >= 0 and pre < 0
         # A session's history is on HBF up to e_stored (under hbm_decode the last call's output is not:
@@ -47,19 +175,24 @@ class _OpsMixin:
         keep = [e for e in (sess, pre) if e >= 0]
         self.protected.update(keep)  # a forced reclaim must not evict what this request reuses
         try:
-            if not self._space(part, need, pre_need) or not self._vllm_ensure(vllm_need):
+            if not self._space(part, need, pre_need, bucket=req_bucket,
+                               req_epoch=req_epoch, pre_bucket=pre_bucket) or not self._vllm_ensure(vllm_need):
                 return False
         finally:
             self.protected.difference_update(keep)
         if req.prefix >= 0:
             if pre >= 0:
                 self._read_once(pre)
+                if cross_global and (int(self.e_part[pre]) // self.intra_parts) != st:
+                    self.n["cross_stack_read_pages"] += float(self.e_pages[pre])
             else:
-                pre = self._new_entry(PREFIX, part, pre_tokens)
+                pre = self._new_entry(PREFIX, part, pre_tokens, bucket=pre_bucket, epoch=pre_epoch)
                 self.prefix_entry[pre_key], self.e_key[pre] = pre, ("prefix", pre_key)
-                self._write(pre, self.pages(pre_tokens), "prefill", align=True)
+                pre_pages = self.pages(pre_tokens)
+                self._write(pre, pre_pages, "prefill", align=True)
+                self.n["prefix_write_pages"] += pre_pages
                 self._vllm_write(pre, 0, pre_tokens)
-            self.e_state[pre], self.e_ttl[pre] = ACTIVE, math.inf
+            self.e_state[pre], self.e_ttl[pre], self.e_last_used[pre] = ACTIVE, math.inf, self.t
             self.e_readers[pre] += 1
         if sess >= 0:
             e = sess
@@ -69,7 +202,8 @@ class _OpsMixin:
                 if dead_sess > EPS:
                     self._retire_dead(e, dead_sess)
         else:
-            e = self._new_entry(SESSION if req.session >= 0 else PRIVATE, part, 0)
+            e = self._new_entry(SESSION if req.session >= 0 else PRIVATE, part, 0,
+                                bucket=req_bucket, epoch=req_epoch)
             if req.session >= 0:
                 self.session_entry[req.session], self.e_key[e] = e, ("session", req.session)
                 self.n["recompute_tokens"] += req.history  # an evicted history is recomputed
@@ -89,6 +223,8 @@ class _OpsMixin:
         slot = self.free_slots.pop()
         self.sl_on[slot], self.sl_req[slot] = True, req
         self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, pre, part
+        self.sl_prefix_blocks[slot] = []
+        self.sl_prompt_pages[slot] = own
         self.sl_ctx[slot], self.sl_end[slot], self.sl_gen[slot], self.sl_staged[slot] = start, end, 0, 0.0
         self.sl_dead[slot] = 0.0
         self.n_running += 1
@@ -97,6 +233,8 @@ class _OpsMixin:
 
     def _complete(self, slot):
         req, e, pre = self.sl_req[slot], int(self.sl_entry[slot]), int(self.sl_prefix[slot])
+        pre_blks = self.sl_prefix_blocks[slot]
+        prompt_pages = float(self.sl_prompt_pages[slot])
         self._entry_reads(e)
         if self.sl_staged[slot] > EPS:  # the request's last staged full pages (a partial row)
             self._write(e, float(self.sl_staged[slot]), "decode")
@@ -107,6 +245,8 @@ class _OpsMixin:
             self.e_stored[e] = self.sl_end[slot]
             self.e_tokens[e] = self.sl_end[slot] - ((req.prefix_tokens or self.workload.prefix_tokens) if pre >= 0 else 0)
         self.sl_on[slot], self.sl_req[slot], self.sl_staged[slot], self.sl_dead[slot] = False, None, 0.0, 0.0
+        self.sl_prefix_blocks[slot] = []
+        self.sl_prompt_pages[slot] = 0.0
         self.free_slots.append(slot)
         self.n_running -= 1
         self.n["completed"] += 1
@@ -114,20 +254,38 @@ class _OpsMixin:
         if pre >= 0:
             self.e_readers[pre] -= 1
             if self.e_readers[pre] <= 0:
-                if w.retain_s > 0:
+                if w.retain_s > 0 and self.opt.retain_kv != "none":
                     self._idle(pre, self.t + w.retain_s)
                 else:
                     self._kill(pre)
+        for be in pre_blks:
+            if self.e_state[be] == 0:
+                continue
+            self._entry_reads(be)
+            self.e_readers[be] -= 1
+            if self.e_readers[be] <= 0:
+                if w.retain_s > 0 and self.opt.retain_kv != "none":
+                    self._idle(be, self.t + w.retain_s)
+                else:
+                    self._kill(be)
         if req.session >= 0 and not req.last:
             self._idle(e, math.inf)
-        elif req.retain_s > 0:
-            self._idle(e, self.t + req.retain_s)
-        else:
+        elif self.opt.retain_kv == "none" or req.retain_s <= 0:
             self._kill(e)
+        elif self.opt.retain_kv == "prompt":
+            drop_p = float(self.e_pages[e]) - prompt_pages
+            if drop_p > EPS:
+                self._retire_newest(e, drop_p)
+            if self.e_pages[e] > EPS:
+                self._idle(e, self.t + req.retain_s)
+            else:
+                self._kill(e)
+        else:
+            self._idle(e, self.t + req.retain_s)
         self.stream.call_done(req, self.t)
 
     def _idle(self, e, ttl):
-        self.e_state[e], self.e_readers[e], self.e_ttl[e] = IDLE, 0.0, ttl
+        self.e_state[e], self.e_readers[e], self.e_ttl[e], self.e_last_used[e] = IDLE, 0.0, ttl, self.t
         self.part_ver[self.e_part[e]] += 1
 
     def _kill(self, e, evicted=False):
@@ -148,7 +306,12 @@ class _OpsMixin:
             self.vllm_dirty = True
         key = self.e_key.pop(e, None)
         if key is not None:
-            table = self.prefix_entry if key[0] == "prefix" else self.session_entry
+            if key[0] == "prefix":
+                table = self.prefix_entry
+            elif key[0] == "block_prefix":
+                table = self.block_prefix_entry
+            else:
+                table = self.session_entry
             if table.get(key[1]) == e:
                 del table[key[1]]
         del self.e_rows[e]
@@ -323,13 +486,21 @@ class _OpsMixin:
             keep = (self.e_state[e] == ACTIVE) & v
             if self.protected:
                 keep |= np.isin(e, list(self.protected)) & v
-        if self.opt.separate_prefix:
-            is_pre = self.e_kind[e] == PREFIX
-            copy_main = np.bincount(self.c_s[:n][keep & ~is_pre], self.c_n[:n][keep & ~is_pre], self.S)
-            copy_pre = np.bincount(self.c_s[:n][keep & is_pre], self.c_n[:n][keep & is_pre], self.S)
-            copy = copy_main + copy_pre
+        multi_front = self.opt.separate_prefix or self.n_buckets > 1
+        if multi_front:
+            is_pre = (self.e_kind[e] == PREFIX) if self.opt.separate_prefix else np.zeros(n, dtype=bool)
+            copy_pre = (np.bincount(self.c_s[:n][keep & is_pre], self.c_n[:n][keep & is_pre], self.S)
+                        if self.opt.separate_prefix else np.zeros(self.S))
+            copy_buckets = []
+            eb = self.e_bucket[e]
+            for b in range(self.n_buckets):
+                mask_b = keep & ~is_pre & (eb == b)
+                copy_buckets.append(np.bincount(self.c_s[:n][mask_b], self.c_n[:n][mask_b], self.S))
+            copy = copy_pre.copy()
+            for cb in copy_buckets:
+                copy += cb
         else:
-            copy_main = copy_pre = None
+            copy_buckets = copy_pre = None
             copy = np.bincount(self.c_s[:n][keep], self.c_n[:n][keep], self.S)
         owner_idle = np.zeros(self.S, dtype=bool)
         owned = self.owner >= 0
@@ -338,10 +509,11 @@ class _OpsMixin:
             if self.protected:
                 owner_idle[owned] &= ~np.isin(self.owner[owned], list(self.protected))
             copy[owner_idle] = 0.0
-            if self.opt.separate_prefix:
-                copy_main[owner_idle] = 0.0
+            if multi_front:
                 copy_pre[owner_idle] = 0.0
-        return [copy, owner_idle, None, copy_main, copy_pre]
+                for cb in copy_buckets:
+                    cb[owner_idle] = 0.0
+        return [copy, owner_idle, None, copy_buckets, copy_pre]
 
     def _oldest_times(self, state):
         if state[2] is None:
@@ -356,7 +528,7 @@ class _OpsMixin:
         """Reclaim victim of ``part``: fewest pages to copy (greedy) or highest (1 - u) * age / (1 + u)."""
         if state is None:
             state = self._victim_state()
-        copy, owner_idle, _, copy_main, copy_pre = state
+        copy, owner_idle, _, copy_buckets, copy_pre = state
         sl = slice(part, self.S, self.parts)
         cand = (~self.busy[sl] & ~self.is_free[sl] & (self.live[sl] > EPS)
                 & (((self.state[sl] == FULL) & (self.owner[sl] == -1)) | owner_idle[sl]))
@@ -364,13 +536,17 @@ class _OpsMixin:
         if not len(local):
             return -1
         index = part + local * self.parts
-        if self.opt.separate_prefix:
-            rem_main = self._frontier_rem(part, prefix=False)
-            rem_pre = self._frontier_rem(part, prefix=True)
-            cm, cp = copy_main[index], copy_pre[index]
-            segs_main = np.where(cm > EPS, np.maximum(0, np.ceil((cm - rem_main) / self.P - 1e-9)), 0)
-            segs_pre = np.where(cp > EPS, np.maximum(0, np.ceil((cp - rem_pre) / self.P - 1e-9)), 0)
-            fits = (copy[index] < self.P - EPS) & (segs_main + segs_pre <= self.free_count[part])
+        if copy_buckets is not None:
+            segs_need = np.zeros(len(index), dtype=float)
+            for b, cb in enumerate(copy_buckets):
+                rem_b = self._frontier_rem(part, prefix=False, bucket=b)
+                cm = cb[index]
+                segs_need += np.where(cm > EPS, np.maximum(0, np.ceil((cm - rem_b) / self.P - 1e-9)), 0)
+            if self.opt.separate_prefix:
+                rem_pre = self._frontier_rem(part, prefix=True)
+                cp = copy_pre[index]
+                segs_need += np.where(cp > EPS, np.maximum(0, np.ceil((cp - rem_pre) / self.P - 1e-9)), 0)
+            fits = (copy[index] < self.P - EPS) & (segs_need <= self.free_count[part])
             index = index[fits]
             if not len(index):
                 return -1
@@ -408,13 +584,46 @@ class _OpsMixin:
             least = least[np.argsort(oldest[least], kind="stable")]
         return int(least[0])
 
-    def _reclaim(self, part, force=False, target=None, state=None):
-        """Free segments of ``part``: while fewer than the low watermark, or (forced) until ``target`` holds.
+    def _evict_idle(self, part, *, target_free=None, target_occ=None, target_live=None):
+        """Logically evict oldest (LRU) idle entries in ``part`` without copying active pages.
+        Returns True if any idle entry was evicted."""
+        idle_mask = self.e_state == IDLE
+        if not idle_mask.any():
+            return False
+        if self.striped_stacks:
+            lp = part % self.intra_parts
+            cands = [e for e in np.flatnonzero(idle_mask & ((self.e_part % self.intra_parts) == lp)).tolist()
+                     if e not in self.protected]
+        else:
+            cands = [e for e in np.flatnonzero(idle_mask & (self.e_part == part)).tolist()
+                     if e not in self.protected]
+        if not cands:
+            return False
+        cands.sort(key=lambda e: (float(self.e_last_used[e]), -int(self.e_depth[e]), e))
+        evicted = False
+        max_live = (target_occ * self.part_segs * self.P) if target_occ is not None else None
+        for e in cands:
+            done_free = target_free is None or self.free_count[part] >= target_free
+            done_occ = max_live is None or self.part_live[part] <= max_live + EPS
+            done_live = target_live is None or self.part_live[part] <= target_live + EPS
+            if target_occ is not None and target_free is not None:
+                if done_free and done_occ:
+                    break
+            elif done_free and done_occ and done_live:
+                break
+            if self.e_state[e] == IDLE:
+                self._kill(e, evicted=True)
+                evicted = True
+        return evicted
+
+    def _reclaim(self, part, force=False, target=None, state=None, target_free=None):
+        """Free segments of ``part``: while fewer than ``target_free`` (default ``low_wm``), or (forced) until ``target`` holds.
         Returns True if any segment was reclaimed."""
         if self.guard:
             return False
         if not force and not self.protected and self.reclaim_blocked[part] == self.part_ver[part]:
             return False
+        goal = self.low_wm if target_free is None else target_free
         self.guard = True
         changed = False
         try:
@@ -422,7 +631,7 @@ class _OpsMixin:
                 if force:
                     if target is not None and (target() if callable(target) else self._room(part) >= target):
                         break
-                elif self.free_count[part] >= self.low_wm:
+                elif self.free_count[part] >= goal:
                     break
                 victim = self._victim(part, state)
                 if victim < 0:

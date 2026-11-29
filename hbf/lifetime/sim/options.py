@@ -10,6 +10,11 @@ REFRESH = ("auto", "relocate", "replay")
 VICTIMS = ("greedy", "cost_benefit")
 STACK_POLICIES = (None, "per_request", "striped")
 STACK_ASSIGNMENTS = ("least_loaded", "hash")
+STACK_HASH_KEYS = ("session", "prefix", "request")
+LIFETIME_BUCKETS = ("none", "start_time", "output_len")
+PREFIX_CACHE_MODES = ("group", "block")
+RETAIN_KV_MODES = ("none", "prompt", "all")
+PREFIX_SCOPES = ("stack", "global")
 CAUSE = {cause: index for index, cause in enumerate(CAUSES)}
 EPS = 1e-6
 OPEN, FULL = 1, 2  # segment states (0: never written)
@@ -30,6 +35,10 @@ class SimOptions:
     share: float = 1.0  # pages sensed per stored page per decode step
     retention_s: float = 86400.0  # 0: retention refresh off
     prefix_reads: str = "per_request"
+    prefix_mode: str = "group"  # group (whole-group control) | block (hash-chain LRU block prefix cache)
+    prefix_block_tokens: int = 512  # block prefix cache granularity in tokens (16..512, Mooncake default 512)
+    retain_kv: str = "all"  # finished request KV retention: none | prompt | all (default all)
+    prefix_scope: str = "stack"  # multi-stack shared prefix placement: stack (per-stack copy) | global (single copy, cross-stack read)
     hours: float = 24.0
     warmup_h: float = 1.0
     quantum_s: float = 1.0
@@ -44,13 +53,21 @@ class SimOptions:
     prefill_rate: float | None = None  # optional explicit prefill tok/s (core, no GPU required)
     pre_open: bool = False  # pre-open free segments in idle time (takes non-replay erases off M5)
     separate_prefix: bool = False  # keep shared prefixes on their own write frontier per partition
+    lifetime_bucket: str = "none"  # none | start_time | output_len (HBFlex §5.4 bucketed frontiers)
+    lifetime_bucket_count: int = 4  # start_time: active time-window frontier ring size
+    lifetime_bucket_window_s: float = 10.0  # start_time: admission window per frontier epoch (seconds)
+    lifetime_bucket_bounds: tuple = (64, 256, 1024)  # output_len: upper token boundaries between buckets
     low_watermark: int | None = None  # free segments per partition kept by reclaim (default 2 + one request)
+    admission_cap: bool = False  # if True, queue admissions exceeding (capacity - low_wm reserve); forced reclaim never eats reserve
+    evict_watermark: float | None = None  # optional occupancy fraction in (0, 1) to start evicting idle entries (e.g. 0.90)
+    compact_watermark: float | None = None  # optional occupancy fraction in (0, 1) to start active-page compaction (e.g. 0.95)
     align: str = "row"  # packed: a new entry starts on a row
     slots: int | None = None  # running requests at most (layer_major: slots per wave)
     stagger: bool = True
     stacks: int = 1  # single-stack share count (stack_policy=None) or explicit N stacks simulated together
     stack_policy: str | None = None  # None (single-stack share) | per_request | striped
     stack_assign: str = "least_loaded"  # per_request: least_loaded | hash
+    stack_hash_key: str = "session"  # per_request hash key: session (fallback request) | prefix | request
     m5: str = "gaps"
     t_prog: float = 100000.0
     t_bers: float = 1000000.0
@@ -74,6 +91,14 @@ class SimOptions:
             raise ValueError("prefill must be disaggregated or colocated")
         if self.prefix_reads not in ("per_request", "once") or self.align not in ("row", "none"):
             raise ValueError("prefix_reads is per_request or once; align is row or none")
+        if self.prefix_mode not in PREFIX_CACHE_MODES:
+            raise ValueError(f"prefix_mode must be one of {PREFIX_CACHE_MODES}")
+        if type(self.prefix_block_tokens) is not int or not (16 <= self.prefix_block_tokens <= 512):
+            raise ValueError("prefix_block_tokens must be an integer in [16, 512]")
+        if self.retain_kv not in RETAIN_KV_MODES:
+            raise ValueError(f"retain_kv must be one of {RETAIN_KV_MODES}")
+        if self.prefix_scope not in PREFIX_SCOPES:
+            raise ValueError(f"prefix_scope must be one of {PREFIX_SCOPES}")
         if self.m5 not in M5_MODES + ("off",):
             raise ValueError(f"m5 must be one of {', '.join(M5_MODES + ('off',))}")
         if self.m5 == "suspend" and self.suspend_ns is None:
@@ -86,6 +111,13 @@ class SimOptions:
             raise ValueError("retention_s must be >= 0 and rd_slack in [0, 1)")
         if self.low_watermark is not None and self.low_watermark < 1:
             raise ValueError("low_watermark must be at least 1 segment")
+        if self.evict_watermark is not None and not (0.0 < self.evict_watermark < 1.0):
+            raise ValueError("evict_watermark must be in (0, 1)")
+        if self.compact_watermark is not None and not (0.0 < self.compact_watermark < 1.0):
+            raise ValueError("compact_watermark must be in (0, 1)")
+        if (self.evict_watermark is not None and self.compact_watermark is not None
+                and self.evict_watermark > self.compact_watermark):
+            raise ValueError("evict_watermark must be <= compact_watermark")
         if self.slots is not None and self.slots < 1:
             raise ValueError("slots must be positive")
         if self.policy == "layer_major" and self.refresh == "relocate":
@@ -107,3 +139,20 @@ class SimOptions:
             raise ValueError(f"stack_policy must be one of {STACK_POLICIES}")
         if self.stack_assign not in STACK_ASSIGNMENTS:
             raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")
+        if self.stack_hash_key not in STACK_HASH_KEYS:
+            raise ValueError(f"stack_hash_key must be one of {STACK_HASH_KEYS}")
+        if self.lifetime_bucket not in LIFETIME_BUCKETS:
+            raise ValueError(f"lifetime_bucket must be one of {LIFETIME_BUCKETS}")
+        if type(self.lifetime_bucket_count) is not int or self.lifetime_bucket_count < 2:
+            raise ValueError("lifetime_bucket_count must be an integer >= 2")
+        if self.lifetime_bucket_window_s <= 0:
+            raise ValueError("lifetime_bucket_window_s must be positive")
+        if self.lifetime_bucket == "output_len":
+            bounds = tuple(self.lifetime_bucket_bounds)
+            if not bounds or any(type(b) is not int or b < 1 for b in bounds) or list(bounds) != sorted(set(bounds)):
+                raise ValueError("lifetime_bucket_bounds must be strictly increasing positive integers")
+        if self.stack_policy is not None and self.stacks > 1 and self.policy in ("layer_major", "vllm_pool"):
+            raise ValueError(
+                f"Multi-stack simulation (stacks={self.stacks}, stack_policy={self.stack_policy!r}) "
+                f"does not support policy={self.policy!r}; use packed, dedicated, or hbm_decode"
+            )

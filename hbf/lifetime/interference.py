@@ -47,6 +47,7 @@ import numpy as np
 
 MODES = ("fifo", "gaps", "suspend", "random", "correlated")
 BLOCK_UNITS = ("die", "bank")
+WRITE_MODELS = ("average", "arrival")
 from ..device.config import PARAMETERS
 
 
@@ -190,8 +191,18 @@ def _eval_unit(mode, gaps, programs, erases, burst, wave, t_prog, t_bers, suspen
     return total, extra, max(worst, total), k, m, overflow
 
 
-def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, banks_per_die=16, block_unit="die"):
+def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, banks_per_die=16, block_unit="die",
+                 *, write_model="average"):
     """Extra read time per decode step caused by programs and erases (see the module docstring).
+
+    ``write_model`` selects how prefill writes are distributed across steps:
+    * ``"average"`` (default): smooth steady-state average ``programs`` per step.
+    * ``"arrival"``: arrival-process two-state model splitting ``prefill_programs`` (subset of
+      ``programs``) onto active prefill transfer steps of duty cycle ``prefill_duty`` in ``(0, 1]``
+      (rate ``prefill_programs / prefill_duty`` while active, 0 while idle), alongside steady
+      background ``programs - prefill_programs``. By convexity of ``gaps`` overflow, bursty
+      arrivals (``prefill_duty < 1``) yield ``extra_step_ns >= average``; when ``prefill_duty == 1``
+      or ``prefill_programs == 0`` it equals ``"average"``.
 
     Returns a dict: ``extra_step_ns``, ``extra_layer_ns`` (list, one per layer), ``max_step_extra_ns``
     (a step that carries whole operations plus any unspread burst; an approximate p99), companion
@@ -201,6 +212,8 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
     """
     if mode not in MODES:
         raise ValueError(f"mode must be one of {', '.join(MODES)}")
+    if write_model not in WRITE_MODELS:
+        raise ValueError(f"write_model must be one of {', '.join(WRITE_MODELS)}")
     if t_prog < 0 or t_bers < 0:
         raise ValueError("t_prog and t_bers must be non-negative")
     step = dict(step_inputs)
@@ -212,6 +225,46 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
     if programs < 0 or erases < 0 or burst < 0:
         raise ValueError("programs, erases and burst_programs must be non-negative")
     step_ns = step.get("step_ns")
+
+    if write_model == "arrival":
+        pf_prog = min(programs, max(0.0, float(step.get("prefill_programs", programs) or 0.0)))
+        duty = step.get("prefill_duty")
+        if duty is None:
+            pf_dur = float(step.get("prefill_dur_s", 0.0) or 0.0)
+            arr_rate = float(step.get("arrival_rate", 0.0) or 0.0)
+            duty = min(1.0, pf_dur * arr_rate) if (pf_dur > 0 and arr_rate > 0) else 1.0
+        else:
+            duty = float(duty)
+        if not (0.0 < duty <= 1.0):
+            raise ValueError("prefill_duty must be in (0, 1]")
+        if pf_prog > 0.0 and duty < 1.0 - 1e-12:
+            bg = max(0.0, programs - pf_prog)
+            active_prog = bg + pf_prog / duty
+
+            def _eval_arrival(unit_name):
+                a = _eval_unit(mode, gaps, active_prog, erases, burst, wave, t_prog, t_bers,
+                               suspend_ns, step_ns, dies, banks_per_die, unit_name)
+                b = _eval_unit(mode, gaps, bg, erases, burst, wave, t_prog, t_bers,
+                               suspend_ns, step_ns, dies, banks_per_die, unit_name)
+                tot = duty * a[0] + (1.0 - duty) * b[0]
+                ext = duty * a[1] + (1.0 - duty) * b[1]
+                worst = max(a[2], b[2])
+                k_avg = duty * a[3] + (1.0 - duty) * b[3]
+                m_avg = duty * a[4] + (1.0 - duty) * b[4]
+                ovf = duty * a[5] + (1.0 - duty) * b[5]
+                return tot, ext, worst, k_avg, m_avg, ovf
+
+            die_res = _eval_arrival("die")
+            bank_res = _eval_arrival("bank")
+            total, extra, max_extra, k, m, overflow = die_res if block_unit == "die" else bank_res
+            return {"extra_step_ns": total, "extra_layer_ns": [float(value) for value in extra],
+                    "max_step_extra_ns": max_extra,
+                    "extra_step_die_ns": die_res[0], "max_step_extra_die_ns": die_res[2],
+                    "extra_step_bank_ns": bank_res[0], "max_step_extra_bank_ns": bank_res[2],
+                    "program_ops": k, "erase_ops": m,
+                    "busy_ns": k * t_prog + m * t_bers, "idle_ns": float(gaps.sum()), "overflow_ns": overflow,
+                    "write_model": "arrival", "prefill_duty": duty}
+
     die_res = _eval_unit(mode, gaps, programs, erases, burst, wave, t_prog, t_bers, suspend_ns, step_ns,
                          dies, banks_per_die, "die")
     bank_res = _eval_unit(mode, gaps, programs, erases, burst, wave, t_prog, t_bers, suspend_ns, step_ns,
@@ -223,6 +276,75 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
             "extra_step_bank_ns": bank_res[0], "max_step_extra_bank_ns": bank_res[2],
             "program_ops": k, "erase_ops": m,
             "busy_ns": k * t_prog + m * t_bers, "idle_ns": float(gaps.sum()), "overflow_ns": overflow}
+
+
+def interference_arrival_process(prefill_events, duration_s, step_s, step_inputs, mode, t_prog, t_bers,
+                                 suspend_ns=None, dies=64, banks_per_die=16, block_unit="die",
+                                 *, bg_programs_per_step=0.0, erases_per_step=0.0):
+    """Evaluate exact step-by-step arrival-process M5 interference vs steady-state average control.
+
+    ``prefill_events`` is an iterable of ``(start_s, end_s, pages)`` intervals (as emitted by
+    ``timeline.build_timeline(..., prefill_mode='colocated'|'disaggregated')``). Pages of each
+    interval are distributed uniformly across the steps overlapping ``[start_s, end_s)`` and
+    clipped to the observation window. The average-rate control uses the same observed pages.
+    """
+    if not (math.isfinite(duration_s) and math.isfinite(step_s) and duration_s > 0 and step_s > 0):
+        raise ValueError("duration_s and step_s must be finite and positive")
+    if not all(math.isfinite(value) and value >= 0 for value in (bg_programs_per_step, erases_per_step)):
+        raise ValueError("background programs and erases must be finite and non-negative")
+    n_steps = max(1, math.ceil(math.nextafter(duration_s / step_s, -math.inf)))
+    prefill_per_step = np.zeros(n_steps)
+    for start_s, end_s, pages in prefill_events:
+        if not all(math.isfinite(value) for value in (start_s, end_s, pages)) or end_s < start_s or pages < 0:
+            raise ValueError("prefill events require finite times in order and non-negative pages")
+        if start_s == end_s:
+            if 0.0 <= start_s < duration_s:
+                idx = min(n_steps - 1, math.floor(start_s / step_s))
+                prefill_per_step[idx] += pages
+            continue
+        start, end = max(0.0, start_s), min(duration_s, end_s)
+        if start >= end or pages == 0:
+            continue
+        lo_i = math.floor(start / step_s)
+        hi_i = min(n_steps - 1, math.floor(math.nextafter(end / step_s, -math.inf)))
+        for i in range(lo_i, hi_i + 1):
+            a = max(start, i * step_s)
+            b = min(end, (i + 1) * step_s)
+            if b > a:
+                prefill_per_step[i] += pages * ((b - a) / (end_s - start_s))
+    per_step = prefill_per_step + bg_programs_per_step
+    load = {"step_ns": step_s * 1e9} | dict(step_inputs) | {"erases": erases_per_step}
+    extras, extras_die, extras_bank = [], [], []
+    max_ex = max_die = max_bank = 0.0
+    for p_step in per_step.tolist():
+        inp = load | {"programs": p_step}
+        r = interference(inp, mode, t_prog, t_bers, suspend_ns, dies, banks_per_die, block_unit)
+        extras.append(r["extra_step_ns"])
+        extras_die.append(r["extra_step_die_ns"])
+        extras_bank.append(r["extra_step_bank_ns"])
+        max_ex = max(max_ex, r["max_step_extra_ns"])
+        max_die = max(max_die, r["max_step_extra_die_ns"])
+        max_bank = max(max_bank, r["max_step_extra_bank_ns"])
+    avg_inp = load | {"programs": float(per_step.mean())}
+    avg_res = interference(avg_inp, mode, t_prog, t_bers, suspend_ns, dies, banks_per_die, block_unit)
+    return {
+        "steps": n_steps,
+        "extra_step_ns": float(np.mean(extras)),
+        "p90_step_extra_ns": float(np.percentile(extras, 90)),
+        "p99_step_extra_ns": float(np.percentile(extras, 99)),
+        "max_step_extra_ns": max_ex,
+        "extra_step_die_ns": float(np.mean(extras_die)),
+        "max_step_extra_die_ns": max_die,
+        "extra_step_bank_ns": float(np.mean(extras_bank)),
+        "max_step_extra_bank_ns": max_bank,
+        "average_extra_step_ns": avg_res["extra_step_ns"],
+        "average_extra_step_die_ns": avg_res["extra_step_die_ns"],
+        "average_extra_step_bank_ns": avg_res["extra_step_bank_ns"],
+        "active_step_frac": float(np.count_nonzero(prefill_per_step > 1e-12)) / n_steps,
+        "prefill_programs_total": float(prefill_per_step.sum()),
+        "mean_programs_per_step": float(per_step.mean()),
+        "peak_programs_per_step": float(per_step.max()),
+    }
 
 
 def hbf_gaps(h, pre, attn, post, overlap="serial", staged=False, tail_ns=0.0):

@@ -297,6 +297,9 @@ class Request:
     last: bool = True  # the session's last call (standalone requests: True)
     retain_s: float = 0.0  # idle lifetime of the request's KV after it completes
     prefix_tokens: int = 0  # per-request shared prefix length (0 -> use workload.prefix_tokens)
+    session_id: int = -1  # optional conversation/session routing id (distinct from chained agentic session)
+    prefix_hashes: tuple = ()  # optional block-level hash sequence for block prefix caching (R12.4)
+    prefix_hash_block_tokens: int = 512  # token granularity of each element in prefix_hashes
 
 
 class Stream:
@@ -352,6 +355,7 @@ class Stream:
         w = self.workload
         offset = cycle * self._script_loop_s
         for item in self._script_items:
+            raw_hashes = item.get("prefix_hashes", ())
             self._push(Request(
                 self._id(),
                 float(item.get("arrival", 0.0)) + offset,
@@ -360,6 +364,9 @@ class Stream:
                 prefix=int(item.get("prefix", -1)),
                 retain_s=float(item.get("retain_s", w.retain_s)),
                 prefix_tokens=int(item.get("prefix_tokens", 0)),
+                session_id=int(item.get("session_id", -1)),
+                prefix_hashes=tuple(raw_hashes) if raw_hashes else (),
+                prefix_hash_block_tokens=int(item.get("prefix_hash_block_tokens", 512)),
             ))
 
     def _fill_script(self, until):
@@ -462,7 +469,7 @@ def scripted(requests, **overrides):
 # ---- Unified request-level trace schema & public dataset importers (R7) ----------------------
 
 REQUEST_CSV_REQUIRED = ("arrival_s", "prompt_tokens", "output_tokens")
-REQUEST_CSV_OPTIONAL = ("prefix_id", "prefix_tokens")
+REQUEST_CSV_OPTIONAL = ("prefix_id", "prefix_tokens", "session_id")
 REQUEST_CSV_ALLOWED = set(REQUEST_CSV_REQUIRED + REQUEST_CSV_OPTIONAL)
 PREFIX_MODES = ("conversation", "longest", "none")
 
@@ -471,15 +478,19 @@ PREFIX_MODES = ("conversation", "longest", "none")
 class RequestRecord:
     """One request in the unified request-level trace format.
 
-    Canonical CSV columns are ``arrival_s,prompt_tokens,output_tokens[,prefix_id]``.
-    An optional fifth column ``prefix_tokens`` stores per-group shared-prefix length in tokens
-    (populated automatically when importing block-hash traces such as Mooncake).
+    Canonical CSV columns are ``arrival_s,prompt_tokens,output_tokens[,prefix_id[,prefix_tokens[,session_id]]]``.
+    ``prefix_tokens`` stores per-group shared-prefix length in tokens and ``session_id`` stores an
+    optional conversation/session routing ID distinct from shared ``prefix_id`` (so single-turn
+    requests sharing a universal system prompt keep ``prefix_id`` while leaving ``session_id=None``).
     """
     arrival_s: float
     prompt_tokens: int
     output_tokens: int
     prefix_id: int | None = None
     prefix_tokens: int | None = None
+    session_id: int | None = None
+    prefix_hashes: tuple = ()
+    prefix_hash_block_tokens: int = 512
 
     def __post_init__(self):
         if not math.isfinite(self.arrival_s) or self.arrival_s < 0:
@@ -495,6 +506,8 @@ class RequestRecord:
                 raise ValueError(
                     f"prefix_tokens must be in [0, prompt_tokens={self.prompt_tokens}], got {self.prefix_tokens!r}"
                 )
+        if self.session_id is not None and (type(self.session_id) is not int or self.session_id < 0):
+            raise ValueError(f"session_id must be None or a non-negative int, got {self.session_id!r}")
 
 
 def read_requests_csv(path):
@@ -517,6 +530,7 @@ def read_requests_csv(path):
             raise ValueError("Request trace CSV has 'prefix_tokens' without 'prefix_id'")
         has_pid = "prefix_id" in names
         has_ptok = "prefix_tokens" in names
+        has_sid = "session_id" in names
         for idx, row in enumerate(reader, start=2):
             if None in row or any(row.get(col) in (None, "") for col in REQUEST_CSV_REQUIRED):
                 raise ValueError(f"Invalid request trace CSV row {idx} in {path}: {row}")
@@ -534,6 +548,11 @@ def read_requests_csv(path):
                     prefix_tokens = None
                 else:
                     prefix_tokens = int(ptok_raw)
+                sid_raw = row["session_id"].strip() if has_sid and row.get("session_id") is not None else ""
+                if sid_raw in ("", "-1"):
+                    session_id = None
+                else:
+                    session_id = int(sid_raw)
             except ValueError as err:
                 raise ValueError(f"Cannot parse row {idx} in {path}: {err}") from None
             if prefix_id is None:
@@ -544,6 +563,7 @@ def read_requests_csv(path):
                 output_tokens=output_tokens,
                 prefix_id=prefix_id,
                 prefix_tokens=prefix_tokens,
+                session_id=session_id,
             ))
     if not records:
         raise ValueError(f"Request trace CSV contains no requests: {path}")
@@ -552,8 +572,8 @@ def read_requests_csv(path):
     return records
 
 
-def write_requests_csv(path, records, *, include_prefix=None, include_prefix_tokens=None):
-    """Write ``RequestRecord`` sequence to unified CSV ``arrival_s,prompt_tokens,output_tokens[,prefix_id[,prefix_tokens]]``."""
+def write_requests_csv(path, records, *, include_prefix=None, include_prefix_tokens=None, include_session=None):
+    """Write ``RequestRecord`` sequence to unified CSV ``arrival_s,prompt_tokens,output_tokens[,prefix_id[,prefix_tokens[,session_id]]]``."""
     path = Path(path)
     records = list(records)
     if not records:
@@ -564,11 +584,15 @@ def write_requests_csv(path, records, *, include_prefix=None, include_prefix_tok
         include_prefix = include_prefix_tokens or any(r.prefix_id is not None for r in records)
     if include_prefix_tokens and not include_prefix:
         include_prefix = True
+    if include_session is None:
+        include_session = any(r.session_id is not None for r in records)
     header = list(REQUEST_CSV_REQUIRED)
     if include_prefix:
         header.append("prefix_id")
     if include_prefix_tokens:
         header.append("prefix_tokens")
+    if include_session:
+        header.append("session_id")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
@@ -579,6 +603,8 @@ def write_requests_csv(path, records, *, include_prefix=None, include_prefix_tok
                 row.append("" if rec.prefix_id is None else rec.prefix_id)
             if include_prefix_tokens:
                 row.append("" if rec.prefix_tokens is None else rec.prefix_tokens)
+            if include_session:
+                row.append("" if rec.session_id is None else rec.session_id)
             writer.writerow(row)
     return path
 
@@ -653,13 +679,22 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
     n = len(raw)
 
     keys = [None] * n
+    session_keys = [None] * n
     if prefix_mode != "none":
         prefix_counts = Counter()
         for _, _, _, hashes in raw:
             for k in range(1, len(hashes) + 1):
                 prefix_counts[hashes[:k]] += 1
         for i, (_, _, _, hashes) in enumerate(raw):
-            if not hashes or prefix_counts[(hashes[0],)] < min_prefix_count:
+            if not hashes:
+                continue
+            # Separate conversation session ID from universal root system-prompt blocks shared by all n requests.
+            u = 0
+            while u < len(hashes) and n > 1 and prefix_counts[hashes[:u + 1]] == n:
+                u += 1
+            if u < len(hashes) and prefix_counts[hashes[:u + 1]] >= min_prefix_count:
+                session_keys[i] = hashes[:u + 1]
+            if prefix_counts[(hashes[0],)] < min_prefix_count:
                 continue
             if prefix_mode == "longest":
                 for k in range(len(hashes), 0, -1):
@@ -688,17 +723,29 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
             key_to_id[key] = len(key_to_id)
             key_to_ptok[key] = min(min(group_prompts[key]), len(key) * block_tokens)
 
+    session_key_to_id = {}
+    for skey in session_keys:
+        if skey is not None and skey not in session_key_to_id:
+            session_key_to_id[skey] = len(session_key_to_id)
+
     records = []
-    for i, (rel_s, prompt, output, _) in enumerate(raw):
+    for i, (rel_s, prompt, output, hashes) in enumerate(raw):
         key = keys[i]
         pid = key_to_id[key] if key is not None else None
         ptok = key_to_ptok[key] if key is not None else None
+        skey = session_keys[i]
+        sid = session_key_to_id[skey] if skey is not None else None
+        max_blocks = prompt // block_tokens
+        trimmed_hashes = hashes[:max_blocks] if (prefix_mode != "none" and hashes and max_blocks > 0) else ()
         records.append(RequestRecord(
             arrival_s=max(0.0, rel_s - base_s),
             prompt_tokens=prompt,
             output_tokens=output,
             prefix_id=pid,
             prefix_tokens=ptok,
+            session_id=sid,
+            prefix_hashes=trimmed_hashes,
+            prefix_hash_block_tokens=block_tokens,
         ))
     return records
 
@@ -826,6 +873,11 @@ def workload_from_requests(records, *, name="requests", prefix_tokens=None, reta
         if pid >= 0:
             item["prefix"] = int(pid)
             item["prefix_tokens"] = int(pt)
+        if rec.session_id is not None:
+            item["session_id"] = int(rec.session_id)
+        if rec.prefix_hashes:
+            item["prefix_hashes"] = tuple(rec.prefix_hashes)
+            item["prefix_hash_block_tokens"] = int(rec.prefix_hash_block_tokens)
         script.append(item)
         uncached_inputs.append(own_in)
         outputs.append(rec.output_tokens)

@@ -79,14 +79,22 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.part_pec = np.zeros(self.parts)  # sum of segment PECs per partition (tie-break for new entries)
         self.part_ver = np.zeros(self.parts, dtype=np.int64)
         self.reclaim_blocked = np.full(self.parts, -1, dtype=np.int64)
-        self.frontier = [-1] * self.parts
+        if o.lifetime_bucket == "output_len":
+            self.n_buckets = len(o.lifetime_bucket_bounds) + 1
+        elif o.lifetime_bucket == "start_time":
+            self.n_buckets = int(o.lifetime_bucket_count)
+        else:
+            self.n_buckets = 1
+        self.bucket_frontiers = [[-1] * self.parts for _ in range(self.n_buckets)]
+        self.bucket_epoch = [[-1] * self.parts for _ in range(self.n_buckets)]
+        self.frontier = self.bucket_frontiers[0]
         self.prefix_frontier = [-1] * self.parts
         # entries
         self.e_cap = 0
         self.free_entries = []
         self._grow_entries(256)
         self.e_rows, self.e_owned, self.e_key, self.e_ids, self.e_dsegs = {}, {}, {}, {}, {}
-        self.prefix_entry, self.session_entry = {}, {}
+        self.prefix_entry, self.block_prefix_entry, self.session_entry = {}, {}, {}
         self.protected = set()
         # occupancy rows
         self.c_e = np.zeros(4096, dtype=np.int64)
@@ -102,6 +110,8 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.sl_req = [None] * cap
         self.sl_entry = np.full(cap, -1, dtype=np.int64)
         self.sl_prefix = np.full(cap, -1, dtype=np.int64)
+        self.sl_prefix_blocks = [[] for _ in range(cap)]
+        self.sl_prompt_pages = np.zeros(cap)
         self.sl_ctx = np.zeros(cap, dtype=np.int64)
         self.sl_end = np.zeros(cap, dtype=np.int64)
         self.sl_gen = np.zeros(cap, dtype=np.int64)
@@ -150,7 +160,9 @@ class Simulator(_StorageMixin, _OpsMixin):
                                   "m5_die_s", "m5_bank_s", "m5_affected_s", "m5_active_s",
                                   "stranded_s", "prefill_s"), 0.0)
         self.n = dict.fromkeys(("completed", "admitted", "refresh_rd", "refresh_ret", "compaction", "evicted_pages",
-                                "recompute_tokens", "stalls", "reclaims", "waves", "quanta", "dead_pages"), 0.0)
+                                "recompute_tokens", "stalls", "reclaims", "waves", "quanta", "dead_pages",
+                                "prefix_write_pages", "cross_stack_read_pages",
+                                "prefix_blocks_hit", "prefix_blocks_miss"), 0.0)
         self.prefill_dt = 0.0
         self.guard = False
         self.pending_reads = False
@@ -168,8 +180,15 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.warm = None
         self.timeseries = []
         max_req_p = self._max_request_pages() / (self.n_stacks if self.striped_stacks else 1)
+        part_segs = S // self.parts
+        self.part_segs = part_segs
         self.low_wm = o.low_watermark or min(2 + math.ceil(max_req_p / self.P - 1e-9),
-                                             max(1, S // self.parts // 2))
+                                             max(1, part_segs // 2))
+        self.evict_free_wm = (max(1, math.ceil((1.0 - o.evict_watermark) * part_segs - 1e-9))
+                              if o.evict_watermark is not None else None)
+        self.compact_free_wm = (max(1, math.ceil((1.0 - o.compact_watermark) * part_segs - 1e-9))
+                                if o.compact_watermark is not None else self.low_wm)
+        self.peak_live_pages = 0.0
         self.wall_s = 0.0
 
     # ---- helpers ---------------------------------------------------------------------------
@@ -254,13 +273,42 @@ class Simulator(_StorageMixin, _OpsMixin):
             for idx, slot in enumerate(on.tolist()):
                 self._vllm_write(int(self.sl_entry[slot]), int(ctx0[idx]), int(ctx1[idx]))
         np.add.at(self.e_steps, self.sl_entry[on], k)
+        cross_global = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
         pre = self.sl_prefix[on]
-        pre = pre[pre >= 0]
-        if len(pre):
+        pre_mask = pre >= 0
+        if pre_mask.any():
+            pre_valid = pre[pre_mask]
             if self.opt.prefix_reads == "per_request":
-                np.add.at(self.e_steps, pre, k)
+                np.add.at(self.e_steps, pre_valid, k)
             else:
-                self.e_steps[np.unique(pre)] += k
+                self.e_steps[np.unique(pre_valid)] += k
+            if cross_global:
+                seen_cs = set()
+                for slot in on[pre_mask].tolist():
+                    pe = int(self.sl_prefix[slot])
+                    req_st = int(self.sl_part[slot]) // self.intra_parts
+                    pre_st = int(self.e_part[pe]) // self.intra_parts
+                    if req_st != pre_st:
+                        if self.opt.prefix_reads == "per_request" or (pe, req_st) not in seen_cs:
+                            seen_cs.add((pe, req_st))
+                            self.n["cross_stack_read_pages"] += k * float(self.e_pages[pe])
+        if self.opt.prefix_mode == "block":
+            seen_blk = set()
+            seen_cs = set()
+            for slot in on.tolist():
+                blks = self.sl_prefix_blocks[slot]
+                if not blks:
+                    continue
+                req_st = int(self.sl_part[slot]) // self.intra_parts if cross_global else 0
+                for be in blks:
+                    if self.opt.prefix_reads == "per_request" or be not in seen_blk:
+                        seen_blk.add(be)
+                        self.e_steps[be] += k
+                    if cross_global:
+                        pre_st = int(self.e_part[be]) // self.intra_parts
+                        if req_st != pre_st and (self.opt.prefix_reads == "per_request" or (be, req_st) not in seen_cs):
+                            seen_cs.add((be, req_st))
+                            self.n["cross_stack_read_pages"] += k * float(self.e_pages[be])
         self.pending_reads = True
         self.sl_ctx[on] = ctx1
         self.sl_gen[on] += k
@@ -359,15 +407,20 @@ class Simulator(_StorageMixin, _OpsMixin):
                 if self.live[s] > EPS:
                     self._refresh(s, "refresh_ret")
         if o.policy != "layer_major":
+            if self.evict_free_wm is not None:
+                for part in range(self.parts):
+                    occ = self.part_live[part] / (self.part_segs * self.P)
+                    if self.free_count[part] < self.evict_free_wm or occ > o.evict_watermark + 1e-12:
+                        self._evict_idle(part, target_free=self.evict_free_wm, target_occ=o.evict_watermark)
             need = [part for part in range(self.parts)
-                    if self.free_count[part] < self.low_wm and self.reclaim_blocked[part] != self.part_ver[part]]
+                    if self.free_count[part] < self.compact_free_wm and self.reclaim_blocked[part] != self.part_ver[part]]
             if need:
                 state = self._victim_state()
                 for part in need:
-                    if self.free_count[part] < self.low_wm:
+                    if self.free_count[part] < self.compact_free_wm:
                         if state is None:
                             state = self._victim_state()
-                        if self._reclaim(part, state=state):
+                        if self._reclaim(part, state=state, target_free=self.compact_free_wm):
                             state = None
 
     def _m5(self, step, steps):
@@ -443,6 +496,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         pages = float(self.sl_staged[on].sum()) + len(on) * self.geo.partial_pages()
         held = float(self.sl_gen[on].sum()) * self.geo.hbf_token_bytes if self.hbm_out else 0.0
         self.staging_peak = max(self.staging_peak, pages * self.dev.page_bytes + held)
+        self.peak_live_pages = max(self.peak_live_pages, float(self.live.sum()))
 
     def run(self):
         """Simulate ``hours``; returns the summary row (rates over the time after the warm-up)."""
@@ -600,6 +654,13 @@ class Simulator(_StorageMixin, _OpsMixin):
         row["legal"] = o.policy != "vllm_pool"
         row["stack_policy"] = o.stack_policy or "single"
         row["stack_assign"] = o.stack_assign
+        row["prefix_mode"] = o.prefix_mode
+        row["prefix_scope"] = o.prefix_scope
+        row["retain_kv"] = o.retain_kv
+        row["prefix_write_gb"] = n["prefix_write_pages"] * page / 1e9
+        row["cross_stack_read_gb"] = n["cross_stack_read_pages"] * page / 1e9
+        row["prefix_blocks_hit"] = int(n["prefix_blocks_hit"])
+        row["prefix_blocks_miss"] = int(n["prefix_blocks_miss"])
         row["tpot_p50_ms"] = _weighted_pct(self.tpot_samples, 50)
         row["tpot_p90_ms"] = _weighted_pct(self.tpot_samples, 90)
         row["tpot_p99_ms"] = _weighted_pct(self.tpot_samples, 99)
@@ -619,7 +680,9 @@ class Simulator(_StorageMixin, _OpsMixin):
                 "refresh_events_rd": int(n["refresh_rd"]), "refresh_events_ret": int(n["refresh_ret"]),
                 "compaction_events": int(n["compaction"]), "waves": int(n["waves"]),
                 "segment_erases": int((self.seg_erases - w0["seg_erases"]).sum()),
-                "free_segments_min": self.free_min, "evicted_gb": n["evicted_pages"] * page / 1e9,
+                "free_segments_min": self.free_min,
+                "peak_resident_gib": self.peak_live_pages * page / GIB,
+                "evicted_gb": n["evicted_pages"] * page / 1e9,
                 "recompute_tokens": n["recompute_tokens"], "stalls": int(n["stalls"]),
                 "stranded_frac": acc["stranded_s"] / span if self.vllm is not None else 0.0,
                 "violations_skip": int(vllm.get("skip", 0)),

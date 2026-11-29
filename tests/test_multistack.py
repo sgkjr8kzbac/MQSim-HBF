@@ -222,6 +222,82 @@ def test_frontend_placement_striped_vs_per_request():
     assert stacks_h[0] == stacks_h[2]
 
 
+@pytest.mark.parametrize("partition", ("channel", "die"))
+@pytest.mark.parametrize("allocation", ("packed", "dedicated"))
+def test_frontend_placement_multistack_partition_channel_and_die(partition, allocation):
+    """R11 review fix 2a: channel/die partitions distribute across stacks for striped and per_request."""
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, check_write_order
+    from hbf.frontend.kv.tensors import Shape
+
+    cfg = load("ocp", stacks=4, stack_interleave="page", blocks_per_plane=16)
+    shape = Shape(2, 4, 128, 2048)
+    reqs = tuple(BatchRequest(2048, 0) for _ in range(4))
+
+    # 1. striped: each request spans ~1/4 on every stack, on the same intra-stack channel/die partition.
+    spec_s = BatchSpec(reqs, allocation=allocation, partition=partition, stack_policy="striped")
+    lay_s = PageTableLayout(cfg, shape, spec_s)
+    assert check_write_order(cfg, lay_s.snapshot)["legal"]
+    intra_parts_seen = []
+    for r in range(4):
+        lpas = lay_s.snapshot.table[r]
+        lpas = lpas[lpas >= 0]
+        placed = place(cfg, lpas)
+        counts = np.bincount(placed.stack, minlength=4)
+        assert counts.min() > 0 and counts.max() / counts.mean() < 1.05
+        # All pages of request r across all 4 stacks stay in the same intra-stack partition.
+        intra = placed.host if partition == "channel" else placed.die
+        unique_intra = set(intra.tolist())
+        assert len(unique_intra) == 1
+        intra_parts_seen.append(next(iter(unique_intra)))
+    assert len(set(intra_parts_seen)) == 4
+
+    # 2. per_request (least_loaded): picks least-loaded stack first, so 4 requests land on 4 distinct stacks.
+    spec_pr = BatchSpec(reqs, allocation=allocation, partition=partition,
+                        stack_policy="per_request", stack_assign="least_loaded")
+    lay_pr = PageTableLayout(cfg, shape, spec_pr)
+    assert check_write_order(cfg, lay_pr.snapshot)["legal"]
+    assigned_stacks = []
+    for r in range(4):
+        lpas = lay_pr.snapshot.table[r]
+        lpas = lpas[lpas >= 0]
+        placed = place(cfg, lpas)
+        unique_st = set(placed.stack.tolist())
+        assert len(unique_st) == 1
+        assigned_stacks.append(next(iter(unique_st)))
+        intra = placed.host if partition == "channel" else placed.die
+        assert len(set(intra.tolist())) == 1
+    assert sorted(assigned_stacks) == [0, 1, 2, 3]
+
+
+@pytest.mark.parametrize("policy", ("layer_major", "vllm_pool"))
+@pytest.mark.parametrize("stack_policy", ("per_request", "striped"))
+def test_multistack_rejects_unsupported_allocators(policy, stack_policy):
+    """R11 review fix 2b: layer_major and vllm_pool raise ValueError under explicit multi-stack."""
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout
+    from hbf.frontend.kv.tensors import Shape
+    from hbf.lifetime.cli import build_parser, configure
+    from hbf.lifetime.sim import SimOptions
+
+    with pytest.raises(ValueError, match=policy):
+        SimOptions(policy=policy, stacks=2, stack_policy=stack_policy)
+
+    # Single-stack and legacy stack_policy=None continue to work.
+    SimOptions(policy=policy, stacks=1, stack_policy=stack_policy)
+    SimOptions(policy=policy, stacks=2, stack_policy=None)
+
+    parser = build_parser()
+    with pytest.raises(ValueError, match=policy):
+        configure(parser.parse_args([
+            "--hours", "2", "--alloc", policy, "--stacks", "2", "--stack-policy", stack_policy,
+        ]))
+
+    cfg = load("ocp", stacks=2, blocks_per_plane=16)
+    shape = Shape(2, 4, 128, 2048)
+    spec = BatchSpec((BatchRequest(2048, 0), BatchRequest(1024, 0)), allocation=policy, stack_policy=stack_policy)
+    with pytest.raises(ValueError, match=policy):
+        PageTableLayout(cfg, shape, spec)
+
+
 def test_lifetime_sim_multistack_per_request_vs_striped():
     """R11.2: lifetime Simulator divides erase segments per stack and models 1/N striped frontiers vs per_request."""
     from hbf.frontend.trace.requests import Workload, scripted
@@ -254,21 +330,80 @@ def test_lifetime_sim_multistack_per_request_vs_striped():
     # Every stack received equal program pages (within float tolerance).
     assert np.allclose(sim_st.stack_programs, sim_st.stack_programs[0], rtol=1e-6)
 
-    # N=4 per_request (hash): same prefix conversations hash to same stack and share prefix entry.
-    ws = scripted([
+    # N=4 per_request (hash): stack_hash_key='prefix' routes same prefix to same stack;
+    # default stack_hash_key='session' routes same session_id to same stack and single-turn (session_id=-1)
+    # by request id without mutating shared prefix_id.
+    ws_prefix = scripted([
         {"arrival": 0.0, "input": 1024, "output": 32, "prefix": 7, "prefix_tokens": 2048},
         {"arrival": 0.01, "input": 1024, "output": 32, "prefix": 7, "prefix_tokens": 2048},
         {"arrival": 0.02, "input": 1024, "output": 32, "prefix": 99, "prefix_tokens": 2048},
         {"arrival": 0.03, "input": 1024, "output": 32, "prefix": 123, "prefix_tokens": 2048},
     ], prefix_groups=128, prefix_tokens=2048, retain_s=60.0)
-    sim_hash = simulate(geo, clock, ws, dev, SimOptions(
-        hours=0.01, warmup_h=0.0, stacks=4, stack_policy="per_request", stack_assign="hash", m5="gaps",
+    sim_phash = simulate(geo, clock, ws_prefix, dev, SimOptions(
+        hours=0.01, warmup_h=0.0, stacks=4, stack_policy="per_request", stack_assign="hash",
+        stack_hash_key="prefix", m5="gaps",
     ))
-    assert sim_hash.result["completed"] == 4
-    # Only one prefix entry was written for prefix 7 (reused on its hashed stack).
-    assert len(sim_hash.prefix_entry) == 3
-    # Under per_request with unbalanced arrival onto a subset of stacks, write interference affects < 100% when idle stacks exist.
-    assert sim_hash.result["m5_affected_when_writing"] <= 1.0
+    assert sim_phash.result["completed"] == 4
+    assert len(sim_phash.prefix_entry) == 3
+    assert sim_phash.result["m5_affected_when_writing"] <= 1.0
+
+    # Session hash: same session_id -> same stack; single-turn requests with prefix=0 and no session_id
+    # hash by request id across multiple stacks while keeping prefix=0 intact.
+    ws_sess = scripted([
+        {"arrival": 0.00, "input": 1024, "output": 32, "prefix": 5, "prefix_tokens": 2048, "session_id": 42},
+        {"arrival": 0.01, "input": 1024, "output": 32, "prefix": 5, "prefix_tokens": 2048, "session_id": 42},
+        {"arrival": 0.02, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.03, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.04, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.05, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.06, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.07, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+    ], prefix_groups=10, prefix_tokens=512, retain_s=60.0)
+    sim_shash = simulate(geo, clock, ws_sess, dev, SimOptions(
+        hours=0.01, warmup_h=0.0, stacks=4, stack_policy="per_request", stack_assign="hash",
+        stack_hash_key="session", m5="gaps",
+    ))
+    assert sim_shash.result["completed"] == 8
+    # Multi-turn session 42 created exactly 1 copy of prefix 5; single-turn prefix 0 spread across >1 stack.
+    p5_stacks = [k[0] for k in sim_shash.prefix_entry if k[1] == 5]
+    p0_stacks = [k[0] for k in sim_shash.prefix_entry if k[1] == 0]
+    assert len(p5_stacks) == 1
+    assert len(p0_stacks) >= 2
+
+    # Request hash: always hashes by request id (even for requests sharing session_id).
+    sim_rhash = simulate(geo, clock, ws_sess, dev, SimOptions(
+        hours=0.01, warmup_h=0.0, stacks=4, stack_policy="per_request", stack_assign="hash",
+        stack_hash_key="request", m5="gaps",
+    ))
+    assert sim_rhash.result["completed"] == 8
+
+
+def test_mooncake_importer_separates_session_id_and_prefix_id(tmp_path):
+    """R11 review fix 2c: universal root prompt keeps prefix_id=0 while leaving single-turn session_id=None."""
+    import json
+    from hbf.frontend.trace.requests import import_mooncake_jsonl, workload_from_requests
+
+    jsonl = tmp_path / "mc.jsonl"
+    lines = [
+        {"timestamp": 0, "input_length": 2048, "output_length": 64, "hash_ids": [0, 101, 102]},
+        {"timestamp": 1000, "input_length": 2560, "output_length": 64, "hash_ids": [0, 101, 102, 103]},
+        {"timestamp": 2000, "input_length": 1024, "output_length": 64, "hash_ids": [0, 901]},
+        {"timestamp": 3000, "input_length": 1024, "output_length": 64, "hash_ids": [0, 902]},
+    ]
+    jsonl.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    recs = import_mooncake_jsonl(jsonl, prefix_mode="conversation")
+    assert len(recs) == 4
+    # Multi-turn conversation (requests 0, 1) gets a shared session_id and deeper prefix_tokens=1536.
+    assert recs[0].session_id is not None and recs[0].session_id == recs[1].session_id
+    assert recs[0].prefix_id == recs[1].prefix_id and recs[0].prefix_tokens == 1536
+    # Single-turn requests (2, 3) retain the universal 512-tok shared system prompt, with session_id=None.
+    assert recs[2].session_id is None and recs[3].session_id is None
+    assert recs[2].prefix_id == recs[3].prefix_id and recs[2].prefix_tokens == 512
+
+    wl = workload_from_requests(recs, retain_s=60.0)
+    assert wl.script[0]["session_id"] == wl.script[1]["session_id"]
+    assert "session_id" not in wl.script[2] and "session_id" not in wl.script[3]
+    assert wl.script[2]["prefix_tokens"] == 512 and wl.script[3]["prefix_tokens"] == 512
 
 
 def test_rounds_timing_slowest_stack_and_link_caps():

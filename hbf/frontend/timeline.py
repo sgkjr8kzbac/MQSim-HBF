@@ -14,6 +14,7 @@ Policy semantics intentionally mirror ``hbf.lifetime.sim`` (segment-level event 
 """
 import heapq
 import math
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -68,16 +69,39 @@ class _Slot:
     staged: int = 0
 
 
+@dataclass
+class _Prefill:
+    slot: _Slot
+    start_s: float
+    end_s: float
+    prefix_pages: int
+    private_pages: int
+    align_private: bool
+    written: int = 0
+
+    @property
+    def pages(self):
+        return self.prefix_pages + self.private_pages
+
+
 def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                    x=None, retention_s=0.0, refresh="relocate", wear="dynamic",
                    align="row", prefix_reads="per_request", low_watermark=None,
                    reclaim="evict", refresh_idle="relocate", stagger=True,
-                   slots=None, max_segments=None, validate_trace=True):
+                   slots=None, max_segments=None, validate_trace=True,
+                   prefill_mode="instant", prefill_rate=None, prefill_transfer_gb_s=None):
     """Expand ``workload`` over ``steps`` decode steps into ``(AddressTrace, stats)``.
 
     ``geometry`` is any object with ``layers``, ``stored_pages(np.ndarray)`` (e.g.
     ``hbf.lifetime.geometry.Geometry``). ``step_s`` is the physical duration (seconds) of one
     decode step used to advance request arrivals, session think times, and retention timers.
+
+    Timed prefill uses one FIFO compute or transfer resource. ``colocated`` spreads new KV
+    writes over uncached tokens / ``prefill_rate`` (tokens/s). ``disaggregated`` uses new KV
+    bytes / ``prefill_transfer_gb_s`` (decimal GB/s). A request can decode at the first step
+    boundary at or after its prefill finishes. Other requests can decode during that interval.
+    Timed modes use a fixed step calendar, including empty steps. They return ``prefill_events``
+    as (start_s, end_s, KV pages) for the M5 model. Allocator padding is accounted separately.
     """
     if policy not in ("packed", "dedicated"):
         raise ValueError(f"timeline supports policy 'packed' or 'dedicated', got {policy!r}")
@@ -87,8 +111,16 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
         raise ValueError(f"wear must be 'dynamic' or 'none', got {wear!r}")
     if align not in ("row", "none"):
         raise ValueError(f"align must be 'row' or 'none', got {align!r}")
-    if steps < 1 or step_s <= 0:
+    if steps < 1 or not math.isfinite(step_s) or step_s <= 0:
         raise ValueError("steps must be >= 1 and step_s > 0")
+    if prefill_mode not in ("instant", "colocated", "disaggregated"):
+        raise ValueError("prefill_mode must be instant, colocated, or disaggregated")
+    if prefill_mode == "colocated" and (prefill_rate is None or not math.isfinite(prefill_rate) or prefill_rate <= 0):
+        raise ValueError("colocated prefill needs a positive finite prefill_rate in tokens/s")
+    if prefill_mode == "disaggregated" and (prefill_transfer_gb_s is None or not math.isfinite(prefill_transfer_gb_s)
+                                           or prefill_transfer_gb_s <= 0):
+        raise ValueError("disaggregated prefill needs a positive finite prefill_transfer_gb_s")
+    timed_prefill = prefill_mode != "instant"
 
     row = cfg.units
     ppb = cfg.pages_per_block
@@ -141,6 +173,10 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
     session_map = {}
     protected = set()
     active_slots = []
+    pending_prefills = deque()
+    pending_prefixes = set()
+    prefill_events = []
+    prefill_busy_until = 0.0
     queue = []
     stream = Stream(workload, stagger=stagger)
 
@@ -440,15 +476,16 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
         return ent
 
     def _admit_one(req, now_s):
-        nonlocal admitted
+        nonlocal admitted, prefill_busy_until
         pre_tokens = (req.prefix_tokens or workload.prefix_tokens) if req.prefix >= 0 else 0
         start = pre_tokens + req.history + req.input
         end = start + req.output
         sess = session_map.get(req.session) if req.session >= 0 else None
         pre = prefix_map.get(req.prefix) if req.prefix >= 0 else None
+        new_prefix = req.prefix >= 0 and pre is None
         have = sess.stored_tokens if sess is not None else pre_tokens
         own = max(0, stored_pages(start) - stored_pages(have)) if have > 0 else stored_pages(start)
-        pre_need = stored_pages(pre_tokens) if (req.prefix >= 0 and pre is None) else 0
+        pre_need = stored_pages(pre_tokens) if new_prefix else 0
         keep = [e.eid for e in (sess, pre) if e is not None]
         protected.update(keep)
         try:
@@ -460,7 +497,8 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                 if pre is None:
                     pre = _new_entry("prefix", key=("prefix", req.prefix))
                     prefix_map[req.prefix] = pre
-                    _write_pages(pre, pre_need, "prefill", now_s, do_align=True)
+                    if not timed_prefill:
+                        _write_pages(pre, pre_need, "prefill", now_s, do_align=True)
                     pre.stored_tokens = pre_tokens
                 else:
                     # Prefill reads existing prefix pages once.
@@ -484,20 +522,72 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
             ent.readers = 1
             ent.ttl = math.inf
             ent.stored_tokens = start
-            _write_pages(ent, own, "prefill", now_s, do_align=(sess is None))
+            if not timed_prefill:
+                _write_pages(ent, own, "prefill", now_s, do_align=(sess is None))
         finally:
             protected.difference_update(keep)
-        active_slots.append(_Slot(req=req, entry=ent, prefix=pre, ctx=start, end=end, staged=0))
+        slot = _Slot(req=req, entry=ent, prefix=pre, ctx=start, end=end)
+        duration = 0.0
+        if prefill_mode == "colocated":
+            uncached = max(0, start - have) + (pre_tokens if new_prefix else 0)
+            duration = uncached / prefill_rate
+        elif prefill_mode == "disaggregated":
+            duration = (pre_need + own) * (cfg.page_bytes / 1e9) / prefill_transfer_gb_s
+        if duration > 0.0 or (timed_prefill and pre_need + own):
+            start_s = max(now_s, prefill_busy_until)
+            end_s = start_s + duration
+            if not math.isfinite(end_s):
+                raise ValueError("prefill duration exceeds the timeline's time range")
+            prefill_busy_until = end_s
+            transfer = _Prefill(slot, start_s, end_s, pre_need, own, sess is None)
+            pending_prefills.append(transfer)
+            if new_prefix:
+                pending_prefixes.add(req.prefix)
+            if transfer.pages:
+                prefill_events.append((start_s, end_s, transfer.pages))
+        else:
+            active_slots.append(slot)
         admitted += 1
 
-    def _admit_pending(now_s):
-        queue.extend(stream.arrived(now_s))
+    def _admit_pending(now_s, until_s=None):
+        queue.extend(stream.arrived(now_s if until_s is None else until_s))
         if workload.arrival == "closed" and not workload.sessions:
-            while len(active_slots) + len(queue) < cap_slots:
+            while len(active_slots) + len(pending_prefills) + len(queue) < cap_slots:
                 queue.append(stream.closed_new(now_s))
-        while queue and len(active_slots) < cap_slots:
+        while queue and len(active_slots) + len(pending_prefills) < cap_slots:
+            if queue[0].prefix in pending_prefixes:
+                break
             req = queue.pop(0)
-            _admit_one(req, now_s)
+            _admit_one(req, max(now_s, req.arrival) if timed_prefill else now_s)
+
+    def _advance_prefills(now_s):
+        # Allocate LPAs only as whole pages finish. Prefix pages are written before private
+        # pages, and a later request can only reuse a prefix once its producer has completed.
+        while pending_prefills:
+            transfer = pending_prefills[0]
+            if now_s < transfer.start_s:
+                break
+            slot = transfer.slot
+            ready = math.nextafter(now_s, math.inf) >= transfer.end_s
+            if ready:
+                target = transfer.pages
+            else:
+                elapsed = (now_s - transfer.start_s) / (transfer.end_s - transfer.start_s)
+                target = int(math.nextafter(transfer.pages * elapsed, math.inf))
+            prefix = transfer.prefix_pages
+            prefix_delta = min(target, prefix) - min(transfer.written, prefix)
+            private_delta = max(0, target - prefix) - max(0, transfer.written - prefix)
+            if prefix_delta:
+                _write_pages(slot.prefix, prefix_delta, "prefill", now_s, do_align=transfer.written == 0)
+            if private_delta:
+                _write_pages(slot.entry, private_delta, "prefill", now_s,
+                             do_align=transfer.align_private and transfer.written <= prefix)
+            transfer.written = target
+            if not ready:
+                break
+            pending_prefixes.discard(slot.req.prefix)
+            active_slots.append(slot)
+            pending_prefills.popleft()
 
     def _flush_decode(now_s):
         if policy == "dedicated":
@@ -645,7 +735,7 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
 
     for step_idx in range(steps):
         # Advance idle clock if no active requests (e.g. agentic think time), then run this decode step.
-        if not active_slots:
+        if not active_slots and not timed_prefill:
             nxt = stream.next_time()
             cur_t = max(cur_t + step_s, nxt if nxt < math.inf else cur_t + step_s)
             _housekeeping(cur_t)
@@ -680,7 +770,7 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
             _record_reads([lpa for _, _, lpa in per_layer_reads[lyr]])
 
         # Advance active slots by 1 decode step.
-        cur_t += step_s
+        next_t = (step_idx + 1) * step_s if timed_prefill else cur_t + step_s
         finished = []
         for sl in active_slots:
             new_ctx = sl.ctx + 1
@@ -691,13 +781,21 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
             if sl.ctx >= sl.end:
                 finished.append(sl)
 
+        if timed_prefill:
+            # Arrivals between grid boundaries retain their timestamps, but cannot use slots
+            # that are still decoding in this step.
+            _admit_pending(cur_t, until_s=next_t)
+        cur_t = next_t
         # Complete finished slots, flush staged decode pages, run housekeeping, admit pending.
         for sl in finished:
             active_slots.remove(sl)
             _complete_slot(sl, cur_t)
         _flush_decode(cur_t)
         _housekeeping(cur_t)
-        _admit_pending(cur_t)
+        if timed_prefill:
+            _advance_prefills(cur_t)
+        if not timed_prefill or step_idx + 1 < steps:
+            _admit_pending(cur_t)
         post_ops = cur_ops
         cur_ops = []
 
@@ -719,6 +817,9 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                      "step_s": step_s, "x": x, "retention_s": retention_s, "refresh": refresh},
         resident=(),
     )
+    if timed_prefill:
+        meta["config"].update(prefill_mode=prefill_mode, prefill_rate=prefill_rate,
+                              prefill_transfer_gb_s=prefill_transfer_gb_s)
     trace = AddressTrace(meta=meta, chunks=chunks)
     if validate_trace:
         validate(cfg, trace)
@@ -745,4 +846,6 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
         "refresh_events_ret": refresh_events_ret,
         "compaction_events": compaction_events,
     }
+    if timed_prefill:
+        stats["prefill_events"] = prefill_events
     return trace, stats
