@@ -22,8 +22,11 @@
 | L | 测试代码的小整理 | `36a9bbd` |
 | I5 | `pipeline` 里的改名和重复判断 | `8e00da3` |
 | M | `attach_weights` 按层缓存权重 LPA（G6） | `344b341` |
+| 第二轮补充 | B8、B9：kvspec 与核心重复的窗口换算和区间反查 | `3c47034`、`06051d3` |
+| N | G7、G8、G9：`--prefill` 不再白建批次、整页 chunk 辅助函数、`_emit_key` 拼接 | `9cff4ae`、`4521897`、`8a63e9a` |
+| 第二轮补充 | B10、B11：重复的 UCIe 带宽表和 `BURST_BYTES` | `1bce82a`、见 git log |
 
-- **结果：** 共改 41 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 42 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 171 行（+344、−515；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 
@@ -54,6 +57,7 @@
 | B8 | `ext/kv_terms/kvspec.py` 的 `_absolute` 与 `frontend/kv/placement.py` 的 `_clamp_window` | 把窗口（可为负的相对位置）换算成 `[0, context)` 内绝对区间的函数，两份函数体逐字相同（第二轮发现） | 扩展从核心导入 `_clamp_window` | 已改（第二轮） |
 | B9 | `frontend/kv/layouts.py` 的 `StripedContiguous.decode` 与 `ext/kv_terms/kvspec.py` 的 `GroupedLayout.decode` | 按区间表反查 LPA 的 7 行逐字相同（pylint 报出） | 抽成 `layouts.decode_region`，两处调用 | 已改（第二轮） |
 | B10 | `lifetime/clock.py` 的 `UCIE_PER_CHANNEL_GB_S` 与 `backends/rounds/analysis.py` 的 `UCIE_GRADES` | 同一张 OCP UCIe 等级每通道带宽表（48、94、188 GB/s）写了两份，一份 float、一份 int | `lifetime/clock.py` 从 `analysis.py` 导入 `UCIE_GRADES`（那里只用于浮点除法，用 int 结果相同；`analysis.py` 顶部只导入标准库，不会循环导入） | 已改（第二轮） |
+| B11 | `frontend/pages.py` 与 `backends/rounds/analysis.py` 的 `BURST_BYTES = 64` | OCP 读突发 64 B 的常量定义了两份 | `analysis.py` 从 `frontend/pages.py` 导入（后端可以依赖前端，反过来不行） | 已改（第二轮） |
 
 ### C. 接口面
 
@@ -68,6 +72,7 @@
 - **只被测试使用的函数**（`analyze_accesses`、`host_lpas`、`trace_for_stack`、`read_trace`、`schedule_run`、`scripted`、`write_requests_csv`、`summarize_requests`、`weight_chunks`、`interference_arrival_process`、`verify/counts.py` 的三个函数等）：都是校验工具或测试入口，保留。
 - **`frontend/weights.py` 的拆分报告字段**（`embed_hbf_frac` 等）：属于输出数据类，保留。
 - **`frontend/kv/formats.py` 与 `ext/kv_terms/kvspec.py` 的 `parse_params`**：看着像，但后者允许字符串值、报错信息也不同，不合并。
+- **同名不同义的模块常量**：`STEP_KEYS`（`sweep.py` 选列 vs `analysis.py` 输出列）、`PARTITIONS`（`lifetime/geometry.py` 是分区到 bank 数的映射，`placement.py` 是选项列表）、`METRICS`、`MODES`，含义不同，不合并。
 - **三个 `clipped` 闭包**（`frontend/trace/synthetic.py`、`ext/kv_terms/selection.py`、`frontend/kv/placement.py`）：签名和裁剪窗口不同，不合并。
 
 ## 第二轮发现
@@ -164,4 +169,6 @@
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。
+- **到 G9 为止（`8a63e9a`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
+- **B11：** 21 组运行（含 `--read-burst` 等协议参数）、6 组 TPOT 时钟运行逐字节相同。
 - **不涉及 MQSim 的 13 个测试文件**（system、sweep、batch、kvspec、selection、formats、imports、core_without_ext、packaging、engine、endurance、timing、interference）：387 passed。

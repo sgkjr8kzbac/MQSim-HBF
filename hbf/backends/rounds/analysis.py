@@ -31,6 +31,8 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from math import ceil
 
+from ...frontend.pages import BURST_BYTES
+
 
 def plane_geometry(cfg):
     """HBF dies and planes per die of a topology.
@@ -81,7 +83,6 @@ def check_group(cfg, group):
         raise ValueError(f"Lock-step group of {group} planes must divide {per_die} planes per die")
 
 
-BURST_BYTES = 64
 MOCS_VALUES = (1,) + tuple(2 ** k for k in range(8, 15))  # OCP register: 1 or 256 ... 16,384
 READ_UNITS = ("page", "wanted")
 HOST_ORDERS = ("fcfs", "trigger")
