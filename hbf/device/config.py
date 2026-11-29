@@ -270,7 +270,7 @@ class Config:
         """Host (UCIe) channel of an LPA under the spec's 4 KiB interleave (Figure 3, n = 6).
 
         For ``cwdp`` with 16 or more MQSim channels the host channel is the MQSim channel modulo 16,
-        so 64x16 and 256x4 keep the spec's 16 host channels (and 16 MOCS budgets).
+        so wider channel layouts (such as 64x16) keep the spec's 16 host channels (and 16 MOCS budgets).
         """
         if self.address_map == "cwdp" and self.channels % self.host_channels:
             raise ValueError("Host channels need a channel count that is a multiple of 16")
