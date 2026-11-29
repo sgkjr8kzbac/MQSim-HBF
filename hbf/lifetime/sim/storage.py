@@ -7,6 +7,8 @@ import numpy as np
 from ...frontend.kv.policy import choose_partition, frontier_bucket, request_stack_key
 from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, WEIGHT, CapacityError
 
+WRITTEN_CACHE_MAX = 1 << 16  # entries of the per-simulator _written cache
+
 
 class _StorageMixin:
     def _key(self, s):
@@ -25,10 +27,22 @@ class _StorageMixin:
         return hit
 
     def _written(self, c0, c1):
-        c0_i, c1_i = int(c0), int(c1)
-        if hasattr(self.geo, "written_pages"):
-            return float(self.geo.written_pages(np.array([c0_i]), np.array([c1_i]))[0])
-        return max(0.0, self.pages(c1_i) - self.pages(c0_i))
+        """Full HBF pages one request writes as its context grows from ``c0`` to ``c1``.
+
+        Cached, because the scalar NumPy call dominates admission time; the cache is cleared when it
+        reaches ``WRITTEN_CACHE_MAX`` entries so long runs with many distinct lengths stay bounded.
+        """
+        key = int(c0), int(c1)
+        hit = self.written_cache.get(key)
+        if hit is None:
+            if hasattr(self.geo, "written_pages"):
+                hit = float(self.geo.written_pages(np.array([key[0]]), np.array([key[1]]))[0])
+            else:
+                hit = max(0.0, self.pages(key[1]) - self.pages(key[0]))
+            if len(self.written_cache) >= WRITTEN_CACHE_MAX:
+                self.written_cache.clear()
+            self.written_cache[key] = hit
+        return hit
 
     def _dead(self, c0, c1):
         if not hasattr(self.geo, "dead_pages"):

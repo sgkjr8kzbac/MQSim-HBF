@@ -161,6 +161,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         # clocks and counters
         self.t = 0.0
         self.page_cache = {}
+        self.written_cache = {}
         self.programs = np.zeros(len(CAUSES))
         self.seg_erases = np.zeros(len(CAUSES), dtype=np.int64)
         self.block_erases = 0
