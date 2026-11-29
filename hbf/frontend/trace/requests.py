@@ -244,10 +244,6 @@ def load_workload(name, **overrides):
     return Workload(**(values | {key: value for key, value in overrides.items() if value is not None}))
 
 
-def with_overrides(workload, **overrides):
-    return replace(workload, **{key: value for key, value in overrides.items() if value is not None})
-
-
 def per_stack(workload, stacks):
     """The share of one HBF stack: concurrency / stacks (rounded, >= 1), rate / stacks, or sharded script.
 
