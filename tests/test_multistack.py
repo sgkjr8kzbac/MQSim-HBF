@@ -330,21 +330,80 @@ def test_lifetime_sim_multistack_per_request_vs_striped():
     # Every stack received equal program pages (within float tolerance).
     assert np.allclose(sim_st.stack_programs, sim_st.stack_programs[0], rtol=1e-6)
 
-    # N=4 per_request (hash): same prefix conversations hash to same stack and share prefix entry.
-    ws = scripted([
+    # N=4 per_request (hash): stack_hash_key='prefix' routes same prefix to same stack;
+    # default stack_hash_key='session' routes same session_id to same stack and single-turn (session_id=-1)
+    # by request id without mutating shared prefix_id.
+    ws_prefix = scripted([
         {"arrival": 0.0, "input": 1024, "output": 32, "prefix": 7, "prefix_tokens": 2048},
         {"arrival": 0.01, "input": 1024, "output": 32, "prefix": 7, "prefix_tokens": 2048},
         {"arrival": 0.02, "input": 1024, "output": 32, "prefix": 99, "prefix_tokens": 2048},
         {"arrival": 0.03, "input": 1024, "output": 32, "prefix": 123, "prefix_tokens": 2048},
     ], prefix_groups=128, prefix_tokens=2048, retain_s=60.0)
-    sim_hash = simulate(geo, clock, ws, dev, SimOptions(
-        hours=0.01, warmup_h=0.0, stacks=4, stack_policy="per_request", stack_assign="hash", m5="gaps",
+    sim_phash = simulate(geo, clock, ws_prefix, dev, SimOptions(
+        hours=0.01, warmup_h=0.0, stacks=4, stack_policy="per_request", stack_assign="hash",
+        stack_hash_key="prefix", m5="gaps",
     ))
-    assert sim_hash.result["completed"] == 4
-    # Only one prefix entry was written for prefix 7 (reused on its hashed stack).
-    assert len(sim_hash.prefix_entry) == 3
-    # Under per_request with unbalanced arrival onto a subset of stacks, write interference affects < 100% when idle stacks exist.
-    assert sim_hash.result["m5_affected_when_writing"] <= 1.0
+    assert sim_phash.result["completed"] == 4
+    assert len(sim_phash.prefix_entry) == 3
+    assert sim_phash.result["m5_affected_when_writing"] <= 1.0
+
+    # Session hash: same session_id -> same stack; single-turn requests with prefix=0 and no session_id
+    # hash by request id across multiple stacks while keeping prefix=0 intact.
+    ws_sess = scripted([
+        {"arrival": 0.00, "input": 1024, "output": 32, "prefix": 5, "prefix_tokens": 2048, "session_id": 42},
+        {"arrival": 0.01, "input": 1024, "output": 32, "prefix": 5, "prefix_tokens": 2048, "session_id": 42},
+        {"arrival": 0.02, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.03, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.04, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.05, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.06, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+        {"arrival": 0.07, "input": 1024, "output": 32, "prefix": 0, "prefix_tokens": 512},
+    ], prefix_groups=10, prefix_tokens=512, retain_s=60.0)
+    sim_shash = simulate(geo, clock, ws_sess, dev, SimOptions(
+        hours=0.01, warmup_h=0.0, stacks=4, stack_policy="per_request", stack_assign="hash",
+        stack_hash_key="session", m5="gaps",
+    ))
+    assert sim_shash.result["completed"] == 8
+    # Multi-turn session 42 created exactly 1 copy of prefix 5; single-turn prefix 0 spread across >1 stack.
+    p5_stacks = [k[0] for k in sim_shash.prefix_entry if k[1] == 5]
+    p0_stacks = [k[0] for k in sim_shash.prefix_entry if k[1] == 0]
+    assert len(p5_stacks) == 1
+    assert len(p0_stacks) >= 2
+
+    # Request hash: always hashes by request id (even for requests sharing session_id).
+    sim_rhash = simulate(geo, clock, ws_sess, dev, SimOptions(
+        hours=0.01, warmup_h=0.0, stacks=4, stack_policy="per_request", stack_assign="hash",
+        stack_hash_key="request", m5="gaps",
+    ))
+    assert sim_rhash.result["completed"] == 8
+
+
+def test_mooncake_importer_separates_session_id_and_prefix_id(tmp_path):
+    """R11 review fix 2c: universal root prompt keeps prefix_id=0 while leaving single-turn session_id=None."""
+    import json
+    from hbf.frontend.trace.requests import import_mooncake_jsonl, workload_from_requests
+
+    jsonl = tmp_path / "mc.jsonl"
+    lines = [
+        {"timestamp": 0, "input_length": 2048, "output_length": 64, "hash_ids": [0, 101, 102]},
+        {"timestamp": 1000, "input_length": 2560, "output_length": 64, "hash_ids": [0, 101, 102, 103]},
+        {"timestamp": 2000, "input_length": 1024, "output_length": 64, "hash_ids": [0, 901]},
+        {"timestamp": 3000, "input_length": 1024, "output_length": 64, "hash_ids": [0, 902]},
+    ]
+    jsonl.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+    recs = import_mooncake_jsonl(jsonl, prefix_mode="conversation")
+    assert len(recs) == 4
+    # Multi-turn conversation (requests 0, 1) gets a shared session_id and deeper prefix_tokens=1536.
+    assert recs[0].session_id is not None and recs[0].session_id == recs[1].session_id
+    assert recs[0].prefix_id == recs[1].prefix_id and recs[0].prefix_tokens == 1536
+    # Single-turn requests (2, 3) retain the universal 512-tok shared system prompt, with session_id=None.
+    assert recs[2].session_id is None and recs[3].session_id is None
+    assert recs[2].prefix_id == recs[3].prefix_id and recs[2].prefix_tokens == 512
+
+    wl = workload_from_requests(recs, retain_s=60.0)
+    assert wl.script[0]["session_id"] == wl.script[1]["session_id"]
+    assert "session_id" not in wl.script[2] and "session_id" not in wl.script[3]
+    assert wl.script[2]["prefix_tokens"] == 512 and wl.script[3]["prefix_tokens"] == 512
 
 
 def test_rounds_timing_slowest_stack_and_link_caps():

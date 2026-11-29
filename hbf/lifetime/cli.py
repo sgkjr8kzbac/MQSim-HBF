@@ -127,6 +127,8 @@ def build_parser():
                         help="multi-stack placement: none (single-stack share, default), per_request, or striped")
     device.add_argument("--stack-assign", choices=("least_loaded", "hash"), default="least_loaded",
                         help="stack assignment for --stack-policy per_request: least_loaded or hash")
+    device.add_argument("--stack-hash-key", choices=("session", "prefix", "request"), default="session",
+                        help="hash key for --stack-assign hash: session (default, fallback request), prefix, or request")
     device.add_argument("--ucie-grade", type=int, choices=(1, 2, 3),
                         help="optional per-stack UCIe speed grade (1/2/3) link cap")
     device.add_argument("--shared-link-gb-s", type=float,
@@ -316,7 +318,7 @@ def configure(args):
             "retention_s": args.retention_h * 3600 if args.retention_h else 0.0,
             "prefix_reads": args.prefix_reads, "capacity_gib": args.capacity_gib, "stacks": args.stacks,
             "stack_policy": None if args.stack_policy == "none" else args.stack_policy,
-            "stack_assign": args.stack_assign,
+            "stack_assign": args.stack_assign, "stack_hash_key": args.stack_hash_key,
             "ucie_grade": args.ucie_grade, "shared_link_gb_s": args.shared_link_gb_s,
             "read_ns": args.read_ns or params["read_ns"], "device_flags": device_flags,
             "t_prog": args.program_ns or params["program_ns"], "t_bers": args.erase_ns or params["erase_ns"],
@@ -476,6 +478,7 @@ def _simulation_run(directory, config):
                 low_watermark=config["low_watermark"], align=config["align"],
                 slots=config["slots"], stagger=config["stagger"], stacks=config["stacks"],
                 stack_policy=stack_policy, stack_assign=config.get("stack_assign", "least_loaded"),
+                stack_hash_key=config.get("stack_hash_key", "session"),
                 m5=config["m5"],
                 t_prog=config["t_prog"], t_bers=config["t_bers"], suspend_ns=config["suspend_ns"],
                 block_unit=config["block_unit"], pe_limits=tuple(config["pe_limits"]))

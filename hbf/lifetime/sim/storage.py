@@ -350,8 +350,19 @@ class _StorageMixin:
             return 0
         if self.opt.stack_assign == "hash":
             import hashlib
-            key = req.prefix if req.prefix >= 0 else (req.session if req.session >= 0 else int(self.n["admitted"]))
-            digest = hashlib.blake2b(str(key).encode("utf-8"), digest_size=8).digest()
+            hk = self.opt.stack_hash_key
+            if hk == "session":
+                if req.session >= 0:
+                    raw = f"session:{req.session}"
+                elif req.session_id >= 0:
+                    raw = f"session:{req.session_id}"
+                else:
+                    raw = f"request:{req.id}"
+            elif hk == "prefix":
+                raw = f"prefix:{req.prefix}" if req.prefix >= 0 else f"request:{req.id}"
+            else:  # "request"
+                raw = f"request:{req.id}"
+            digest = hashlib.blake2b(raw.encode("utf-8"), digest_size=8).digest()
             return int.from_bytes(digest, "little") % self.n_stacks
         # least_loaded: stack with fewest live pages; tie-break by running count, PEC, then index.
         live = self.part_live.reshape(self.n_stacks, self.intra_parts).sum(axis=1)

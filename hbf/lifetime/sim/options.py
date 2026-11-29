@@ -10,6 +10,7 @@ REFRESH = ("auto", "relocate", "replay")
 VICTIMS = ("greedy", "cost_benefit")
 STACK_POLICIES = (None, "per_request", "striped")
 STACK_ASSIGNMENTS = ("least_loaded", "hash")
+STACK_HASH_KEYS = ("session", "prefix", "request")
 CAUSE = {cause: index for index, cause in enumerate(CAUSES)}
 EPS = 1e-6
 OPEN, FULL = 1, 2  # segment states (0: never written)
@@ -51,6 +52,7 @@ class SimOptions:
     stacks: int = 1  # single-stack share count (stack_policy=None) or explicit N stacks simulated together
     stack_policy: str | None = None  # None (single-stack share) | per_request | striped
     stack_assign: str = "least_loaded"  # per_request: least_loaded | hash
+    stack_hash_key: str = "session"  # per_request hash key: session (fallback request) | prefix | request
     m5: str = "gaps"
     t_prog: float = 100000.0
     t_bers: float = 1000000.0
@@ -107,6 +109,8 @@ class SimOptions:
             raise ValueError(f"stack_policy must be one of {STACK_POLICIES}")
         if self.stack_assign not in STACK_ASSIGNMENTS:
             raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")
+        if self.stack_hash_key not in STACK_HASH_KEYS:
+            raise ValueError(f"stack_hash_key must be one of {STACK_HASH_KEYS}")
         if self.stack_policy is not None and self.stacks > 1 and self.policy in ("layer_major", "vllm_pool"):
             raise ValueError(
                 f"Multi-stack simulation (stacks={self.stacks}, stack_policy={self.stack_policy!r}) "
