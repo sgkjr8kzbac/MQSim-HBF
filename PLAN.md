@@ -76,7 +76,7 @@
 
 **默认行为与多后端原则**
 - 规范行为（OCP HBF v0.7.0）一律是默认值，不再为旧默认加兼容开关；旧报告数字靠 tag `baseline-pre-refactor` 复现。
-- 单 stack 读干扰/刷新/寿命以 **MQSim-HBF** 为主验证本体，轮数模型公式改动须附 MQSim 对照；多 stack 以 **轮数模型与寿命模型** 为主力，**HBFSim**（R10.4 打补丁放宽单 stack 几何限制后）作为独立的交叉核对后端，MQSim 做小规模核对，且不得破坏 MQSim 后端结果。
+- 单 stack 读干扰/刷新/寿命以 **MQSim-HBF** 为主验证本体，轮数模型公式改动须附 MQSim 对照；多 stack 以 **轮数模型与寿命模型** 为主力，**HBFSim**（R10.4 打补丁放宽单 stack 几何限制后）作为独立的交叉核对后端，MQSim 做小规模核对，且不得破坏 MQSim 后端结果。HBFSim + ServeLoop 还用于核对 R13.5（HBM/HBF 封装）和 R14（权重放 HBF）的时序；它们没有读干扰和保持期刷新，也不适合连续几天的模拟，所以不承担寿命模拟。
 - 前后端唯一接口为地址轨迹（`addr.npz`/`layers.npz`/`addr.json`）；如确需新增字段，须同步更新 MQSim、轮数与 HBFSim 三个后端。
 
 **测试与资源约束**

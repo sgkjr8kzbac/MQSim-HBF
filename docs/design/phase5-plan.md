@@ -119,6 +119,10 @@
      - `replace`：替换，HBM 和 HBF 的 stack 数之和固定（B200 为 8），HBF 直连 GPU；
      - `hbf_only`：全 HBF，HBM 容量为 0，decode 暂存等中间数据放在 base die 的 SRAM（容量作为参数）。
    - 容量检查：权重、激活值与工作空间、decode 暂存、指定放在 HBM 的张量，是否放得进 HBM。放不下时给出明确提示，建议改用 R14 的权重放 HBF。
+   - **交叉核对：** 用 HBFSim + ServeLoop 自带的 HBM4、链路和多 stack 模型，跑几个小配置，与我们的时钟比较每步耗时和 HBM、HBF 的带宽占用。
+     - 配置：Llama-3.1-8B 和 70B，BF16，稠密读；装法 `cascade` 和 `replace` 各一到两种 stack 组合；
+     - 两边 KV 布局不同，只比较受带宽限制的稠密读情况，误差目标 ≤ 15%，超出时查明原因并写进 REPORT；
+     - ServeLoop 和 HBFSim 固定提交号（沿用 `hbf/serveloop.commit`、`hbf/hbfsim.commit`），对比脚本放在 `scripts/`，结果存 `evidence/`。
 
 ### R14 权重放 HBF
 
@@ -132,7 +136,8 @@
 6. **验收：**
    - 默认 `hbm` 时输出逐字节不变；
    - 权重放 HBF、没有 KV 写入时，刷新频率与解析式一致：每块每步被读 ppb 次，约每 X / (ppb × 每秒步数) 秒刷新一次；
-   - 换成 FLINT 的参数（X = 1e6、每块 1,024 页、每秒 50 个 token）后，和它图 14 的寿命量级对照，作为合理性检查。
+   - 换成 FLINT 的参数（X = 1e6、每块 1,024 页、每秒 50 个 token）后，和它图 14 的寿命量级对照，作为合理性检查；
+   - 时序交叉核对：用 ServeLoop 的权重放置策略（如 `weights-hbf-kv-hbm`）加 HBFSim，跑 Llama-3.1-70B 权重放 HBF 的小配置，与我们的时钟比较每步耗时和 HBF 带宽占用，误差目标 ≤ 15%。读干扰刷新 HBFSim 没有，这部分只用上面的解析式和 FLINT 对照。
 7. **以后再定：** MoE 模型只读被选中的专家，需要路由分布数据。
 
 ## 三、实验方案（代码改完后与用户讨论，本阶段不做）
