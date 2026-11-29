@@ -1,7 +1,7 @@
 # 第 5 阶段计划（R10–R14）
 
 > 执行者：本地 agent。审查：云端 agent，每个里程碑完成后审查一次。
-> 起点：在 `refactor/modular` 上执行 `git merge --ff-only origin/claude/hbf-kv-terms`，取回本文件、新 README 和 [docs/research/aiconfigurator.md](../research/aiconfigurator.md)。
+> 起点：在 `refactor/modular` 上执行 `git merge --ff-only origin/master`（2026-11-29 起 master 是主线；此前用的是 `origin/claude/hbf-kv-terms`），取回本文件、新 README 和 [docs/research/aiconfigurator.md](../research/aiconfigurator.md)。
 > 本阶段不包括调研报告 `docs/research/literature.md` 的修改：那份文档由另一个 agent 在分支 `research/hbf-literature` 上修正，本地 agent 不要改它。
 > 依据：调度对比 [sched-compare.md](sched-compare.md) 的修订版、文献调研（分支 `research/hbf-literature`）、[aiconfigurator.md](../research/aiconfigurator.md)，以及 2026-11-29 与用户的讨论。
 

@@ -12,7 +12,7 @@
 
 **当前进度（2026-11-29 晚）**：
 
-- **第 5 阶段 R10–R14 的代码已全部完成**。最后一轮修正（任务原文和审查结果见 [8.1 节](#81-最后一轮修正已完成)）已审查通过，并合并进 `claude/hbf-kv-terms`；`refactor/modular` 在 `d2ccc34`。
+- **第 5 阶段 R10–R14 的代码已全部完成**。最后一轮修正（任务原文和审查结果见 [8.1 节](#81-最后一轮修正已完成)）已审查通过。master 已快进到包含全部内容的最新提交，以后以 master 为主线（2.1 节）。
 - 代码阶段之后有两件事：
   1. 整理文档（README、PLAN、REPORT 拆分、`docs/local-runs.md`）；
   2. **与用户讨论五项实验怎么跑**（讨论清单见 [8.4 节](#84-实验方案讨论清单代码完成后与用户讨论)）。用户明确要求：代码完成前不写实验方案、不跑大实验。
@@ -84,14 +84,14 @@
 
 ### 2.1 分支与标签
 
+11-29 晚经用户同意，把 master 快进到了全部最新内容（`17dcf75`），**以后 master 是主线**。
+
 | 分支 / 标签 | 内容 | 状态 |
 |---|---|---|
-| `master` | 第 0 阶段（Stage-0）和项目介绍 README（`eeedd4a`，11-24） | **很旧**，之后的工作都没合入；合不合由用户决定 |
-| `claude/gallant-maxwell-x9sgi0` | 第 1 阶段：机制分析、T-PLANE/T-CMD/T-CACHE、OCP 拓扑、协议约束（`060cbed`） | 已被后续分支包含 |
-| `claude/hbf-kv-study` | 第 2 阶段 A、B：读路径、放置、干扰、寿命解析和事件模拟（`d6a36f6`） | 已被后续分支包含 |
-| `refactor/modular` | **本地 agent 的工作分支**：第 4 阶段重构 R0–R9 和第 5 阶段 R10–R14 都在这里 | 当前 `d2ccc34`（代码阶段最后一轮） |
-| `claude/hbf-kv-terms` | **云端审查与文档分支**：第 3 阶段 K1/K2 起源于此；之后云端审查通过的本地提交都合并到这里，云端的文档修改也提交在这里 | 包含 `d2ccc34`，外加本文档和 REPORT 链接修正的提交。本地 agent 下次开工时 `git merge --ff-only origin/claude/hbf-kv-terms` 可以快进 |
-| `research/hbf-literature` | 文献调研 agent 的分支（`docs/research/literature.md`） | 已合并进 `claude/hbf-kv-terms` |
+| `master` | **主线**，包含以下所有分支的内容 | 最新 |
+| `refactor/modular` | **本地 agent 的开发分支**：第 4 阶段重构 R0–R9 和第 5 阶段 R10–R14 都在这里开发 | `d2ccc34`，已包含在 master 中，只比 master 少几个文档提交 |
+| `claude/hbf-kv-terms` | 上一个云端会话的审查与文档分支 | 和 master 相同。交接文档收尾后可以删除 |
+| `claude/gallant-maxwell-x9sgi0`（第 1 阶段）、`claude/hbf-kv-study`（第 2 阶段）、`research/hbf-literature`（文献调研） | 旧分支 | 已完全包含在 master 中，**待删除**。云端环境的代理不允许删除远端分支（返回 403），需要用户在 GitHub 网页或本地删除 |
 | tag `baseline-pre-refactor` | 重构前的冻结点，用于复现 REPORT 里的旧数字 | — |
 
 ### 2.2 角色分工
@@ -99,9 +99,11 @@
 - **本地 agent**：在用户的机器上跑，负责实现代码、跑大实验，推送到 `refactor/modular`。用户的机器内存 7.6 GiB，MQSim 1,024 plane 一个进程约 4.2 GB，所以同一时间只能跑一个。
 - **云端 agent**（接手者将承担这个角色）：
   - 写计划、审查本地 agent 的推送、写文档、做小规模验证；
-  - 审查通过后把 `refactor/modular` 合并到 `claude/hbf-kv-terms` 并推送；
+  - 审查通过后把 `refactor/modular` 合进 master；
   - 给用户写下一段交给本地 agent 的提示词。
-  - 云端只推 `claude/hbf-kv-terms`，**不推 `refactor/modular`**；除非用户要求，不开 PR。
+  - 新的云端会话通常会分配一个自己的工作分支。文档修改先提交到这个分支，再合进 master。
+  - 如果会话只允许推送自己的分支：推到自己的分支后，请用户在 GitHub 上合并进 master，或者请用户明确同意推送 master。
+  - **不推 `refactor/modular`**；不强推任何分支；除非用户要求，不开 PR。
 - **文献调研 agent**：单独的 agent，用单独的提示词，不要混进本地 agent 的开发计划（用户明确要求过）。
 - **用户**：在两边之间转发提示词和结果，决定合并、方向和实验。
 
@@ -109,15 +111,15 @@
 
 1. 本地 agent 按提示词开发，每个里程碑推送一次 `refactor/modular`。
 2. 用户告诉云端“推上来了”。
-3. 云端执行 `git fetch origin`，查看 `git log claude/hbf-kv-terms..origin/refactor/modular`，按 2.4 节审查。
+3. 云端执行 `git fetch origin`，查看 `git log origin/master..origin/refactor/modular`，按 2.4 节审查。
 4. 审查通过：
-   - 如果 `origin/claude/hbf-kv-terms` 是 `origin/refactor/modular` 的祖先，直接 `git merge --ff-only origin/refactor/modular`；否则做普通合并（以前有过，如 `6dfb5d1`）。
-   - 然后 `git push origin claude/hbf-kv-terms`。
+   - 把 `origin/refactor/modular` 合进 master。master 是它的祖先时直接快进，否则做普通合并。
+   - 推送 master（只快进或普通合并，不强推）。
    - **推送前一定先 fetch**，看本地 agent 有没有新推送，不要覆盖。
 5. 给用户写下一段提示词。开头固定是：
 
    ```text
-   在 refactor/modular 上执行 git fetch origin && git merge --ff-only origin/claude/hbf-kv-terms
+   在 refactor/modular 上执行 git fetch origin && git merge --ff-only origin/master
    ```
 
    这样本地 agent 能拿到云端改的文档。
@@ -598,7 +600,7 @@ README 和 PLAN 由云端更新，这一轮不用改。
    - 更新测试数。
 2. **PLAN.md**：更新“最后更新”行、第 5 阶段状态和任务表。
 3. **REPORT 拆分**：拆成“当前结论”（按五项组织，只放现行默认配置下的结论）和“历史记录”（各阶段过程、旧默认值下的数字、审查记录）。用户和云端讨论过这件事，还没做。
-4. **`docs/local-runs.md`** 已过时：还写着 `claude/hbf-kv-study` 分支。改为 `refactor/modular` 和 `claude/hbf-kv-terms` 的流程和现在的命令。
+4. **`docs/local-runs.md`** 已过时：还写着 `claude/hbf-kv-study` 分支。改为 master 加 `refactor/modular` 的流程，以及现在的命令。
 5. **系统复查 R4–R9 的结果**：之前只做过抽查，没有完整审查。这是可选项，要不要做由用户决定。
 
 ### 8.4 实验方案讨论清单（代码完成后与用户讨论）
@@ -642,7 +644,7 @@ README 和 PLAN 由云端更新，这一轮不用改。
 - **写读干扰的到达过程口径**（M5 arrival）在寿命模拟里是可选项，默认仍是平均速率。
 - **AIC 查表**只覆盖 vllm 0.24.0 和 B200/H100/H200。权重放 HBF 的线性层仍用 roofline，因为 AIC 的 GEMM 表假设权重在 HBM。
 - **REPORT 中重构前的数字**用旧默认配置，需要 tag 复现。
-- **master 分支停在 11-24**，用户还没决定何时合并。
+- **三个旧分支待删除**（2.1 节）：云端代理不允许删除远端分支，需要用户操作。
 
 ### 8.7 本交接文档自身的待修正项
 
