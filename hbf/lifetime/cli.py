@@ -36,7 +36,20 @@ SPARSE_MODES = ("dense", "uniform_tokens", "uniform_pages", "sink_recent")
 
 
 def _list(text, kind=str, name="value"):
-    items = [item.strip() for item in str(text).split(",") if item.strip()]
+    """Comma-separated values. ``key=value`` pieces belong to the item before them (``kivi2:group=32,residual=128``
+    is one format) and a JSON object is one item (a model spec), so their own commas do not split them."""
+    text = str(text).strip()
+    if text.startswith("{"):
+        items = [text]
+    else:
+        items = []
+        for piece in (piece.strip() for piece in text.split(",")):
+            if not piece:
+                continue
+            if items and "=" in piece and ":" not in piece:
+                items[-1] += "," + piece
+            else:
+                items.append(piece)
     if not items:
         raise ValueError(f"--{name} needs at least one value")
     try:

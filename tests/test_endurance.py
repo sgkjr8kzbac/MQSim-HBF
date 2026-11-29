@@ -1128,3 +1128,10 @@ def test_read_time_clock_and_gpu_free_calibration(tmp_path):
     rows = analytic(geo, clock, w, x_values=(1e6,), **no_m5())
     assert len(rows) == 1 and rows[0]["avg_pec_per_day"] > 0
 
+
+
+def test_lifetime_lists_keep_format_parameters_and_model_json_whole():
+    from hbf.lifetime.cli import _list
+    assert _list("bf16,kivi2:group=32,residual=128") == ["bf16", "kivi2:group=32,residual=128"]
+    assert _list('{"preset": "llama-3.1-8b", "kv_heads": 4}') == ['{"preset": "llama-3.1-8b", "kv_heads": 4}']
+    assert _list("64,256", int) == [64, 256] and _list("chat,long32k") == ["chat", "long32k"]
