@@ -382,4 +382,135 @@ def test_clocks_actual_per_stack_load_and_striped_equivalence(tmp_path):
         assert rows[0]["tpot_p50_ms"] > 0
 
 
+def test_multistack_striped_matches_wide_single_stack_lifetime():
+    """R11.5: N-stack balanced striped lifetime matches a single N*1024-bank stack."""
+    from hbf.ext.system.clock import Clock
+    from hbf.ext.system.gpu import load_gpu
+    from hbf.frontend.trace.requests import Workload
+    from hbf.lifetime.geometry import Device, geometry_for
+    from hbf.lifetime.sim import SimOptions, simulate
+    from hbf.models import load_model
+
+    model = load_model("llama-3.1-8b")
+    gpu = load_gpu("b200")
+    geo, _ = geometry_for(model, "bf16")
+    w = Workload(input="fixed:4096", output="fixed:64", concurrency=8, arrival="closed")
+
+    dev4 = Device(topology="ocp", capacity_gib=64.0)
+    clk4 = Clock(model, gpu, geo, banks=1024, stacks=4)
+    sim4 = simulate(geo, clk4, w, dev4, SimOptions(
+        hours=0.02, warmup_h=0.0, stacks=4, stack_policy="striped", m5="off", stagger=False,
+    ))
+
+    dev_wide = Device(banks=4096, dies=256, banks_per_die=16, host_channels=64, capacity_gib=256.0)
+    clk_wide = Clock(model, gpu, geo, banks=4096, stacks=1)
+    sim_wide = simulate(geo, clk_wide, w, dev_wide, SimOptions(
+        hours=0.02, warmup_h=0.0, stacks=1, stack_policy=None, m5="off", stagger=False,
+    ))
+
+    assert sim4.result["mean_tpot_ms"] == pytest.approx(sim_wide.result["mean_tpot_ms"], rel=1e-6)
+    assert sim4.result["avg_pec_per_day"] == pytest.approx(sim_wide.result["avg_pec_per_day"], rel=0.01)
+    assert sim4.result["kv_write_gb_s"] == pytest.approx(sim_wide.result["kv_write_gb_s"], rel=0.01)
+    assert sim4.result["completed"] == sim_wide.result["completed"]
+
+
+def test_multistack_mqsim_n2_verification(tmp_path):
+    """R11.5: sequential single-process MQSim check on N=2 stacks (striped & unbalanced per_request)."""
+    from hbf.backends.mqsim.build import build as build_mqsim
+    from hbf.backends.mqsim.run import simulate as mqsim_simulate
+    from hbf.backends.mqsim.schedule import batches_from_trace
+    from hbf.backends.rounds.analysis import analyze_trace
+    from hbf.frontend.addrtrace import AddressTrace, iter_trace
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, generate_batch
+    from hbf.frontend.kv.tensors import Shape
+
+    binary = build_mqsim()
+    cfg2 = load("ocp", stacks=2, stack_interleave="page", blocks_per_plane=32)
+    cfg1 = replace(cfg2, stacks=1)
+    shape = Shape(1, 8, 128, 4096)
+
+    cases = (
+        ("striped", (BatchRequest(4096, 0), BatchRequest(4096, 0))),
+        ("per_request", (BatchRequest(4096, 0), BatchRequest(1024, 0))),
+    )
+    for pol, reqs in cases:
+        lay = PageTableLayout(cfg2, shape, BatchSpec(reqs, allocation="packed", stack_policy=pol))
+        meta, chunks_iter = iter_trace(
+            cfg2, lay, generate_batch(cfg2, lay, "dense"),
+            emit_placement_writes=True, expected_steps=(0,),
+        )
+        trace = AddressTrace(meta=meta, chunks=list(chunks_iter))
+        validate(cfg2, trace)
+        _, steps_r = analyze_trace(cfg2, trace.chunks, (1,), timing=True)
+        est_ns = float(steps_r[0]["est_batches_ns"])
+
+        # Run MQSim sequentially on stack 0 and stack 1 (never two MQSim processes concurrently).
+        mq_stack_ns = []
+        mq_reads = 0
+        for sid in range(2):
+            sub = trace_for_stack(cfg2, trace, sid)
+            validate(cfg1, sub)
+            batches = batches_from_trace(cfg1, sub.chunks)
+            _, layers_mq, _, _ = mqsim_simulate(cfg1, batches, tmp_path / f"mq-{pol}-s{sid}", binary)
+            read_layers = [r for r in layers_mq if r["step"] == 0]
+            mq_stack_ns.append(float(read_layers[0]["mqsim_ns"]) if read_layers else 0.0)
+            mq_reads += sum(len(b.requests) for b in batches if b.step == 0)
+        assert mq_reads == steps_r[0]["pages"]
+        slowest_mq = max(mq_stack_ns)
+        assert abs(est_ns - slowest_mq) / slowest_mq < 0.08, (
+            f"N=2 {pol}: rounds est_batches_ns={est_ns} vs slowest MQSim={slowest_mq} ({mq_stack_ns})"
+        )
+        if pol == "per_request":
+            assert mq_stack_ns[0] > mq_stack_ns[1] * 2.0
+
+
+def test_multistack_hbfsim_verification(tmp_path):
+    """R11.5: verify N=2 and N=4 stacks directly on HBFSim raw-physical backend."""
+    from hbf.backends.hbfsim.build import build as build_hbfsim
+    from hbf.backends.hbfsim.convert import convert_trace
+    from hbf.backends.hbfsim.run import simulate_batches
+    from hbf.backends.rounds.analysis import analyze_trace
+    from hbf.frontend.addrtrace import AddressTrace, iter_trace
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, generate_batch
+    from hbf.frontend.kv.tensors import Shape
+
+    hbfsim_bin = build_hbfsim(target="hbfsim")
+    shape = Shape(1, 8, 128, 8192)
+
+    # 1. N=1 vs N=2 vs N=4 balanced striped on 4 x 8192-token requests: HBFSim scales cleanly with stacks.
+    reqs4 = tuple(BatchRequest(8192, 0) for _ in range(4))
+    lat_by_n = {}
+    for n in (1, 2, 4):
+        cfg = load("ocp", stacks=n, stack_interleave="page", blocks_per_plane=32)
+        lay = PageTableLayout(cfg, shape, BatchSpec(reqs4, allocation="packed", stack_policy="striped"))
+        meta, chunks_iter = iter_trace(cfg, lay, generate_batch(cfg, lay, "dense"), prefill=False, expected_steps=(0,))
+        trace = AddressTrace(meta=meta, chunks=list(chunks_iter))
+        validate(cfg, trace)
+        _, steps_r = analyze_trace(cfg, trace.chunks, (1,), timing=True)
+        conv = convert_trace(cfg, trace)
+        assert conv.geometry.stacks == n
+        _, _, step_rows, stats = simulate_batches(cfg, conv, tmp_path / f"hbfsim-striped-n{n}", binary=hbfsim_bin)
+        hbf_ns = float(step_rows[0]["hbfsim_ns"])
+        est_ns = float(steps_r[0]["est_batches_ns"])
+        assert stats["total_read_pages"] == steps_r[0]["pages"]
+        assert 0.80 <= hbf_ns / est_ns <= 1.15, f"N={n} striped: hbfsim={hbf_ns} vs rounds={est_ns}"
+        lat_by_n[n] = hbf_ns
+    assert lat_by_n[4] < lat_by_n[2] * 0.65
+    assert lat_by_n[2] < lat_by_n[1] * 0.65
+
+    # 2. N=4 unbalanced per_request: HBFSim latency tracks the heaviest stack (stack 0).
+    cfg4 = load("ocp", stacks=4, stack_interleave="page", blocks_per_plane=32)
+    reqs_u = (BatchRequest(8192, 0), BatchRequest(1024, 0), BatchRequest(1024, 0), BatchRequest(1024, 0))
+    lay_u = PageTableLayout(cfg4, shape, BatchSpec(reqs_u, allocation="packed", stack_policy="per_request"))
+    meta_u, chunks_u = iter_trace(cfg4, lay_u, generate_batch(cfg4, lay_u, "dense"), prefill=False, expected_steps=(0,))
+    trace_u = AddressTrace(meta=meta_u, chunks=list(chunks_u))
+    _, steps_u = analyze_trace(cfg4, trace_u.chunks, (1,), timing=True)
+    _, _, step_rows_u, stats_u = simulate_batches(
+        cfg4, convert_trace(cfg4, trace_u), tmp_path / "hbfsim-unbal-n4", binary=hbfsim_bin
+    )
+    assert stats_u["total_read_pages"] == steps_u[0]["pages"]
+    assert 0.80 <= float(step_rows_u[0]["hbfsim_ns"]) / float(steps_u[0]["est_batches_ns"]) <= 1.15
+
+
+
 
