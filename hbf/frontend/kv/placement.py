@@ -661,7 +661,12 @@ def _flush_keys(event, heads):
 
 
 def place_batch(cfg, shape, spec, tensors, tokens_per_page, *, meta=None):
-    """Page table and write history of ``spec`` (one stack)."""
+    """Page table and write history of ``spec`` (one or N stacks)."""
+    if cfg.stacks > 1 and spec.allocation in ("layer_major", "vllm_pool"):
+        raise ValueError(
+            f"Multi-stack snapshot placement (stacks={cfg.stacks}) does not support "
+            f"allocation={spec.allocation!r}; use packed or dedicated"
+        )
     if meta is None:
         _, hbf, _, meta, _, _ = _compile_tensors(shape, tensors, spec.kv_spec)
         if spec.kv_spec is not None:

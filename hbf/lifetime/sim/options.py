@@ -107,3 +107,8 @@ class SimOptions:
             raise ValueError(f"stack_policy must be one of {STACK_POLICIES}")
         if self.stack_assign not in STACK_ASSIGNMENTS:
             raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")
+        if self.stack_policy is not None and self.stacks > 1 and self.policy in ("layer_major", "vllm_pool"):
+            raise ValueError(
+                f"Multi-stack simulation (stacks={self.stacks}, stack_policy={self.stack_policy!r}) "
+                f"does not support policy={self.policy!r}; use packed, dedicated, or hbm_decode"
+            )

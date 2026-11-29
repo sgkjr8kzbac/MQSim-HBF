@@ -269,6 +269,11 @@ def configure(args):
         raise ValueError("--read-share must be in (0, 1]")
     if args.partition != "none" and args.alloc not in ("packed", "dedicated", "hbm_decode"):
         raise ValueError("--partition applies to packed, dedicated and hbm_decode")
+    if args.stack_policy != "none" and args.stacks > 1 and args.alloc in ("layer_major", "vllm_pool"):
+        raise ValueError(
+            f"--stack-policy {args.stack_policy} with --stacks {args.stacks} does not support "
+            f"--alloc {args.alloc}; use packed, dedicated, or hbm_decode"
+        )
     if args.m5 == "suspend" and args.suspend_ns is None:
         raise ValueError("--m5 suspend needs --suspend-ns (OCP v0.7.0 has no suspend; the value is product specific)")
     val_ctx = _calib_context(workloads[0], args.calib_context)
