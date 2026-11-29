@@ -22,7 +22,7 @@
 
 ## 二、里程碑
 
-顺序：**R10 → R11 → R12 → R14；R13 与 R11、R12 并行（主要改 `ext/system`）；R14 在 R12、R13 之后**。每个里程碑完成后停下来，等云端审查。代码部分全部完成后，再与用户讨论五项实验怎么跑（见第三节），本阶段不写实验方案、不跑大实验。
+顺序：**R10 → R11 → R12（先做 R12.0 精简和去重）→ R14；R13 与 R11、R12 并行（主要改 `ext/system`）；R14 在 R12、R13 之后**。每个里程碑完成后停下来，等云端审查。代码部分全部完成后，再与用户讨论五项实验怎么跑（见第三节），本阶段不写实验方案、不跑大实验。
 
 ### R10 基础
 
@@ -73,6 +73,18 @@
 6. **小实验：** Mooncake 切片，N = 2 / 4 / 8，两种放置对比：TPOT 分布、各 stack 负载不均系数、写读干扰波及的请求比例、P/E。
 
 ### R12 放置与回收
+
+0. **先精简和去重（R12.0，在 R12 其他条目之前做，每条单独提交）。**
+   - **删除旧模式：**
+     - `layer_major` 放置：包括 `--alloc layer_major`、寿命模型里的 `_wave`/`_end_wave`、解析模型的 `layout_rounds` 特例、`refresh=auto` 中为它选 `replay` 的分支，以及相关测试。REPORT 中用到它的旧表格注明“该模式已删除，结果为历史记录”。
+     - `--plane-rule lockstep`（读命令要求同块号、同页号）。规范 §5.3.1 的读按 bank 独立；MQSim 的 `T-PLANE` 补丁不动，只是 Python 侧不再提供这个选项。
+     - `256x4` 预设。通用的 `<channels>x<chips>` 解析保留。
+     - 从未被调用的 `frontend/trace/requests.py::with_overrides`。
+   - **保留，不要删：** `replay` 刷新（规范 §5.7 的原址重写，地址静态时的刷新方式，R6 已用 MQSim 核对）；`cwdp` 映射和 `16x64`、`64x16` 预设（MQSim 把 chip 当 plane、按 plane 阻塞的对照要用，见 `scripts/r5_write_interference.py`）。
+   - **共享放置决策层：** 快照路径（`frontend/kv/placement.py`）、寿命路径（`lifetime/sim/`）和页级时间线（`frontend/timeline.py`）共用一个模块，决定请求放在哪个 stack、哪个分区，前缀存几份（`prefix_scope`），写到哪类写入前沿；三条路径只按各自的粒度执行。时间线补上多 stack，使多 stack 的寿命结果也能用 MQSim 逐页核对；如果暂时做不到，在文档和报错里写明它只支持单 stack。时间线、`frontend/refresh.py`、`lifetime/counts.py` 只供验证使用，移到 `hbf/verify/`。
+   - **选项只定义一次：** 以 `SimOptions`（快照路径为 `BatchSpec`）为唯一定义，自动生成 `hbf lifetime` 的命令行参数和 `run.py` 的配置键映射。不常用的参数可以改为只在配置文件里设置。验收标准：加一个新选项，只需改一处定义加上逻辑本身。
+   - **合并时钟里的重复代码：** `lifetime/clock.py` 的 `_per_stack_loads` 和 `ext/system/clock.py` 的 `_per_stack_rounds` 合成一个核心函数，两个时钟共用。
+   - **验收：** 除删除的模式外，默认输出不变；全量测试通过；在汇报里给出删除和合并前后的代码行数。
 
 1. **`dedicated` 作为正式对照。** 事件模拟已经支持 `dedicated`，要补上它在多 stack（R11）下的行为，并写进寿命实验的对照组（对应 SPLASH 和 FlashAccel 的请求独占段）。
 2. **按寿命分组的写入前沿。** 在现有 `--separate-prefix` 和 `frontiers="class"` 的基础上，增加按请求开始时间或预计输出长度分桶的写入前沿（对应 HBFlex §5.4）。
