@@ -1244,6 +1244,42 @@ R13 在 `hbf/ext/system/` 接入 NVIDIA AIConfigurator 实测算子表（固定�
 
 全部 14 组最大绝对步时误差为 **11.77%**（满足 ≤ 15% 目标）：`all-hbm` 误差仅 3.0%–5.6%，混合配置中 70B 为 4.9%–5.4%、8B 为 11.1%–11.8%（差值主要来自 HBFSim `HBF_LOGICAL` 路径上的主机 HBM 映射表访问、ECC 解码与 224 B OOB 传输开销）。
 
+## R14 权重放 HBF
+
+在替换（`replace`）与全 HBF（`hbf_only`）封装下，70B 等稠密模型的权重无法全部装入 HBM。R14 新增权重放置选项 `weights = hbm | hbf | split`（默认 `hbm` 保持现有输出逐字节不变；`split` 支持按比例 `--weight-hbf-frac` 或按层数 `--weight-hbf-layers` 切分；当前仅支持稠密模型，MoE 显式报错）：
+
+- **前端确定性条带（[hbf/frontend/weights.py](hbf/frontend/weights.py)）**：HBF 权重作为运行开始前已驻留的只读区域写入 `addr.json` 的 `resident`，参照 FLINT 按确定性条带铺满全部 HBF stack 与 bank，每个 decode 步与每次 prefill 迭代读取全部 HBF 权重页；`rounds` 与 MQSim 均可直接对权重 + KV 联合轨迹计时（见 [tests/test_r14_weights.py](tests/test_r14_weights.py)）。
+- **系统计时与容量检查（[hbf/ext/system/evaluate.py](hbf/ext/system/evaluate.py)、[hbf/ext/system/clock.py](hbf/ext/system/clock.py)）**：`ext/system` 将 HBF 权重读取从 HBM 迁至 HBF 侧（按 `serial` / `stream` / `prefetch` 重叠规则计入 HBF 读时延与带宽），并复用 R13.5 的 `check_hbm_capacity` 校验 HBM 剩余空间（例如 B200 `replace 4+4` / `1+7` 原本装不下 70B BF16 权重，改为 `weights=hbf` 后 HBM 校验通过）。
+- **寿命与读干扰刷新（[hbf/lifetime/sim/](hbf/lifetime/sim/)）**：寿命模拟器新增常驻权重区域，与 KV 默认隔离写入前沿和擦除段；每个 decode 步按满度向权重块累加读计数，达到读干扰阈值 `X` 后复用现有搬移刷新逻辑（且稀疏 KV 的 `share` 不影响稠密权重的全量读计数）。
+
+### R14.6 解析式与 FLINT 图 14 合理性对照（[scripts/r14_weights_crosscheck.py](scripts/r14_weights_crosscheck.py)、[evidence/r14-flint-sanity.csv](evidence/r14-flint-sanity.csv)）
+
+在 Llama-3.1-70B BF16、8 stack × 512 GiB、`weights=hbf`、零 KV 写入（`policy=hbm_decode`，`kv_write_gb_s = 0.0`）且关闭读干扰量化松弛（`rd_slack = 0.0`）下核对解析刷新周期 $T = X / (\text{ppb} \times \text{steps/s})$（尾段填充度 $f_s < 1$ 按 $f_s^2$ 贡献页刷新速率），并与 FLINT 参数（$X = 10^6$、$\text{ppb} = 1,024$、50 token/s）的图 14 寿命量级对照：
+
+| 工况 | `banks` / `ppb` / `X` | 步频（steps/s） | 解析周期 (s) | 模拟周期 (s) | 周期误差 | 单块日均 P/E | 单块到 1e5 P/E | 整盘磨损均衡到 1e5 P/E |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `analytic_ocp_x1e5_50sps` | 1,024 / 256 / 1e5 | 50.0 | 7.812 | 7.826 | +0.18% | 11,039.8 | 9.06 天 | 0.77 年 |
+| `analytic_ocp_x1e6_50sps` | 1,024 / 256 / 1e6 | 50.0 | 78.125 | 78.267 | +0.18% | 1,103.9 | 90.59 天 | 7.74 年 |
+| `flint_b1_50toks_50sps`（`B=1`） | 512 / 1,024 / 1e6 | 50.0 | 19.531 | 19.566 | +0.18% | 4,415.8 | **22.65 天** | 1.93 年 |
+| `flint_b16_50toks_3p125sps`（`B=16`） | 512 / 1,024 / 1e6 | 3.125 | 312.500 | 313.104 | +0.19% | 276.0 | 362.39 天 | 30.97 年 |
+
+四组工况模拟刷新周期与解析式的偏差仅 **+0.18%–+0.19%**（来自整数步进 $\lceil X/\text{ppb}\rceil$ 向上取整）；FLINT 参数在 `B=1`、50 token/s 下单个满权重块到 $10^5$ P/E 的寿命为 **22.65 天**，与 FLINT 图 14 报告的热块 7–33 天 / 几何均值 29 天处于同一量级（批大小增至 `B=16`、总吞吐仍为 50 token/s 时，因权重按步复用 16 倍，步频降为 3.125 steps/s，寿命相应延长 16 倍至约 1 年）。
+
+### R14.6 ServeLoop（`weights-hbf-kv-hbm`）+ HBFSim 时序交叉核对（[evidence/r14-weights-crosscheck.csv](evidence/r14-weights-crosscheck.csv)）
+
+沿用固定提交 `hbf/serveloop.commit`（`7d5d7a4b767d`）和 `hbf/hbfsim.commit`（`8ab183cc5117`），使用 ServeLoop 原生 `weights-hbf-kv-hbm` 放置策略在 HBM4 + HBF 配置上核对 6 组 70B（W8 / BF16）与 8B（BF16）工况（目标误差 ≤ 15%）：
+
+| 工况 | 模型 | 封装配置 | `B` / `ctx` | HBFSim+ServeLoop 步时 (ms) | 本时钟步时 (ms) | 步时误差 | HBF 带宽（参 / 本，GB/s） | 带宽误差 |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| `70b_w8_6hbm_2hbf_b1` | 70B W8 | `replace 6+2` | 1 / 1K | 133.143 | 132.674 | -0.35% | 522.1 / 523.9 | +0.33% |
+| `70b_w8_4hbm_4hbf_b1` | 70B W8 | `replace 4+4` | 1 / 1K | 66.856 | 66.409 | -0.67% | 1,039.8 / 1,046.6 | +0.65% |
+| `70b_w8_2hbm_6hbf_b4` | 70B W8 | `replace 2+6` | 4 / 2K | 45.150 | 44.966 | -0.41% | 1,539.7 / 1,545.6 | +0.38% |
+| `70b_bf16_4hbm_4hbf_b1` | 70B BF16 | `replace 4+4` | 1 / 1K | 133.144 | 132.689 | -0.34% | 1,044.0 / 1,047.6 | +0.34% |
+| `8b_bf16_4hbm_4hbf_b4` | 8B BF16 | `replace 4+4` | 4 / 2K | 14.555 | 14.488 | -0.45% | 1,031.3 / 1,036.0 | +0.45% |
+| `8b_bf16_2hbm_6hbf_b4` | 8B BF16 | `replace 2+6` | 4 / 2K | 9.776 | 9.940 | +1.68% | 1,535.4 / 1,510.0 | -1.66% |
+
+全部 6 组工况的 HBM 容量校验均通过，步时最大绝对误差 **1.68%**、HBF 带宽最大绝对误差 **1.66%**（均远低于 15% 目标）。
+
 ## 规范一致性审查（OCP HBF v0.7.0）
 
 第 1 阶段之后，由两个子代理先后对照 OCP HBF 规范 v0.7.0 审查并互相核实，关键数字另行复算。页码取自规范 PDF 页脚。结论：独立 plane 的结果都有效；页在 plane 内的偏移不符合规范，影响所有 lockstep 和条带布局的结论；另有两项配置能力缺失和若干文档措辞问题。
