@@ -65,6 +65,7 @@
 |---|---|---|---|---|
 | G1 | `ext/system/aic.py` 的 `query_context_attention_ms`、`query_generation_attention_ms` | “按 lane 顺序找第一个有该键的网格”的循环写了两遍 | 抽成 `_first_lane_grid` | 已改（E 批） |
 | G2 | `verify/timeline.py` 的 `build_timeline` | 一个函数 786 行，靠几十个嵌套闭包共享状态，相当于一个页级模拟器，难读、难测 | 建议改写成类（像 `lifetime/sim` 的 `Simulator` 那样拆成方法）。改动近 800 行，只有 R6、R7、R12 的校验测试用它，本分支不改 | 未改，记录 |
+| G4 | `ext/system/clock.py` 的 `Clock.step` | “按层几何”和“统一几何”两个分支各写一遍组装 `evaluate` 的元数据、调用 `evaluate`、计算各层空闲间隙（约 40 行重复） | 抽成 `_evaluate`、`_gaps` 两个方法 | 已改（E 批） |
 | G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 
 ### F. 可能的问题（会改变输出，本分支不改，需要决定）
@@ -89,4 +90,6 @@
 - **A 批：** 21 组运行与 master 基线逐字节相同。
 - **B、C 批：** 21 组运行逐字节相同；两组 sweep 网格（共 20 个点，走 `pipeline` 不落盘的流式分支）的 `summary.csv` 逐字节相同；`RUN_KEY_MAP`、`LIFETIME_KEY_MAP` 新旧字典相等。
 - **E 批（含 G1）：** 144 组默认选项对照、576 组权重对照都与改前相同；21 组运行逐字节相同（c8 确认走的是 AIC 查表）；`test_aic.py` 在有 AIC 表时 8 项通过。
+- **G4：** 6 组走 TPOT 时钟的 lifetime 运行（含 `--kv-spec hybrid` 的按层几何、`--weights hbf/split`、`--stack-policy striped/per_request`、`--ucie-grade`、`--shared-link-gb-s`、`--overlap prefetch:1`），改前（批 A 的工作树）和改后逐字节相同。
+- **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **不涉及 MQSim 的 13 个测试文件**（system、sweep、batch、kvspec、selection、formats、imports、core_without_ext、packaging、engine、endurance、timing、interference）：387 passed。

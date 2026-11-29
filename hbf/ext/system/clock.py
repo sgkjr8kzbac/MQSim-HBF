@@ -90,6 +90,33 @@ class Clock(StepClock):
             })
         return desc
 
+    def _evaluate(self, rows, b, all_stacks):
+        """(step row, layer rows) of ``evaluate`` for one step of ``b`` requests (per stack unless all_stacks)."""
+        meta = ({"batch": b, "stacks": self.stacks, "analysis_batch": b, "all_stacks": True,
+                 "selection": self.selection, "kv_format": self.kv_format}
+                if all_stacks else
+                {"batch": b * self.stacks, "stacks": self.stacks, "analysis_batch": b,
+                 "selection": self.selection, "kv_format": self.kv_format})
+        if self.weight_split.has_hbf_weights:
+            meta |= {
+                "hbf_banks": self.banks, "hbf_read_ns": self.read_ns,
+                "hbf_round_ns": self.round_ns, "hbf_layer_ns": self.layer_ns,
+                "hbf_page_bytes": getattr(self.geometry, "page_bytes", 4096),
+                "ucie_grade": self.ucie_grade, "host_channels": self.host_channels,
+            }
+        result = evaluate(rows, self.model, self.gpu, self.options, meta)
+        return result.steps[0], result.layers
+
+    def _gaps(self, row, layers, h):
+        """Per-layer HBF idle gaps of one step; the TPOT not covered by reads and gaps goes to layer 0."""
+        if not math.isfinite(row["tpot_hbf_est_ns"]):
+            return [math.inf] * len(layers)
+        attn = [x["attn_staged_ns" if self.options.staged else "attn_ns"] for x in layers]
+        gaps = hbf_gaps(h, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
+                        self.options.overlap, self.options.staged)
+        gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h) - sum(gaps))
+        return gaps
+
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
              *, req_stacks=None, stack_policy=None, read_placement=None):
         """StepTime of one decode step, or None when nothing runs."""
@@ -165,28 +192,9 @@ class Clock(StepClock):
                 h.append(est)
             rows = [{"step": 0, "layer": l, "est_ns": h[l], "bound_ns": layer_rounds[l] * self.read_ns}
                     | layer_demands[l] for l in range(self.model.layers)]
-            meta = ({"batch": b, "stacks": self.stacks, "analysis_batch": b, "all_stacks": True,
-                     "selection": self.selection, "kv_format": self.kv_format}
-                    if all_stacks else
-                    {"batch": b * self.stacks, "stacks": self.stacks, "analysis_batch": b,
-                     "selection": self.selection, "kv_format": self.kv_format})
-            if self.weight_split.has_hbf_weights:
-                meta |= {
-                    "hbf_banks": self.banks, "hbf_read_ns": self.read_ns,
-                    "hbf_round_ns": self.round_ns, "hbf_layer_ns": self.layer_ns,
-                    "hbf_page_bytes": getattr(geo, "page_bytes", 4096),
-                    "ucie_grade": self.ucie_grade, "host_channels": self.host_channels,
-                }
-            result = evaluate(rows, self.model, self.gpu, self.options, meta)
-            row, layers = result.steps[0], result.layers
-            attn = [x["attn_staged_ns" if self.options.staged else "attn_ns"] for x in layers]
+            row, layers = self._evaluate(rows, b, all_stacks)
             h_eff = [x["hbf_est_ns"] for x in layers] if self.weight_split.has_hbf_weights else h
-            if math.isfinite(row["tpot_hbf_est_ns"]):
-                gaps = hbf_gaps(h_eff, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
-                                self.options.overlap, self.options.staged)
-                gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h_eff) - sum(gaps))
-            else:
-                gaps = [math.inf] * len(layers)
+            gaps = self._gaps(row, layers, h_eff)
             if self.weight_split.has_hbf_weights:
                 eff_rounds = tuple(r_l + w_r for r_l, w_r in zip(layer_rounds, self._weight_layer_rounds))
                 w_pages_mean = sum(self._weight_layer_pages) / len(self._weight_layer_pages)
@@ -226,28 +234,9 @@ class Clock(StepClock):
             ))
         rows = [{"step": 0, "layer": layer, "est_ns": est, "bound_ns": rounds * self.read_ns} | d
                 for layer in range(self.model.layers)]
-        meta = ({"batch": b, "stacks": self.stacks, "analysis_batch": b, "all_stacks": True,
-                 "selection": self.selection, "kv_format": self.kv_format}
-                if all_stacks else
-                {"batch": b * self.stacks, "stacks": self.stacks, "analysis_batch": b,
-                 "selection": self.selection, "kv_format": self.kv_format})
-        if self.weight_split.has_hbf_weights:
-            meta |= {
-                "hbf_banks": self.banks, "hbf_read_ns": self.read_ns,
-                "hbf_round_ns": self.round_ns, "hbf_layer_ns": self.layer_ns,
-                "hbf_page_bytes": getattr(geo, "page_bytes", 4096),
-                "ucie_grade": self.ucie_grade, "host_channels": self.host_channels,
-            }
-        result = evaluate(rows, self.model, self.gpu, self.options, meta)
-        row, layers = result.steps[0], result.layers
-        attn = [x["attn_staged_ns" if self.options.staged else "attn_ns"] for x in layers]
+        row, layers = self._evaluate(rows, b, all_stacks)
         h = [x["hbf_est_ns"] for x in layers] if self.weight_split.has_hbf_weights else [est] * len(layers)
-        if math.isfinite(row["tpot_hbf_est_ns"]):
-            gaps = hbf_gaps(h, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
-                            self.options.overlap, self.options.staged)
-            gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h) - sum(gaps))
-        else:
-            gaps = [math.inf] * len(layers)
+        gaps = self._gaps(row, layers, h)
         if self.weight_split.has_hbf_weights:
             eff_rounds = rounds + max(self._weight_layer_rounds, default=0)
             w_pages_mean = sum(self._weight_layer_pages) / len(self._weight_layer_pages)
