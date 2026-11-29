@@ -1128,3 +1128,25 @@ def test_read_time_clock_and_gpu_free_calibration(tmp_path):
     rows = analytic(geo, clock, w, x_values=(1e6,), **no_m5())
     assert len(rows) == 1 and rows[0]["avg_pec_per_day"] > 0
 
+
+
+class _BatchSwitchClock(ConstantClock):
+    """TPOT that drops sharply above a batch threshold, so the analytic batch iteration oscillates."""
+
+    def __init__(self, slow_ns, fast_ns, threshold):
+        super().__init__(slow_ns)
+        self.slow_ns, self.fast_ns, self.threshold = slow_ns, fast_ns, threshold
+
+    def step(self, contexts, *args, **kwargs):
+        self.tpot_ns = self.slow_ns if len(contexts) < self.threshold else self.fast_ns
+        return super().step(contexts, *args, **kwargs)
+
+
+def test_analytic_reports_tpot_of_the_reported_batch_when_iteration_does_not_converge():
+    """F2: a Poisson batch that alternates 1 <-> 10 never converges; TPOT must match the final batch."""
+    geometry, _ = geometry_for(LLAMA8, "bf16")
+    clock = _BatchSwitchClock(slow_ns=1e9, fast_ns=1e7, threshold=5)
+    w = Workload(input="fixed:1024", output="fixed:10", arrival="poisson", rate=1.0)
+    row = analytic(geometry, clock, w, x_values=(1e6,), align="none", **no_m5())[0]
+    expected = clock.step(np.full(row["mean_batch"], 1024)).tpot_ns / 1e6
+    assert row["mean_tpot_ms"] == pytest.approx(expected)

@@ -79,6 +79,10 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         if new_b == b:
             break
         b = new_b
+    else:  # no fixed point in 40 rounds (e.g. b alternates): time the batch that is reported
+        step = step_of(b)
+        tpot = step.tpot_ns / 1e9
+        call_s = n_out * tpot
     if active is not None:
         calls_per_s = active / (call_s + w.think_s) if sessions else b / call_s
     else:

@@ -791,8 +791,9 @@ def evaluate(layer_rows, model, gpu, options, meta):
                 "attn_staged_ns": max(compute, _hbm_read_ns((row["hbm_bytes"] + kv_burst_l) * scale, bandwidth)),
                 "attn_flops": attn_flops,
             })
-            link_bytes_l = (row["burst_bytes"] * (1 if meta["all_stacks"] else pkg.hbf_stacks)
-                            if (weights_in_trace and has_hbf_weights) else kv_burst_l * scale)
+            # Shared link: KV of the whole batch, plus the layer's resident weights when the trace holds them.
+            link_bytes_l = kv_burst_l * scale + (weight_split.layer_hbf_bytes[layer]
+                                                 if (weights_in_trace and has_hbf_weights) else 0.0)
             kv_est, kv_bound = _apply_shared_link_floor(
                 row["est_ns"], row["bound_ns"], link_bytes_l, pkg.shared_link_gb_s,
             )

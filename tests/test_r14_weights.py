@@ -759,3 +759,26 @@ class TestMainCommandOptionWiring:
 
 
 
+
+
+def test_shared_link_floor_with_weights_in_trace_scales_kv_by_batch_share():
+    """F1: with weights in the trace, the shared-link floor counts KV x (B / ceil(B/N)) plus the layer's
+    total weight bytes, as without weights in the trace; B = 30 on N = 4 stacks is the uneven case."""
+    from hbf.ext.system.evaluate import SystemOptions, evaluate
+    from hbf.ext.system.gpu import load_gpu
+
+    m = _small_dense_model(layers=4, hidden=1024, q_heads=8, kv_heads=4, head_dim=128, intermediate=2048, vocab=4096)
+    split = resolve_weight_split(m, "hbf")
+    batch, stacks, link_gb_s, kv_bytes = 30, 4, 50.0, 1_000_000
+    analysis_batch = -(-batch // stacks)
+    rows = [{"step": 0, "layer": layer, "est_ns": 1.0, "bound_ns": 1.0,
+             "burst_bytes": kv_bytes + split.layer_hbf_bytes[layer] / stacks, "hbm_bytes": 0,
+             "attended_tokens": analysis_batch * m.kv_heads * 256, "dequant_ops": 0}
+            for layer in range(m.layers)]
+    meta = {"batch": batch, "stacks": stacks, "analysis_batch": analysis_batch, "selection": "static",
+            "kv_format": "bf16", "weights_in_trace": True}
+    result = evaluate(rows, m, load_gpu("b200"), SystemOptions(weights="hbf", shared_link_gb_s=link_gb_s), meta)
+    scale = batch / analysis_batch
+    for layer, row in enumerate(result.layers):
+        expected = (kv_bytes * scale + split.layer_hbf_bytes[layer]) / link_gb_s
+        assert row["hbf_bound_ns"] == pytest.approx(expected)

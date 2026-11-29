@@ -137,12 +137,14 @@
 | L3 | `test_plane.py` 的 `test_cache_read_priority_and_window` | 建了一个 `cfg` 没用（循环里另建了配置） | 删除 | 已改（L 批） |
 | L4 | `test_aic.py` 的 `_make_rows` 与 `test_packaging.py` 的 `_rows` | 两个构造假层行的辅助函数结构相同，只是默认值不同 | 可以合进 `conftest.py`，收益小，不改 | 不改 |
 
-### F. 可能的问题（会改变输出，本分支不改，需要决定）
+### F. 可能的问题（会改变输出）
 
-| 编号 | 位置 | 现象 | 影响 |
+这两项在 `claude/code-cleanup` 上没有改，改在另一个分支 `claude/code-cleanup-fixes`（基于 `claude/code-cleanup`）上，每项先写一个能复现问题的测试，确认它在旧代码上失败，再修。这样 `claude/code-cleanup` 保持“不改输出”，可以直接合并；修 bug 的分支要不要合，由你决定。
+
+| 编号 | 位置 | 现象 | 影响和改法 |
 |---|---|---|---|
-| F1 | `evaluate()` 里 `link_bytes_l` | 权重在轨迹里（`weights_in_trace`）时，共享链路下限按 `burst_bytes × stacks` 计算，其中的 KV 部分乘的是 stacks；权重不在轨迹里时，KV 乘的是 `scale = B / ceil(B/N)`。B 能被 N 整除时两者相等；不能整除时，前者把 KV 多算了一点 | 只在同时满足“设了 `--shared-link-gb-s`、`--weights hbf/split`、B 不能被 stacks 整除”时出现，结果偏保守。要改的话写成 `kv_burst_l × scale + 该层权重总字节` |
-| F2 | `lifetime/analytic.py` 的 `analytic` | 批大小用不动点迭代求（最多 40 轮）。若 40 轮内不收敛（例如在两个值之间来回跳），循环结束时 `b` 已更新为新值，而 `step`、`tpot` 仍是按上一轮的 `b` 算的，两者对不上 | 只在迭代不收敛时出现，没有遇到过。要改的话可以在不收敛时取最后两轮的较大值并重算一次 `step`，或者报警告 |
+| F1 | `evaluate()` 里 `link_bytes_l` | 权重在轨迹里（`weights_in_trace`）时，共享链路下限按 `burst_bytes × stacks` 计算，其中的 KV 部分乘的是 stacks；权重不在轨迹里时，KV 乘的是 `scale = B / ceil(B/N)`。B 能被 N 整除时两者相等；不能整除时，前者把 KV 多算了一点 | 只在同时满足“设了 `--shared-link-gb-s`、`--weights hbf/split`、B 不能被 stacks 整除”时出现，结果偏保守。**已在 `claude/code-cleanup-fixes` 改为 `kv_burst_l × scale + 该层权重总字节`**，与权重不在轨迹里时一致；B 能整除或 `all_stacks` 时结果不变。新测试 `test_shared_link_floor_with_weights_in_trace_scales_kv_by_batch_share`（B=30、N=4）在旧代码上差 5000 ns/层，修后通过 |
+| F2 | `lifetime/analytic.py` 的 `analytic` | 批大小用不动点迭代求（最多 40 轮）。若 40 轮内不收敛（例如在两个值之间来回跳），循环结束时 `b` 已更新为新值，而 `step`、`tpot` 仍是按上一轮的 `b` 算的，两者对不上 | 只在迭代不收敛时出现，没有遇到过。**已在 `claude/code-cleanup-fixes` 改为不收敛时按最后的 `b` 重算一次 `step`**，收敛的情况结果不变。新测试用一个批大小超过阈值时 TPOT 骤降的时钟，让 Poisson 负载的 `b` 在 1 和 10 之间来回跳，在旧代码上失败，修后通过 |
 
 ### D. 审查覆盖范围
 
