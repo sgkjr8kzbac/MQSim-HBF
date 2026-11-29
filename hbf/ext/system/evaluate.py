@@ -1211,7 +1211,10 @@ def main(argv=None):
     add_options(parser, WeightOptions, defaults_to_none=True)
     parser.add_argument("--output", type=Path, help="output directory (default: RUN_DIR)")
     args = parser.parse_args(argv)
-    meta = json.loads((args.run_dir / "meta.json").read_text())
+    try:
+        meta = json.loads((args.run_dir / "meta.json").read_text())
+    except OSError as error:
+        parser.error(f"{args.run_dir} is not a finished run directory ({error})")
     system = dict(meta.get("system") or {})
     if meta.get("weights") and "weights_in_trace" not in system:
         system["weights_in_trace"] = True
@@ -1237,7 +1240,7 @@ def main(argv=None):
         options = SystemOptions(**opt_values)
         check_shape(meta.get("shape"), model, system_meta(system)["analysis_batch"])
         result = evaluate(read_layers(args.run_dir / "analysis_layers.csv"), model, gpu, options, system)
-    except (ValueError, NotImplementedError) as error:
+    except (OSError, ValueError, NotImplementedError) as error:
         parser.error(str(error))
     out_dir = args.output or args.run_dir
     write_outputs(result, out_dir)
