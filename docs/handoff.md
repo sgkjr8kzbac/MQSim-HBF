@@ -646,7 +646,7 @@ README 和 PLAN 由云端更新，这一轮不用改。
    - ~~CLI 帮助里引用了已经不存在的路径：`hbf/formats.py`、`hbf/kvspec.py`（`hbf/cli.py`、`hbf/lifetime/cli.py`），以及 `hbf/configs/gpus.json`（实际在 `hbf/ext/system/gpus.json`）。~~ 已在 `claude/code-cleanup` 分支改正（[code-review.md](code-review.md) 的 H 批，连同其他旧模块名一起），合进 master 后这一条就完成了。
 2. **PLAN.md**：更新“最后更新”行、第 5 阶段状态和任务表。
 3. **REPORT 拆分**：拆成“当前结论”（按五项组织，只放现行默认配置下的结论）和“历史记录”（各阶段过程、旧默认值下的数字、审查记录）。用户和云端讨论过这件事，还没做。
-4. **`docs/local-runs.md`** 已过时：还写着 `claude/hbf-kv-study` 分支。改为 master 加 `refactor/modular` 的流程，以及现在的命令。
+4. ~~**`docs/local-runs.md`** 已过时：还写着 `claude/hbf-kv-study` 分支。改为 master 加 `refactor/modular` 的流程，以及现在的命令。~~ 分支流程和测试预期已在 `claude/code-cleanup` 改正（code-review.md 的 J1）；各任务的扫描网格还是第 2 阶段的，以后按需要更新。
 5. **系统复查 R4–R9 的结果**：之前只做过抽查，没有完整审查。这是可选项，要不要做由用户决定。
 
 ### 8.4 实验方案讨论清单（代码完成后与用户讨论）

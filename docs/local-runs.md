@@ -1,19 +1,19 @@
 # 本地测试与实验清单
 
-为了节省云端额度，测试和实验放在本地跑：代码修改在云端分支上完成，你拉到本地运行，把汇总结果提交回分支。分析结果、写报告时，我只需要读这些汇总 CSV。
+为了节省云端额度，测试和实验放在本地跑：`master` 是主线，本地在 `refactor/modular` 上工作（它总能快进到 `master`），把汇总结果提交到 `refactor/modular`，云端审查后合进 `master`（流程见 [handoff.md](handoff.md) 第 2 节）。分析结果、写报告时，云端只需要读这些汇总 CSV。
 
 ## 准备
 
 ```bash
-git fetch origin claude/hbf-kv-study
+git fetch origin
 ```
 
 ```bash
-git checkout claude/hbf-kv-study
+git checkout refactor/modular
 ```
 
 ```bash
-git pull origin claude/hbf-kv-study
+git merge --ff-only origin/master
 ```
 
 ```bash
@@ -32,7 +32,7 @@ evidence/scripts/run_local.sh tests
 
 | 任务 | 内容 | 时间（参考） | 内存 | 结果文件 | 需要检查什么 |
 |---|---|---|---|---|---|
-| `tests` | 完整测试 | 约 15 分钟 | MQSim 峰值约 4.2 GB | `evidence/pytest/local-<时间>.log` | 最后一行应为"N passed, 3 xfailed"（3 项 xfail 是已知的 T5/T8 偏差），没有 failed |
+| `tests` | 完整测试 | 约 11–15 分钟 | MQSim 峰值约 4.2 GB | `evidence/pytest/local-<时间>.log` | 最后一行应为"N passed, 1 skipped, 3 xfailed"（3 项 xfail 是已知的 T5/T8 偏差，1 项 skip 是缺少 AIC 表或校验 CSV 时跳过的测试），没有 failed。只想快速检查时可以按 README 加 `-m 'not scale'`，省掉约 6 分钟的全器件矩阵测试 |
 | `phase2a` | 第 2 阶段 A 的四组扫描（1,140 个点） | 3 进程约 15 分钟 | 每进程 < 1 GB | `evidence/phase2a/*.csv` | 与仓库中已有的 CSV 一致（`git diff --stat evidence/phase2a`，应无数值变化） |
 | `mqsim` | 15 个 MQSim 核对点 | 约 5 分钟 | 4.2 GB，严格单进程 | `evidence/phase2a/mqsim-confirm.csv` | `error` 列都在 −5.5% 到 0.5% 之间 |
 | `placement` | E5.1/E5.2：各分配方式的写顺序合法性与读并行度（96 个点） | 2 进程约 15 分钟 | 最大的点约 5 GB/进程 | `evidence/phase2b/placement.csv` | `status` 都是 ok；`layer_major`、`vllm_pool` 在有生成 token 时 `write_legal` 为 False，`dedicated`、`packed` 为 True |
@@ -50,7 +50,7 @@ git commit -m "Local runs: <任务名>"
 ```
 
 ```bash
-git push origin claude/hbf-kv-study
+git push origin refactor/modular
 ```
 
 然后告诉我跑了哪些任务。如果有失败，把对应的 `runs/local/<任务>.log` 或测试日志的最后几十行贴给我。
