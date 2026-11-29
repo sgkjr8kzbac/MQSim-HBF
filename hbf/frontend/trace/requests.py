@@ -605,6 +605,48 @@ def write_requests_csv(path, records, *, include_prefix=None, include_prefix_tok
     return path
 
 
+def _mooncake_prefix_keys(hash_lists, prefix_mode, min_prefix_count):
+    """Prefix group key and conversation (session) key of each request from its ``hash_ids``.
+
+    See ``import_mooncake_jsonl`` for the ``conversation`` and ``longest`` modes; ``none`` gives no keys.
+    """
+    n = len(hash_lists)
+    keys = [None] * n
+    session_keys = [None] * n
+    if prefix_mode == "none":
+        return keys, session_keys
+    prefix_counts = Counter()
+    for hashes in hash_lists:
+        for k in range(1, len(hashes) + 1):
+            prefix_counts[hashes[:k]] += 1
+    for i, hashes in enumerate(hash_lists):
+        if not hashes:
+            continue
+        # Separate conversation session ID from universal root system-prompt blocks shared by all n requests.
+        u = 0
+        while u < len(hashes) and n > 1 and prefix_counts[hashes[:u + 1]] == n:
+            u += 1
+        if u < len(hashes) and prefix_counts[hashes[:u + 1]] >= min_prefix_count:
+            session_keys[i] = hashes[:u + 1]
+        if prefix_counts[(hashes[0],)] < min_prefix_count:
+            continue
+        if prefix_mode == "longest":
+            for k in range(len(hashes), 0, -1):
+                key = hashes[:k]
+                if prefix_counts[key] >= min_prefix_count:
+                    keys[i] = key
+                    break
+        else:  # "conversation"
+            k = 1
+            while k < len(hashes) and prefix_counts[hashes[:k]] == n and prefix_counts[hashes[:k + 1]] >= min_prefix_count:
+                k += 1
+            base_c = prefix_counts[hashes[:k]]
+            while k < len(hashes) and prefix_counts[hashes[:k + 1]] == base_c:
+                k += 1
+            keys[i] = hashes[:k]
+    return keys, session_keys
+
+
 def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=None,
                           duration_s=None, min_prefix_count=2, prefix_mode="conversation",
                           shift_start=True):
@@ -672,40 +714,7 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
     if any(raw[i][0] < raw[i - 1][0] for i in range(1, len(raw))):
         raw.sort(key=lambda item: item[0])
     base_s = raw[0][0] if shift_start else 0.0
-    n = len(raw)
-
-    keys = [None] * n
-    session_keys = [None] * n
-    if prefix_mode != "none":
-        prefix_counts = Counter()
-        for _, _, _, hashes in raw:
-            for k in range(1, len(hashes) + 1):
-                prefix_counts[hashes[:k]] += 1
-        for i, (_, _, _, hashes) in enumerate(raw):
-            if not hashes:
-                continue
-            # Separate conversation session ID from universal root system-prompt blocks shared by all n requests.
-            u = 0
-            while u < len(hashes) and n > 1 and prefix_counts[hashes[:u + 1]] == n:
-                u += 1
-            if u < len(hashes) and prefix_counts[hashes[:u + 1]] >= min_prefix_count:
-                session_keys[i] = hashes[:u + 1]
-            if prefix_counts[(hashes[0],)] < min_prefix_count:
-                continue
-            if prefix_mode == "longest":
-                for k in range(len(hashes), 0, -1):
-                    key = hashes[:k]
-                    if prefix_counts[key] >= min_prefix_count:
-                        keys[i] = key
-                        break
-            else:  # "conversation"
-                k = 1
-                while k < len(hashes) and prefix_counts[hashes[:k]] == n and prefix_counts[hashes[:k + 1]] >= min_prefix_count:
-                    k += 1
-                base_c = prefix_counts[hashes[:k]]
-                while k < len(hashes) and prefix_counts[hashes[:k + 1]] == base_c:
-                    k += 1
-                keys[i] = hashes[:k]
+    keys, session_keys = _mooncake_prefix_keys([item[3] for item in raw], prefix_mode, min_prefix_count)
 
     group_prompts = defaultdict(list)
     for i, key in enumerate(keys):

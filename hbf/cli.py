@@ -147,6 +147,26 @@ def has_selection_realism(generation, mode):
                 or mode == "channel_select")
 
 
+def _layout_and_accesses(cfg, shape, layout_name, mode, generation, input_csv, tensors, requests, kv_spec,
+                         kvspec_hook):
+    """The run's KV layout and logical accesses: a placed batch (``BatchSpec``), layer and head groups
+    (``kv_spec``, hbf.ext.kv_terms), or a plain layout with generated or imported accesses."""
+    from .frontend.kv.placement import BatchSpec, PageTableLayout, generate_batch
+    grouped_keys = ("steps", "seed", "fraction", "count", "select_tokens")
+    if isinstance(requests, BatchSpec):
+        per_request = Shape(shape.layers, shape.kv_heads // len(requests.requests), shape.head_dim, shape.context)
+        batch_req = replace(requests, kv_spec=kv_spec) if kv_spec is not None and requests.kv_spec is None else requests
+        layout = PageTableLayout(cfg, per_request, batch_req, tensors=tensors)
+        return layout, list(generate_batch(cfg, layout, mode, **{key: generation[key] for key in grouped_keys}))
+    if kv_spec is not None:
+        layout = kvspec_hook.GroupedLayout(cfg, shape, kv_spec, tensors or default_tensors(shape),
+                                           requests=requests[0] if isinstance(requests, tuple) else 1,
+                                           intra="striped" if layout_name == "striped_contiguous" else "contiguous")
+        return layout, list(generate(cfg, layout, mode, **{key: generation[key] for key in grouped_keys}))
+    layout = LAYOUTS[layout_name](cfg, shape, tensors=tensors)
+    return layout, list(generate(cfg, layout, mode, **generation) if input_csv is None else read_access(input_csv))
+
+
 def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", generation=None,
              input_csv=None, physical=False, tensors=None, plane_groups=(1,), prefill_layout=None,
              protocol=None, system=None, kv_format=None, requests=None, check_writes=False, kv_spec=None,
@@ -168,7 +188,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         k5 = REGISTRY.get_hook("selection_k5")
         if k5 is not None:
             k5.enrich_generation(kv_format, mode, generation)
-    from .frontend.kv.placement import BatchSpec, PageTableLayout, check_write_order, generate_batch, place_batch
+    from .frontend.kv.placement import BatchSpec, check_write_order
     placed = isinstance(requests, BatchSpec)
     has_density = tensors is not None and any(spec.density != 1 for spec in tensors)
     if (kv_spec is not None or placed) and has_selection_realism(generation, mode):
@@ -181,30 +201,15 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     if kv_spec is not None:
         from .registry import REGISTRY
         kvspec_hook = REGISTRY.get_hook("kvspec", required=True)
-    if placed:
-        per_request = Shape(shape.layers, shape.kv_heads // len(requests.requests), shape.head_dim, shape.context)
-        batch_req = replace(requests, kv_spec=kv_spec) if kv_spec is not None and requests.kv_spec is None else requests
-        layout = PageTableLayout(cfg, per_request, batch_req, tensors=tensors)
-        accesses = list(generate_batch(cfg, layout, mode, **{key: generation[key] for key in (
-            "steps", "seed", "fraction", "count", "select_tokens")}))
-    elif kv_spec is not None:  # layer and head groups (hbf.ext.kv_terms)
-        layout = kvspec_hook.GroupedLayout(cfg, shape, kv_spec, tensors or default_tensors(shape),
-                                           requests=requests[0] if isinstance(requests, tuple) else 1,
-                                           intra="striped" if layout_name == "striped_contiguous" else "contiguous")
-        accesses = list(generate(cfg, layout, mode, **{key: generation[key] for key in (
-            "steps", "seed", "fraction", "count", "select_tokens")}))
-    else:
-        layout = LAYOUTS[layout_name](cfg, shape, tensors=tensors)
-        accesses = list(generate(cfg, layout, mode, **generation) if input_csv is None else read_access(input_csv))
+    layout, accesses = _layout_and_accesses(cfg, shape, layout_name, mode, generation, input_csv, tensors,
+                                            requests, kv_spec, kvspec_hook)
     if has_density and any(access.op == "W" for access in accesses):
         raise ValueError("Tensor density < 1 does not support write accesses")
     write_check = None
-    if isinstance(requests, BatchSpec) and (check_writes or (placed and binary is not None)):
-        snapshot = layout.snapshot if placed else place_batch(
-            cfg, Shape(shape.layers, shape.kv_heads // len(requests.requests), shape.head_dim, shape.context),
-            requests, layout.tensors, layout.tokens_per_page)
+    if placed and (check_writes or binary is not None):
+        snapshot = layout.snapshot
         checked = check_write_order(cfg, snapshot) | {"kinds": snapshot.kinds}
-        if placed and binary is not None:
+        if binary is not None:
             if not checked["legal"]:
                 raise ValueError(f"Placement '{requests.allocation}' has an OCP section 5.4.1 illegal write history "
                                  "and cannot run on MQSim; use --alloc packed or --alloc dedicated")
@@ -229,7 +234,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     system_meta = None
     if system is not None:
         from .run import system_option_extras
-        contexts = [r.context for r in requests.requests] if isinstance(requests, BatchSpec) else None
+        contexts = [r.context for r in requests.requests] if placed else None
         stored = layout.request_bytes(cfg) if kv_spec is not None else request_bytes(cfg, layout, system["heads"],
                                                                                          contexts)
         so = system["options"]
@@ -241,7 +246,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             so, WeightOptions(weights, weight_hbf_frac, weight_hbf_layers), weights_in_trace=True)
     if prefill_layout is None:
         prefill_layout = (binary is not None and cfg.planes > 1 and input_csv is None
-                          and not isinstance(requests, BatchSpec) and mode != "write_then_read")
+                          and not placed and mode != "write_then_read")
     if prefill_layout and any(access.op == "W" for access in accesses):
         raise ValueError("--prefill writes the whole layout; the accesses must not contain writes")
     # Step 1 (frontend): convert logical accesses to a validated address trace.
@@ -296,7 +301,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         "system": system_meta,
         "format": None if kv_format is None else {"name": kv_format.name, "params": kv_format.params,
                                                   "attn_dims": kv_format.attn_dims},
-        "batch": None if not isinstance(requests, BatchSpec) else {
+        "batch": None if not placed else {
             "allocation": requests.allocation, "partition": requests.partition,
             "intra": requests.intra, "flush_order": requests.flush_order,
             "block_tokens": requests.block_tokens, "free_order": requests.free_order,
