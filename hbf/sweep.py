@@ -190,8 +190,12 @@ def expand(grid):
     return runs
 
 
-def to_argv(params):
-    """hbf.cli arguments for a dict of option values."""
+def to_argv(params, join_lists=False):
+    """hbf.cli arguments for a dict of option values.
+
+    A list of scalars repeats the option (``plane_group``), or with ``join_lists`` becomes one comma list
+    (``hbf lifetime`` options such as ``pe_limit``, as ``hbf.run.config_to_lifetime_argv`` does).
+    """
     argv = []
     for key, value in params.items():
         if value is None or value is False:
@@ -200,6 +204,8 @@ def to_argv(params):
             argv.append(flag(key))
         elif isinstance(value, dict) or (isinstance(value, list) and any(isinstance(v, (dict, list)) for v in value)):
             argv += [flag(key), json.dumps(value)]
+        elif isinstance(value, list) and join_lists:
+            argv += [flag(key), ",".join(str(item) for item in value)]
         elif isinstance(value, list):
             for item in value:
                 argv += [flag(key), str(item)]
@@ -310,7 +316,7 @@ def run_one(task, tool_name="analysis"):
     row |= {"seed": params.get("seed"), "status": "ok"} | dict.fromkeys(tool.metrics())
     if tool_name == "endurance" and params.get("calibration_dir") is None:
         params = params | {"calibration_dir": str(output / "calibration")}  # one cache for the whole sweep
-    argv = to_argv(params) + list(tool.flags) + ["--output", str(directory)]
+    argv = to_argv(params, join_lists=tool_name == "endurance") + list(tool.flags) + ["--output", str(directory)]
     parser = tool.parser()
     parser.error = _raise  # argument errors become ValueError instead of exiting
     try:

@@ -244,3 +244,13 @@ def test_config_key_grids_and_evidence_grids(tmp_path):
     assert [row["status"] for row in rows] == ["ok"] * 4
     assert (tmp_path / "dotted" / "runs" / rows[0]["run"] / "config.json").is_file()
 
+
+
+def test_endurance_sweep_list_values_become_one_comma_list(tmp_path):
+    """F7: hbf lifetime takes comma lists (--pe-limit 1e4,1e5); a JSON list in an endurance grid used to be
+    repeated as --pe-limit 1e4 --pe-limit 1e5, and argparse kept only the last one."""
+    grid = {"tool": "endurance", "base": {"model": "llama-3.1-8b", "analytic": True, "no_calibrate": True,
+                                          "workload": "chat", "pe_limit": [1e4, 1e5, 1e6]}}
+    rows = sweep(grid, tmp_path / "sweep", progress=io.StringIO())
+    assert {f"days_to_limit_avg@{limit}" for limit in ("1e4", "1e5", "1e6")} <= set(rows[0])
+    assert all(rows[0][f"days_to_limit_avg@{limit}"] is not None for limit in ("1e4", "1e5", "1e6"))
