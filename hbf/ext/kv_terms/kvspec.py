@@ -22,12 +22,9 @@ the kept tokens' positions are not.
 """
 from bisect import bisect_right
 from dataclasses import dataclass, field, replace
-from random import Random
 
 from ...frontend.kv.layouts import Layout
 from ...frontend.kv.tensors import TensorSpec
-from ...frontend.trace.synthetic import share
-from ...frontend.trace.tokens import Access
 from ...lifetime.geometry import shared_read_pages
 
 PRESETS = ("hybrid", "ssm", "cla", "yoco", "duo", "pyramid")
@@ -687,10 +684,6 @@ class TokenFlow:
     @property
     def total_written_bytes(self):
         return self.admission_bytes + self.decode_bytes + self.rewritten_bytes
-
-    @property
-    def by_tensor(self):
-        return {entry.name: entry for entry in self.tensors}
 
 
 def _flow_entries(spec, heads, tensors):

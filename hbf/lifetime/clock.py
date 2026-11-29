@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .geometry import F1, PARTITIONS, geometry_for
+from .geometry import F1, geometry_for
 
 
 @dataclass(frozen=True)

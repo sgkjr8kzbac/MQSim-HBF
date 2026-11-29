@@ -10,13 +10,13 @@ from .backends.mqsim.build import build
 from .backends.mqsim.run import simulate
 from .backends.mqsim.schedule import batches_from_trace, unwritten_reads
 from .backends.rounds.analysis import (GROUP_SENSES, HOST_ORDERS, READ_UNITS, Protocol, analyze_trace, check_group,
-                                       check_protocol, plane_geometry)
+                                       check_protocol)
 from .config_options import add_options, has_non_default, option_values
-from .device.config import MAX_BATCH_PAGES, load, topology_name as _topology_name
+from .device.config import MAX_BATCH_PAGES, load, topology_name
 from .frontend.addrtrace import AddressTrace, TraceValidator, iter_trace, write_trace
 from .frontend.kv.layouts import LAYOUTS
 from .frontend.kv.tensors import Shape, default_tensors, parse_density, parse_tensors, tensors_meta
-from .frontend.trace.synthetic import MODES, generate
+from .frontend.trace.synthetic import generate
 from .frontend.trace.tokens import read_access, write_access
 from .frontend.weights import WeightOptions, attach_weights, validate_weight_options
 from .util import dump, write_table
@@ -92,10 +92,6 @@ def write_check_report(cfg, spec, check):
               "写两次（§11.5.2.2）；写第 0 页会自动擦除整块，块中已有的数据随之丢失。快照中的数据都仍在使用。"
               "按层优先预留的历史不含布局的填充页；一次按地址顺序写入整个区间（第 2 阶段 A 的 --prefill）时是合法的。"]
     return report
-
-
-def topology_name(cfg):
-    return _topology_name(cfg)
 
 
 def analysis_report(layer_rows, step_rows):
@@ -384,14 +380,13 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         report += write_check_report(cfg, requests, write_check) + [""]
     if system is not None:
         from .registry import REGISTRY
-        from .util import write_table as write_system_table
         ev = REGISTRY.get_evaluator("system", required=True)
         rows = [row for row in layer_rows if row["group"] == 1] if 1 in plane_groups else []
         if not rows:
             raise ValueError("The system model needs plane group 1 (independent planes) in --plane-group")
         outcome = ev.evaluate(rows, system["model"], system["gpu"], system["options"], system_meta)
-        write_system_table(directory / "system_layers.csv", outcome.layers)
-        write_system_table(directory / "system_steps.csv", outcome.steps)
+        write_table(directory / "system_layers.csv", outcome.layers)
+        write_table(directory / "system_steps.csv", outcome.steps)
         report += ev.report_lines(outcome) + [""]
         if fmt and fmt.notes:
             report += ["KV 格式假设：", ""] + [f"- {note}" for note in fmt.notes] + [""]

@@ -4,7 +4,6 @@ from collections import defaultdict
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
-from ...util import dump, write_table
 from .schedule import metrics
 
 

@@ -4,9 +4,8 @@ import math
 
 import numpy as np
 
-from ..geometry import CAUSES
 from ...frontend.kv.policy import choose_partition, frontier_bucket, request_stack_key
-from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, WEIGHT, CapacityError
+from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, WEIGHT, CapacityError
 
 
 class _StorageMixin:

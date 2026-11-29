@@ -1,5 +1,4 @@
 """Segment-level event simulation engine (M4b)."""
-import heapq
 import math
 import time
 
@@ -9,9 +8,9 @@ from ...frontend.trace.requests import Stream
 from ...frontend.weights import resolve_weight_split
 from ..clock import ReadPlacement
 from ..geometry import CAUSES, DAY, GIB, Device, sci, threshold_steps
-from ..interference import hbf_gaps, interference
+from ..interference import interference
 from .ops import _OpsMixin
-from .options import (ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, WEIGHT,
+from .options import (ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, WEIGHT,
                       CapacityError, SimOptions)
 from .prefill import PrefillArrivals
 from .storage import _StorageMixin
@@ -96,7 +95,6 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.weight_entries = ()
         self.weight_entry_idx = np.zeros(0, dtype=np.int64)
         self.weight_segs_count = 0
-        self.weight_full_segs_count = 0
         self.weight_pages_total = 0.0
         self.weight_refresh_rd = 0
         self.weight_refresh_ret = 0
@@ -218,7 +216,6 @@ class Simulator(_StorageMixin, _OpsMixin):
                     f"raise --capacity-gib or --stacks"
                 )
             entries = []
-            full_cnt = 0
             for p in range(self.parts):
                 we = self._new_entry(WEIGHT, p, 0)
                 self.e_state[we] = ACTIVE
@@ -236,14 +233,11 @@ class Simulator(_StorageMixin, _OpsMixin):
                     self.part_live[p] += k
                     self.e_pages[we] += k
                     self._row(we, s, k)
-                    if k >= self.P - EPS:
-                        full_cnt += 1
                     rem -= k
                 entries.append(we)
             self.weight_entries = tuple(entries)
             self.weight_entry_idx = np.array(entries, dtype=np.int64)
             self.weight_segs_count = w_segs_per_part * self.parts
-            self.weight_full_segs_count = full_cnt
             self.weight_pages_total = sim_w_pages
             self.free_min = int(self.free_count.sum())
             self.peak_live_pages = float(self.live.sum())

@@ -5,8 +5,6 @@ rounds analysis, timing, placement, and MQSim scheduling.
 """
 from dataclasses import dataclass
 
-OCP_DIES_PER_HOST_CHANNEL = 4  # Figure 4: 2 core-die channels x 2 dies per host channel
-
 
 @dataclass
 class Placed:

@@ -5,7 +5,7 @@ from math import prod
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-from .address import OCP_DIES_PER_HOST_CHANNEL, device_lpa as _device_lpa, host_lpa as _host_lpa
+from .address import device_lpa as _device_lpa, host_lpa as _host_lpa
 
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parent

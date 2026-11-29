@@ -6,7 +6,7 @@ import numpy as np
 
 from ...frontend.kv.policy import prefix_key
 from ..geometry import resolve_prefill_tok_s
-from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, CapacityError
+from .options import ACTIVE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION
 
 
 class _OpsMixin:

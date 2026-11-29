@@ -59,8 +59,6 @@ FLUSH_ORDERS = ("layer", "rotate")
 ALIGNS = ("stagger", "row")
 FRONTIERS = ("single", "class", "output_len", "start_time")
 PREFIX_READS = ("coalesced", "per_request")
-OCP_BANKS_PER_DIE = 16
-OCP_DIES_PER_HOST = 4
 
 
 @dataclass(frozen=True)
@@ -394,7 +392,6 @@ class PageTableLayout(Layout):
     def __init__(self, cfg, shape, spec, tensors=None):
         """``shape`` is one request's (layers, KV heads, head_dim); its context is ignored."""
         self.spec, self.heads = spec, shape.kv_heads
-        self._per_request_shape = shape
         contexts = [r.context for r in spec.requests]
         max_ctx = max(contexts)
         all_tensors, hbf_tensors, hbm_tensors, hbf_meta, hbm_meta, copy_owners = _compile_tensors(
@@ -418,7 +415,6 @@ class PageTableLayout(Layout):
         self.shape = Shape(shape.layers, shape.kv_heads * len(spec.requests), shape.head_dim, max_ctx)
         self.windows = {s.name: (0, max_ctx) for s in all_tensors}
         self.window_starts = (0,) * len(hbf_tensors)
-        self._hbf_meta = hbf_meta
         self._hbm_meta = hbm_meta
         self._copy_owners = copy_owners
         self._present = {}
@@ -593,8 +589,8 @@ def flush_events(spec, layers, heads, tokens_per_page, full_prompt, full_final, 
         admitted = longest - request.generated
         pending = []
         for t in range(len(tokens_per_page)):
-            p_lo, p_hi = _as_range(full_prompt[r, t])
-            f_lo, f_hi = _as_range(full_final[r, t])
+            _, p_hi = _as_range(full_prompt[r, t])
+            _, f_hi = _as_range(full_final[r, t])
             gwin = meta[t].group_window if meta is not None else None
             stored = meta[t].stored_layers if meta is not None else tuple(range(layers))
             if not stored or f_hi <= p_hi:
@@ -654,7 +650,7 @@ def place_batch(cfg, shape, spec, tensors, tokens_per_page, *, meta=None):
     count = len(spec.requests)
     prompt_ranges, final_ranges, live_counts = {}, {}, {}
     for r, request in enumerate(spec.requests):
-        for t, spec_t in enumerate(tensors):
+        for t in range(len(tensors)):
             gwin = meta[t].group_window
             pr = block_range(meta[t].own_window, gwin, request.prompt, tokens_per_page[t])
             fr = block_range(meta[t].own_window, gwin, request.context, tokens_per_page[t])

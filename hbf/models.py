@@ -4,7 +4,7 @@ import math
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from .device.config import CONFIG_DIR as CONFIGS, MODELS_JSON as MODELS
+from .device.config import MODELS_JSON as MODELS
 
 
 def _positive_int(value):

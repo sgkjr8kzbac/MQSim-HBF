@@ -12,7 +12,6 @@ Coordinates ``(host_channel, die, plane, block, page)`` are derived exclusively 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import ceil
 from pathlib import Path
 
 import numpy as np

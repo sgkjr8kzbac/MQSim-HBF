@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from ...config_options import cli_option, comma_ints, validate_choices
 from ...frontend.kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, STACK_ASSIGNMENTS, STACK_POLICIES
-from ...frontend.weights import WEIGHT_MODES, validate_weight_options
+from ...frontend.weights import validate_weight_options
 from ..geometry import CAUSES, POLICIES
 from ..interference import MODES as M5_MODES, WRITE_MODELS
 

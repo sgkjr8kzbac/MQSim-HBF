@@ -22,7 +22,6 @@ from ..util import dump
 from .pages import LayerPages, iter_layer_pages, prefill_batches, schedule
 
 VALID_OPS = frozenset(("R", "W", "D"))
-VALID_CLASSES = frozenset(("kv", "prefill", "flush", "refresh", "relocate", "weight"))
 
 EMPTY_I64 = np.zeros(0, dtype=np.int64)
 EMPTY_OP = np.zeros(0, dtype="U1")

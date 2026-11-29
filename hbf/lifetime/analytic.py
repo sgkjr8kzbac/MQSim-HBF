@@ -3,9 +3,9 @@ import math
 
 import numpy as np
 
-from .geometry import (CAUSES, DAY, GIB, POLICIES, Device, erase_amp,
+from .geometry import (CAUSES, DAY, POLICIES, Device, erase_amp,
                        sci, threshold_steps)
-from .interference import MODES as M5_MODES, hbf_gaps, interference
+from .interference import MODES as M5_MODES, interference
 
 def _pages(geometry, tokens):
     return float(geometry.stored_pages(np.array([int(round(tokens))]))[0])

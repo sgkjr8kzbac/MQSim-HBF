@@ -886,7 +886,7 @@ def evaluate(layer_rows, model, gpu, options, meta):
         else:
             hbm_attn = [term["attn_staged_ns"] for term in terms]
             hbm_tpot = sum(p + term["attn_staged_ns"] + q for p, term, q in zip(hbm_pre, terms, hbm_post)) + hbm_extra
-        for layer, (row, term, ha) in enumerate(zip(rows, terms, hbm_attn)):
+        for layer, (_, term, ha) in enumerate(zip(rows, terms, hbm_attn)):
             h_est_l = h_by_kind["est"][layer]
             if h_est_l is not None:
                 h_est_l = h_est_l + h_w_pre_by_kind["est"][layer] + h_w_post_by_kind["est"][layer]

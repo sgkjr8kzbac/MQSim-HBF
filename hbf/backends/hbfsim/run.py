@@ -12,7 +12,6 @@ from ...device.config import CONFIG_DIR
 from ...util import dump, write_table
 from .build import build, sha256, version
 from .convert import (
-    ConvertedBatch,
     ConvertedTrace,
     HbfSimGeometry,
     decode_physical_address,

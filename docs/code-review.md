@@ -14,12 +14,12 @@
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
-| A1 | 21 个模块（`__init__.py` 之外） | 33 个未使用的导入，如 `lifetime/sim/engine.py` 的 `heapq`、`ext/kv_terms/kvspec.py` 的 `random.Random` | 删除 | |
-| A2 | `lifetime/cli.py` 的 `run`、`_simulation_run`；`cli.py` 的 `pipeline` | 函数内重复导入模块顶部已导入的 `write_table`（`pipeline` 里还改名成 `write_system_table`） | 删除函数内导入 | |
-| A3 | `lifetime/cli.py:295`、`backends/rounds/analysis.py:331`、`frontend/kv/placement.py:596-597`、`lifetime/geometry.py:103`、`ext/system/evaluate.py:889` | 赋值后不用的局部变量（`topology`、`hosts`、`p_lo`、`f_lo`、`lo0`、循环变量 `row`） | 删除或改成 `_` | |
-| A4 | `device/address.py:8`（`OCP_DIES_PER_HOST_CHANNEL`）、`frontend/addrtrace.py:25`（`VALID_CLASSES`）、`frontend/kv/placement.py:62-63`（`OCP_BANKS_PER_DIE`、`OCP_DIES_PER_HOST`） | 没有任何代码或测试使用的常量 | 删除 | |
-| A5 | `frontend/kv/placement.py:397,421`（`_per_request_shape`、`_hbf_meta`）、`lifetime/sim/engine.py:99,246`（`weight_full_segs_count`）、`registry.py:105`（`get_layout`）、`ext/kv_terms/kvspec.py:691`（`by_tensor`） | 只写不读的属性、没人调用的方法 | 删除 | |
-| A6 | `cli.py:97` | `topology_name(cfg)` 只是转调 `device.config.topology_name` | 直接导入使用 | |
+| A1 | 21 个模块（`__init__.py` 之外） | 33 个未使用的导入，如 `lifetime/sim/engine.py` 的 `heapq`、`ext/kv_terms/kvspec.py` 的 `random.Random` | 删除 | 已改（A 批） |
+| A2 | `lifetime/cli.py` 的 `run`、`_simulation_run`；`cli.py` 的 `pipeline` | 函数内重复导入模块顶部已导入的 `write_table`（`pipeline` 里还改名成 `write_system_table`） | 删除函数内导入 | 已改（A 批） |
+| A3 | `lifetime/cli.py:295`、`backends/rounds/analysis.py:331`、`frontend/kv/placement.py:596-597`、`lifetime/geometry.py:103`、`ext/system/evaluate.py:889` | 赋值后不用的局部变量（`topology`、`hosts`、`p_lo`、`f_lo`、`lo0`、循环变量 `row`） | 删除或改成 `_` | 已改（A 批） |
+| A4 | `device/address.py:8`（`OCP_DIES_PER_HOST_CHANNEL`）、`frontend/addrtrace.py:25`（`VALID_CLASSES`）、`frontend/kv/placement.py:62-63`（`OCP_BANKS_PER_DIE`、`OCP_DIES_PER_HOST`） | 没有任何代码或测试使用的常量 | 删除 | 已改（A 批） |
+| A5 | `frontend/kv/placement.py:397,421`（`_per_request_shape`、`_hbf_meta`）、`lifetime/sim/engine.py:99,246`（`weight_full_segs_count`）、`ext/kv_terms/kvspec.py:691`（`by_tensor`） | 只写不读的属性、没人调用的方法 | 删除。`registry.py` 的 `get_layout` 也没人调用，但它和 `get_format`、`get_clock` 等是一套接口，保留 | 已改（A 批） |
+| A6 | `cli.py:97` | `topology_name(cfg)` 只是转调 `device.config.topology_name` | 直接导入使用 | 已改（A 批） |
 
 ### B. 去重（不改行为）
 

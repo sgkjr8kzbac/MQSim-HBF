@@ -1,7 +1,7 @@
 """Markdown reports and modelling-assumption lists for lifetime runs."""
 import math
 
-from .geometry import CAUSES, sci
+from .geometry import sci
 
 def _fmt(value, digits=2):
     if value is None:

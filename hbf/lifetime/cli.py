@@ -5,7 +5,7 @@ import itertools
 import json
 import math
 import sys
-from dataclasses import asdict, fields
+from dataclasses import fields
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -19,8 +19,8 @@ from ..frontend.trace.requests import (
 from ..frontend.weights import WeightOptions, validate_weight_options
 from ..util import write_table
 from .analytic import analytic
-from .clock import ConstantClock, ReadTimeClock, calibrate
-from .geometry import CAUSES, PARTITIONS, Device, geometry_for, sci
+from .clock import calibrate
+from .geometry import CAUSES, PARTITIONS, Device, geometry_for
 from .report import report_lines, sim_report_lines
 from .sim import CapacityError, SimOptions, simulate
 
@@ -292,7 +292,6 @@ def make_clock(config, model, kv_format, workload, directory):
     selection = "static" if config["mode"] in ("dense", "sink_recent") else "dynamic"
     banks = config.get("banks", 1024)
     host_channels = config.get("host_channels", 16)
-    topology = config.get("topology", "ocp")
     link_kw = dict(ucie_grade=config.get("ucie_grade"), host_channels=host_channels,
                    shared_link_gb_s=config.get("shared_link_gb_s"))
     if not config["calibrate"]:
@@ -329,7 +328,6 @@ def run(directory, **config):
     With ``analytic`` false (no ``--analytic``) every (model, format, workload, ppb, X) is simulated
     (``simulate``) and endurance_timeseries.csv and endurance_segments.csv are written too.
     """
-    from ..util import write_table
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     analytic_mode = config.get("analytic", True)
@@ -408,7 +406,6 @@ def _device_for(config, ppb):
 
 def _simulation_run(directory, config):
     """Simulate every combination; writes the timeseries and segment CSVs, returns (summary rows, calibrations)."""
-    from ..util import write_table
     rows, calibrations, series, segments = [], [], [], []
     for model, kv_format, workload in itertools.product(config["models"], config["formats"], config["workloads"]):
         clock, geometry, calib = make_clock(config, model, kv_format, workload, directory)

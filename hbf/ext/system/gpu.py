@@ -3,7 +3,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...models import _load, presets
+from ...models import _load
 
 GPUS = Path(__file__).resolve().parent / "gpus.json"
 

@@ -328,7 +328,7 @@ def _protocol_part(cfg, pages, placed, group, protocol, part):
         link = max(link, ceil(int(data.sum()) / (protocol.shared_link_gb_s * cfg.read_ns)))
     total = int(commands.sum())
     order = np.argsort(host, kind="stable")
-    hosts, starts = np.unique(host[order], return_index=True)
+    _, starts = np.unique(host[order], return_index=True)
     low = np.minimum.reduceat(credits[order], starts)
     high = np.maximum.reduceat(credits[order], starts)
     if group != 1 or (low != high).any():

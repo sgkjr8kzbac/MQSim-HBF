@@ -100,7 +100,7 @@ class Geometry:
         total = np.zeros(np.broadcast_shapes(c0.shape, c1.shape), dtype=np.int64)
         for spec, tpp in zip(self.hbf, self.tpp):
             if spec.window is not None and spec.window[0] is not None and spec.window[0] < 0:
-                lo0, hi0 = self._raw_bounds(spec, c0)
+                _, hi0 = self._raw_bounds(spec, c0)
                 lo1, hi1 = self._raw_bounds(spec, c1)
                 admit = (hi1 - lo1) // tpp
                 grow = np.maximum(0, hi1 // tpp - hi0 // tpp)
