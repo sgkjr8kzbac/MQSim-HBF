@@ -84,7 +84,7 @@
 
 ### 2.1 分支与标签
 
-11-29 晚经用户同意，把 master 快进到了全部最新内容（`17dcf75`），**以后 master 是主线**。
+11-29 晚经用户同意，把 master 快进到了全部最新内容（快进时为 `17dcf75`），**以后 master 是主线**。
 
 | 分支 / 标签 | 内容 | 状态 |
 |---|---|---|
@@ -126,7 +126,7 @@
 
 ### 2.4 审查清单（每轮都做）
 
-1. **全量测试**：`python -m pytest -q -x -p no:cacheprovider`，约 11 分钟，其中有 MQSim 测试，不要并行跑两份。对照本地 agent 记录的 `evidence/pytest/*.log`。
+1. **全量测试**：`python -m pytest -q -x -p no:cacheprovider`，本地约 9 分钟、云端约 11 分钟，其中有 MQSim 测试，不要并行跑两份。对照本地 agent 记录的 `evidence/pytest/*.log`。
 2. **默认输出不变**：除非计划明确要求，默认配置的输出必须逐字节不变（运行耗时除外）。方法见 10.2 节：
    - 寿命模拟：agentic、long32k × 1/4 stack；
    - GPU 计时：在一个旧版本的 worktree 和新版本上各跑一遍 `evaluate`，比较每步数值；
@@ -173,7 +173,7 @@
 | 11-24~25 | 第 1 阶段 | 每 plane 512 块；机制分析模式（读轮数、利用率、不均衡）；MQSim 补丁 T-PLANE（真实 die/plane 层级）、T-CMD（HBF 命令模型）、T-CACHE（cache read）；OCP 示例拓扑与 §4.6 静态映射；子 agent 规范审查 S1–S9；自动 prefill；从 HBF-EventLab 借鉴协议约束（MOCS、64 B 读、UCIe 链路）；实验排查和第 8 轮四个子 agent 审查（156 项通过） | `claude/gallant-maxwell-x9sgi0`；REPORT 第 1 阶段 |
 | 11-26~27 | 第 2 阶段 A/B | 用户提出五项问题。2A：numpy 引擎（M7）、读时间估计（M0，与 MQSim 差 4.7% 以内）、GPU 与系统模型（M1）、压缩格式（M3）。2B：多请求放置与写序检查（M2）、写入干扰（M5）、寿命解析（M4）。用户要求代码在云端改、大实验在本地跑 | `claude/hbf-kv-study`；PLAN.md；REPORT 第 2 阶段 A、B（一）；`docs/design/phase2a-*`、`phase2b-*` |
 | 11-27~28 | 第 3 阶段 | 寿命事件模拟（子 agent 完成大部分）；按 KV 大小公式逐项压缩的设计 K1–K7，完成 K1（MLA、融合量化行）和 K2（kvspec 分组：hybrid、SSM、CLA、YOCO、Duo、Pyramid） | `claude/hbf-kv-terms`；`docs/design/phase3-*` |
-| 11-28 | 第 4 阶段（重构） | 用户觉得“展开得太快、代码乱、旧默认值都要兼容”，要求模块化。云端写重构计划 R0–R9，子 agent 审查，本地 agent 执行：R1 正确性修复和 T-PERF（MQSim 提速约 4 倍）、R2 规范行为作默认、R3 分包和地址轨迹唯一接口、R4 扩展分离、R5 MQSim 写补丁 T-HBFW1–4、R6 寿命的 MQSim 核对与全尺寸外推、R7 Mooncake 轨迹、R9 HBFSim 第二后端、R8 文档（579 项通过）。另外评估了 HBFSim 能否直接用（结论见 5.9 节） | `docs/design/restructure.md`；`refactor/modular` |
+| 11-28 | 第 4 阶段（重构） | 用户觉得“展开得太快、代码乱、旧默认值都要兼容”，要求模块化。云端写重构计划 R0–R9，子 agent 审查，本地 agent 执行：R1 正确性修复和 T-PERF（MQSim 提速约 3–4 倍）、R2 规范行为作默认、R3 分包和地址轨迹唯一接口、R4 扩展分离、R5 MQSim 写补丁 T-HBFW1–4、R6 寿命的 MQSim 核对与全尺寸外推、R7 Mooncake 轨迹、R9 HBFSim 第二后端、R8 文档（579 项通过）。另外评估了 HBFSim 能否直接用（结论见 5.9 节） | `docs/design/restructure.md`；`refactor/modular` |
 | 11-29 上午 | 调度对比与调研 | 本地 agent 和 ServeLoop 做调度对比（`docs/design/sched-compare.md`）；README 重写（架构图、每个机制标注来源）；文献调研 agent 调研 9 篇论文；讨论多 stack、HBM 与 HBF 同时存在、拐点、论文的输入来源、GPU 计时用查表；写第 5 阶段计划 R10–R14 和 AIConfigurator 调研 | `docs/design/phase5-plan.md`；`docs/research/{literature,aiconfigurator}.md` |
 | 11-29 全天 | 第 5 阶段 | 依次审查 R10、几何修正与 R11、R11 修正与 R12、R12 修正与 R12.0 精简、R13/R13.5/R14；讨论方向、规范要点、读写干扰；定下停止规则 | REPORT R9–R14 |
 
@@ -234,7 +234,7 @@
 - **没有 suspend**：全文没有写或擦除的挂起和恢复命令。传统 SSD 有写挂起来优先服务读，所以项目默认不挂起，`suspend` 模式只作对照。
 - **刷新方式**：规范描述的是原地址重放（replay）；项目也支持把有效页搬到别处（relocate，日志式分配下的默认）。两种都会产生写入和擦除。
 - **回收单元**：用“段”（superblock，所有 bank 的同一块号，默认 1 GiB）作分配和回收单位。主机侧回收是允许的；器件本身不做 GC。
-- **磨损均衡**：用主机选段的方式做（`wear=dynamic`），没有模拟 zone 重映射。
+- **磨损均衡**：默认 `wear=dynamic`，即主机选 PEC 最小的空闲段。另有 `--wear remap`，按段循环轮转，粗略近似 §11.4.1 的零代价 zone 重映射：没有映射表，也不搬冷数据。页级时间线只支持 dynamic 和 none。
 - **bank 独立寻址**：规范给出了 bank 内按顺序感测和每个 bank 自己的缓存，但没有明说同一 die 内各 bank 能同时感测不同页偏移。项目按“各 bank 可独立寻址”建模，这是项目的解读。
 - tR、tPROG、tBERS、每块页数、P/E 上限、X 都是假设值，只给扫描范围。
 
@@ -268,14 +268,14 @@ access.csv ├─→ 前端 ──┤                       ├──→  ──
                               扩展 ext/kv_terms：第 3 阶段逐项压缩（MLA、kvspec 分组）
 ```
 
-README 第 2、3 节有 mermaid 架构图，并逐项标注了机制来源：【规范】【借鉴】【本项目】【假设】。
+README 第 2 节有 mermaid 架构图，第 3 节逐项标注了机制来源：【规范】【借鉴】【本项目】【假设】。
 
 ### 5.2 输入（三种）
 
 1. **合成生成**：dense、uniform_pages、uniform_tokens、sink_recent 等选页模式；负载预设 chat、long32k、agentic、reasoning（`hbf/configs/workloads.json`）。
 2. **token 级轨迹** `access.csv`：需要在真实 GPU 推理引擎上采集。只有依赖注意力分数的稀疏方法（Quest、H2O 等）才真正需要，要等有 GPU 以后（`hbf/frontend/trace/capture/` 还没做）。
 3. **请求级轨迹** `requests.csv`：
-   - 格式为 `arrival_s,prompt_tokens,output_tokens[,prefix_id,session_id]`；
+   - 格式为 `arrival_s,prompt_tokens,output_tokens[,prefix_id[,prefix_tokens[,session_id]]]`，按表头名读取；
    - 已接入 Mooncake FAST'25 的 `conversation_trace.jsonl`（`scripts/download_mooncake.sh`，详见 [docs/traces.md](traces.md)）；
    - 请求级轨迹**不需要推理引擎**，数据集就是现成的。
 
@@ -294,13 +294,13 @@ README 第 2、3 节有 mermaid 架构图，并逐项标注了机制来源：【
 
 ### 5.4 中间层：地址安排的四层
 
-1. **格式**（`frontend/kv/formats.py`）：bf16、fp8、int4、int2、kivi4、kivi2、think、quest、mla、mla_fp8 等。TensorSpec 带 window、tier、role（data/aux/meta）、dequant_ops、attn_dims、logical_dims 等字段。
+1. **格式**：核心预设在 `frontend/kv/formats.py`（bf16、fp8、int4、int2、kivi4、kivi2、think、quest，int 和 KIVI 支持 `fused` 融合行）；mla、mla_fp8、loki、sparq 由扩展 `hbf/ext/kv_terms/formats.py` 注册。TensorSpec（`frontend/kv/tensors.py`）带 window、tier、role（data/aux/meta）、dequant_ops、attn_dims、logical_dims 等字段。
 2. **布局**（`frontend/kv/layouts.py`）：
    - layer_contiguous；
    - vllm_interleaved：16 倍慢的冲突例子；
    - striped_contiguous：和 SPLASH 的相位一致；
    - striped_staggered。
-3. **放置**（`frontend/kv/placement.py`、`policy.py`）：多请求的 packed（默认）、dedicated、vllm_pool；分区方式 channel/die；多 stack 的 `stack_policy`。
+3. **放置**（`frontend/kv/placement.py`、`policy.py`）：多请求的 packed（默认）、dedicated、vllm_pool；分区方式 none/channel/die；多 stack 的放置策略见 6.4 节。
 4. **静态映射**（`device/address.py`）：§4.6 公式，是唯一实现。
 
 逻辑地址 LPA 由前端确定，物理位置由静态映射算出来，后端按物理位置计时。
@@ -316,7 +316,7 @@ README 第 2、3 节有 mermaid 架构图，并逐项标注了机制来源：【
 
 | 后端 | 位置 | 用途 |
 |---|---|---|
-| MQSim-HBF | `hbf/backends/mqsim/`，上游固定提交 `51f0f2d`，补丁见 `hbf/patches/series` | 单 stack 页级主验证（读干扰、刷新、寿命计数）。1,024 plane 每进程约 4.2 GB |
+| MQSim-HBF | Python 驱动在 `hbf/backends/mqsim/`；上游源码在 `hbf/mqsim/`，固定提交 `51f0f2d` 记在 `hbf/mqsim.commit`（另有 `hbf/mqsim.sha256`）；补丁见 `hbf/patches/series` | 单 stack 页级主验证（读干扰、刷新、寿命计数）。1,024 plane 每进程约 4.2 GB |
 | 轮数模型 | `hbf/backends/rounds/` | 快速路径：读轮数、利用率、MOCS/64 B/UCIe 协议约束、读时间估计（`est_ns` 与 MQSim 差 4.7% 以内） |
 | HBFSim | `hbf/backends/hbfsim/`，固定提交 `8ab183c`，补丁 `0001-die-blocking`、`0002-relax-geometry-limits` | 独立交叉核对；单 stack 1,024 bank 配置 |
 
@@ -327,7 +327,7 @@ README 第 2、3 节有 mermaid 架构图，并逐项标注了机制来源：【
 | 基础修正 | I1–I4（完成日志、物理时间线、解析修复、去掉 `cin.get`） |
 | 命令时序 | T-ONFI |
 | HBF 结构与命令 | T-PLANE（真实 die/plane 层级，最多 64 plane）、T-SUSP、T-CMD（HBF 命令模型）、T-CACHE（cache read） |
-| 性能 | T-PERF（修掉 O(n²) 的 `list::remove`，提速约 4 倍，结果逐字节不变） |
+| 性能 | T-PERF（修掉 O(n²) 的 `list::remove`，提速约 3–4 倍：README 写约 3 倍，按每百万页 25 s → 6 s 算约 4 倍；结果逐字节不变） |
 | 写入 | T-HBFW1–4（规范写规则、`HBF_WRITE_ORDER`、每块计数） |
 
 ### 5.7 寿命模型（`hbf/lifetime/`）
@@ -349,8 +349,8 @@ README 第 2、3 节有 mermaid 架构图，并逐项标注了机制来源：【
   - 重叠方式：serial、prefetch、ideal；
   - 装法：`attach = cascade | replace | hbf_only`，HBM 按“stack 数 × 每 stack 容量和带宽”建模（R13.5）；
   - HBM 容量检查；
-  - 权重放置：`weights = hbm | hbf | split`（R14）。
-- **`hbf/ext/kv_terms/`**：第 3 阶段的逐项压缩（MLA、DSA 索引器、融合量化行、kvspec 分组）。
+  - 权重放置：`weights = hbm | hbf | split`（R14）。选项的配置节名是 `ext.system`，但 `WeightOptions` 和写入常驻权重的 `attach_weights` 在核心的 `hbf/frontend/weights.py`。
+- **`hbf/ext/kv_terms/`**：第 3 阶段的逐项压缩（MLA、DSA 索引器、Loki、SparQ、kvspec 分组）。融合量化行是核心格式的参数。
 - `tests/test_core_without_ext.py` 保证删掉扩展后核心照常运行。
 
 ### 5.9 外部工具及其角色
@@ -375,9 +375,9 @@ README 第 2、3 节有 mermaid 架构图，并逐项标注了机制来源：【
 |---|---:|---:|---:|
 | R12.0 后 | 17,269 | 9,082 | 4,367 |
 | R14 后 | 19,929（+15%） | 10,462 | 5,777 |
-| 最后一轮后（`d2ccc34`） | 20,217 | — | — |
+| 最后一轮后（`d2ccc34`） | 20,217 | 10,666 | 5,776 |
 
-R12.0 精简只减了 478 行（2.7%）。云端之前估计能减 10–15%，太乐观了。R12.0 的主要收获是放置决策和选项定义都只剩一处。R14 后又出现了重复代码，最后一轮会精简（8.1 节第 4 项）。
+R12.0 精简只减了 478 行（2.7%）。云端之前估计能减 10–15%，太乐观了。R12.0 的主要收获是放置决策和选项定义都只剩一处。R14 后又出现了重复代码。最后一轮把它们合并了，但新增的接线代码更多，`hbf/` 仍增至 20,217 行。
 
 ---
 
@@ -414,9 +414,11 @@ R12.0 精简只减了 478 行（2.7%）。云端之前估计能减 10–15%，�
 
 ### 6.4 多 stack
 
-- 实现了 `stack_policy = per_request | striped`。
-  - `per_request` 是每个请求放一个 stack，按 `stack_hash_key = session | prefix | request` 或 least-loaded 选；
+- 寿命模拟的 `--stack-policy` 取 `none | striped | per_request`，**默认 `none`**。
+  - `none` 是旧的理想化做法：把负载按 stack 平分，只模拟一个 stack。所以 10.2 节的 `--stacks 4` 不是真正的多 stack 模拟。
   - `striped` 是跨 stack 条带。
+  - `per_request` 是每个请求放一个 stack。选 stack 用 `--stack-assign least_loaded | hash`，默认 least_loaded；`--stack-hash-key session | prefix | request` 只在 hash 时生效。
+  - 快照路径（`hbf run`）没有 `--stack-policy` 选项，固定按 striped。
 - 跨 stack 条带改善的是时延和负载不均，不提高饱和吞吐；每个 stack 需要独立链路，共用一条 1,536 GB/s 链路会饱和。
 - 按前缀 ID 哈希会让共享系统提示的流量涌进同一个 stack，磨损不均达到 5.43 倍。按会话哈希接近 striped。
 - `prefix_scope = stack | global`：
@@ -439,10 +441,10 @@ R12.0 精简只减了 478 行（2.7%）。云端之前估计能减 10–15%，�
 
 ### 6.7 前缀缓存
 
-- 前缀粒度：按块（16–512 token，默认 512），`prefix_mode = group | block`。
+- 前缀粒度：`--prefix-mode group | block`，**默认 group**（整组共享）。block 模式下按 `--prefix-block-tokens` 分块（16–512，默认 512）。
 - 保留策略：`retain_kv = none | prompt | all`，云端提议默认 `all`，用户没有反对。
-- 前缀效果很依赖数据集：Mooncake 对话轨迹有 48.7% 的单轮流量共享一个通用系统提示。可以加 Mooncake toolagent 轨迹作对照（PLAN 的 T-TR2）。
-- `--prefix-reads once`：共享前缀每步只读一次，可作为降低带宽的手段。
+- 前缀效果很依赖数据集：Mooncake 对话轨迹有 48.7% 的单轮流量共享一个通用系统提示。可以加 Mooncake toolagent 轨迹作对照（PLAN 的 T-TR2）；`scripts/download_mooncake.sh` 已经能下载 toolagent 轨迹。
+- `--prefix-reads once`：共享前缀每步只读一次，可作为降低带宽的手段。只有寿命模拟有这个取值，它和 coalesced 等价；快照只有 coalesced 和 per_request。
 - 两种读法：寿命模拟的默认值是 `per_request`（每个请求各读一遍），快照的默认值是 `coalesced`。
 
 ### 6.8 指标：拐点和活跃比例
@@ -603,7 +605,7 @@ README 和 PLAN 由云端更新，这一轮不用改。
   - 寿命模拟（agentic、long32k × 1/4 stack）与 R14 逐项一致；
   - `ext/system` 的 144 组每步数值与 R14 完全一致。
 - **第 1 项**：
-  - `hbf lifetime`、`hbf run`、`hbf system` 的装法、计时、权重选项都由同一份定义生成，代码里不再有手写的 `--attach`、`--weights`、`--timing`；
+  - `hbf lifetime`、`hbf run`、`hbf system` 的装法、计时、权重选项都由同一份定义生成，代码里不再有手写的 `--attach`、`--weights`、`--timing`。例外是寿命模拟的 `--shared-link-gb-s`：它是手写的跨所有 stack 的共享链路上限，和 SystemOptions 里 cascade 模式的同名选项含义不同，后者在寿命 CLI 里被跳过；
   - 云端实测 70B、`--attach replace --hbm-stacks 4 --timing aic` 能跑通：权重放 HBM 时提示 HBM 容量不足，`--weights hbf` 时容量检查通过；
   - 测试覆盖了 `hbf run --weights hbf` 的 `addr.json` 常驻区间、rounds 计入权重页、`hbf system` 不重复计算。
 - **第 2 项**：原因是驱动 bug，修正后误差大幅下降，结论见第 7 节 R13.5。
@@ -611,7 +613,7 @@ README 和 PLAN 由云端更新，这一轮不用改。
 - **第 4 项**：
   - 重复代码已合并，但 `hbf/` 仍增加到 20,217 行，因为接线也加了代码；
   - `256x4` 的 xml 已删除。REPORT 设备配置表里的链接由云端改为指向 tag `baseline-pre-refactor`。
-- **小问题（不影响结果）**：`tests/test_validation.py` 的 `test_t1_mapping` 改成了“xml 文件存在才检查”。如果以后误删了 `16x64.xml` 之类的文件，这个测试会静默跳过。可以改为显式列出随仓库发布的拓扑预设。
+- **小问题（不影响结果）**：`tests/test_validation.py` 的 `test_t1_mapping` 改成了“xml 文件存在才检查”。如果以后误删了 `16x64.xml` 之类的文件，其中的 XML 一致性检查会静默跳过（映射模拟部分照常运行）。可以改为显式列出随仓库发布的拓扑预设。
 
 ### 8.3 代码阶段结束后的文档整理
 
@@ -620,7 +622,8 @@ README 和 PLAN 由云端更新，这一轮不用改。
 1. **README**：
    - 补上 R10–R14 的新功能：多 stack、写入前沿分组、水位、前缀块缓存、prefill 到达过程、查表计时、三种装法、权重放 HBF；
    - 更新“已知简化”表；
-   - 更新测试数。
+   - 更新 PLAN 里的测试数（现在还写着 579）。
+   - CLI 帮助里引用了已经不存在的路径：`hbf/formats.py`、`hbf/kvspec.py`（`hbf/cli.py`、`hbf/lifetime/cli.py`），以及 `hbf/configs/gpus.json`（实际在 `hbf/ext/system/gpus.json`）。
 2. **PLAN.md**：更新“最后更新”行、第 5 阶段状态和任务表。
 3. **REPORT 拆分**：拆成“当前结论”（按五项组织，只放现行默认配置下的结论）和“历史记录”（各阶段过程、旧默认值下的数字、审查记录）。用户和云端讨论过这件事，还没做。
 4. **`docs/local-runs.md`** 已过时：还写着 `claude/hbf-kv-study` 分支。改为 master 加 `refactor/modular` 的流程，以及现在的命令。
@@ -727,7 +730,7 @@ GPU 计时：先用 `git worktree add <目录> <旧提交>` 建一个旧版本�
 需要一个装了 pyarrow 的环境；运行时不需要 pyarrow：
 
 ```bash
-PYTHONPATH=<含 pyarrow 的目录> AIC_CACHE_DIR=<缓存目录> bash scripts/aic_fetch.sh
+AIC_PYTHON=<装了 pyarrow 的 python> AIC_CACHE_DIR=<缓存目录> bash scripts/aic_fetch.sh
 ```
 
 ```bash
@@ -738,7 +741,7 @@ HBF_AIC_TABLES_DIR=<缓存目录>/tables python -m pytest -q tests/test_aic.py
 
 - 统一入口 `python3 -m hbf {run,check,sweep,lifetime,system,interference}`，每个子命令都有 `--help`。
 - 配置文件和 `--set` 覆盖见 README 第 7 节。
-- ServeLoop 和 HBFSim 的构建见 `scripts/serveloop_build.sh`、`scripts/hbfsim_build.sh`，固定提交见 `hbf/serveloop.commit`、`hbf/hbfsim.commit`。
+- ServeLoop 和 HBFSim 的构建见 `scripts/serveloop_build.sh`、`scripts/hbfsim_build.sh`，固定提交见 `hbf/serveloop.commit`、`hbf/hbfsim.commit`；MQSim 和 AIConfigurator 的固定提交在 `hbf/mqsim.commit`、`hbf/aic.commit`。
 
 ---
 
