@@ -1,13 +1,34 @@
 """Resident model weights on HBF: placement split and FLINT-style deterministic striping (R14)."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import numpy as np
 
+from ..config_options import cli_option
 from ..device.address import join_stacks, split_stacks
 from .addrtrace import AddressTrace, LayerChunk
 
 WEIGHT_MODES = ("hbm", "hbf", "split")
+
+
+@dataclass(frozen=True)
+class WeightOptions:
+    """Shared CLI and config option definitions for resident HBF model weights."""
+    weights: str = cli_option(
+        "hbm", section="ext.system", choices=WEIGHT_MODES,
+        aliases=("kv.weights", "placement.weights"),
+        help="model weight placement: hbm (default), hbf, or split",
+    )
+    weight_hbf_frac: float | None = cli_option(
+        None, section="ext.system", type=float, omit_default=True,
+        aliases=("kv.weight_hbf_frac", "placement.weight_hbf_frac"),
+        help="fraction of weights placed on HBF when --weights split (0 < f < 1)",
+    )
+    weight_hbf_layers: int | None = cli_option(
+        None, section="ext.system", type=int, omit_default=True,
+        aliases=("kv.weight_hbf_layers", "placement.weight_hbf_layers"),
+        help="number of layers placed on HBF when --weights split",
+    )
 
 
 @dataclass(frozen=True)
@@ -369,7 +390,7 @@ def _merge_chunk(cfg, base: LayerChunk, weight_lpas: np.ndarray) -> LayerChunk:
 def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
                    weight_hbf_frac: float | None = None, weight_hbf_layers: int | None = None,
                    prefill_iters: int = 0, include_lm_head: bool = True,
-                   prefill_weights: bool = False) -> tuple[AddressTrace, WeightLayout]:
+                   prefill_weights: bool = False, stacks: int | None = None) -> tuple[AddressTrace, WeightLayout]:
     """Attach resident FLINT-striped HBF weight reads to an existing KV ``AddressTrace``.
 
     * Allocates a disjoint resident LPA region aligned to a full erase-segment boundary above any
@@ -377,6 +398,8 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
     * Appends ``op='R', cls='weight'`` records to every decode step's ``(step, layer)`` chunk
       (and an optional ``layer = model.layers`` chunk for LM head weights), plus ``prefill_iters``
       full-weight read passes emitted as additional steps when requested.
+    * When ``stacks > 1`` and ``cfg.stacks == 1`` (single-stack-share ``hbf run`` mode), weights
+      are striped across ``stacks`` stacks and stack 0's local share is attached to the trace.
     """
     if weights == "hbm":
         layout = WeightLayout(cfg, model, weights="hbm", include_lm_head=include_lm_head)
@@ -384,41 +407,83 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
     seg_pages = cfg.units * cfg.pages_per_block
     kv_top = _max_local_lpa(cfg, trace)
     base_local = math.ceil(kv_top / seg_pages) * seg_pages if kv_top > 0 else 0
+    slice_stack0 = stacks is not None and stacks > 1 and cfg.stacks == 1
+    layout_cfg = replace(cfg, stacks=int(stacks)) if slice_stack0 else cfg
     layout = WeightLayout(
-        cfg, model, weights=weights, weight_hbf_frac=weight_hbf_frac,
+        layout_cfg, model, weights=weights, weight_hbf_frac=weight_hbf_frac,
         weight_hbf_layers=weight_hbf_layers, base_local=base_local,
         include_lm_head=include_lm_head,
     )
+
+    def _trace_lpas(lpas: np.ndarray) -> np.ndarray:
+        if not slice_stack0 or not len(lpas):
+            return lpas
+        st, local = split_stacks(layout_cfg, lpas)
+        return local[st == 0]
+
+    all_trace_lpas = _trace_lpas(layout.all_lpas())
+    if slice_stack0:
+        trace_resident = ((base_local, base_local + len(all_trace_lpas)),) if len(all_trace_lpas) else ()
+    else:
+        trace_resident = layout.resident
+
     meta = dict(trace.meta)
     if not prefill_weights:
         existing_res = list(meta.get("resident", ()))
-        meta["resident"] = existing_res + [[int(a), int(b)] for a, b in layout.resident]
-    meta["weights"] = layout.meta()
+        meta["resident"] = existing_res + [[int(a), int(b)] for a, b in trace_resident]
+    w_meta = layout.meta()
+    if slice_stack0:
+        w_meta["stacks"] = int(stacks)
+        w_meta["trace_stack"] = 0
+        w_meta["trace_pages"] = len(all_trace_lpas)
+        w_meta["resident"] = [[int(a), int(b)] for a, b in trace_resident]
+    meta["weights"] = w_meta
 
     out_chunks = []
-    if prefill_weights and layout.total_pages > 0:
-        out_chunks.extend(weight_chunks(cfg, layout, (), include_lm_head=False, prefill_weights=True))
+    if prefill_weights and len(all_trace_lpas) > 0:
+        n = len(all_trace_lpas)
+        limit = cfg.batch_pages
+        out_chunks.append(LayerChunk(
+            step=-1,
+            layer=0,
+            subbatch=np.arange(n, dtype=np.int64) // limit,
+            request=np.full(n, -1, dtype=np.int64),
+            op=np.full(n, "W", dtype="U1"),
+            lpa=all_trace_lpas.astype(np.int64, copy=False),
+            useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
+            burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
+            burst_runs=np.ones(n, dtype=np.int64),
+            cls=np.full(n, "weight", dtype="U8"),
+        ))
 
     decode_steps = sorted({ch.step for ch in trace.chunks if ch.step >= 0})
     step_last_layer = {}
     for ch in trace.chunks:
         if ch.step >= 0 and 0 <= ch.layer < model.layers:
-            w_lpas = layout.layer_lpas(ch.layer)
+            w_lpas = _trace_lpas(layout.layer_lpas(ch.layer))
             out_chunks.append(_merge_chunk(cfg, ch, w_lpas))
             step_last_layer[ch.step] = len(out_chunks)
         else:
             out_chunks.append(ch)
     if include_lm_head and layout.lm_head_page_count > 0:
-        # Insert LM head chunk immediately after the last layer of each decode step.
-        inserted = 0
-        lm_lpas = layout.lm_head_lpas()
-        for step in decode_steps:
-            pos = step_last_layer.get(step)
-            if pos is not None:
-                out_chunks.insert(pos + inserted, _weight_chunk(cfg, step, model.layers, lm_lpas))
-                inserted += 1
+        lm_lpas = _trace_lpas(layout.lm_head_lpas())
+        if len(lm_lpas) > 0:
+            # Insert LM head chunk immediately after the last layer of each decode step.
+            inserted = 0
+            for step in decode_steps:
+                pos = step_last_layer.get(step)
+                if pos is not None:
+                    out_chunks.insert(pos + inserted, _weight_chunk(cfg, step, model.layers, lm_lpas))
+                    inserted += 1
     if prefill_iters > 0:
         next_step = (max(decode_steps) + 1) if decode_steps else 0
-        prefill_steps = range(next_step, next_step + prefill_iters)
-        out_chunks.extend(weight_chunks(cfg, layout, prefill_steps, include_lm_head=include_lm_head))
+        for step in range(next_step, next_step + prefill_iters):
+            for layer in range(model.layers):
+                lpas = _trace_lpas(layout.layer_lpas(layer))
+                if len(lpas):
+                    out_chunks.append(_weight_chunk(cfg, step, layer, lpas))
+            if include_lm_head and layout.lm_head_page_count > 0:
+                lm_lpas = _trace_lpas(layout.lm_head_lpas())
+                if len(lm_lpas):
+                    out_chunks.append(_weight_chunk(cfg, step, model.layers, lm_lpas))
     return AddressTrace(meta=meta, chunks=out_chunks), layout

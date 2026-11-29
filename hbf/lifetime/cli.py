@@ -10,12 +10,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from ..config_options import add_options, option_values
+from ..config_options import add_options, has_non_default, option_values
 from ..device.config import PARAMETERS, load as load_device_cfg
 from ..frontend.trace.requests import (
     PREFIX_MODES, load_requests, load_workload, per_stack, presets as workload_presets,
     workload_from_requests,
 )
+from ..frontend.weights import WeightOptions, validate_weight_options
 from ..util import write_table
 from .analytic import analytic
 from .clock import ConstantClock, ReadTimeClock, calibrate
@@ -118,8 +119,11 @@ def build_parser():
     device.add_argument("--aggregate-gb-s", type=int, help="core-die channel bandwidth for calibration")
     system = parser.add_argument_group("system model and interference")
     add_options(system, SimOptions, "system")
-    system.add_argument("--overlap", default="serial", help="serial, prefetch:<d> or ideal")
-    system.add_argument("--kv-consume", choices=("stream", "staged"), default="stream")
+    add_options(system, WeightOptions)
+    from ..registry import REGISTRY
+    sys_ev = REGISTRY.get_evaluator("system")
+    if sys_ev is not None:
+        add_options(system, sys_ev.SystemOptions, skip=("shared_link_gb_s",))
     calib = parser.add_argument_group("clock calibration against phase A (analysis-only pipelines)")
     calib.add_argument("--no-calibrate", action="store_true",
                        help="use the F1 constants (valid for the HBF command model at tR 4,096 ns) and kappa 1")
@@ -136,8 +140,16 @@ def configure(args):
     """Run configuration from parsed arguments (raises ValueError on bad input)."""
     from ..models import load_model
     from ..registry import REGISTRY
-    explicit_sys = args.gpu is not None or args.overlap != "serial" or args.kv_consume != "stream"
+    sys_ev = REGISTRY.get_evaluator("system")
+    explicit_sys = args.gpu is not None or (
+        sys_ev is not None and has_non_default(args, sys_ev.SystemOptions, skip=("shared_link_gb_s",))
+    )
     sys_ev = REGISTRY.get_evaluator("system", required=explicit_sys)
+    validate_weight_options(
+        args.weights,
+        weight_hbf_frac=args.weight_hbf_frac,
+        weight_hbf_layers=args.weight_hbf_layers,
+    )
     if args.prefill_write_model == "arrival":
         if args.analytic:
             raise ValueError("--prefill-write-model arrival requires the event simulation")
@@ -225,15 +237,17 @@ def configure(args):
                       "seed": args.seed}
     gpu_name = (args.gpu or "b200") if sys_ev is not None else None
     gpu_spec = sys_ev.load_gpu(gpu_name) if sys_ev is not None else None
-    sys_opts = (
-        sys_ev.SystemOptions(
-            overlap=args.overlap, kv_consume=args.kv_consume,
-            weights=args.weights, weight_hbf_frac=args.weight_hbf_frac,
-            weight_hbf_layers=args.weight_hbf_layers,
-        )
-        if sys_ev is not None else None
-    )
-    sim_options = option_values(args, SimOptions, skip=("share", "x", "pe_limits", "t_prog", "t_bers"))
+    weight_opts = option_values(args, WeightOptions)
+    if sys_ev is not None:
+        sys_vals = option_values(args, sys_ev.SystemOptions, skip=("shared_link_gb_s",)) | weight_opts
+        if args.shared_link_gb_s is not None:
+            sys_vals["shared_link_gb_s"] = args.shared_link_gb_s
+        sys_opts = sys_ev.SystemOptions(**sys_vals)
+        # Validate packaging (attach / hbm_stacks vs gpu.hbm_stacks) up front.
+        sys_ev.resolve_packaging(gpu_spec, sys_opts, args.stacks)
+    else:
+        sys_opts = None
+    sim_options = option_values(args, SimOptions, skip=("share", "x", "pe_limits", "t_prog", "t_bers")) | weight_opts
     sim_options.update(t_prog=args.program_ns or params["program_ns"], t_bers=args.erase_ns or params["erase_ns"])
     if not args.analytic:
         SimOptions(**sim_options)
@@ -328,13 +342,38 @@ def run(directory, **config):
     (directory / "config.json").write_text(
         json.dumps(resolved_lifetime_config(config), indent=2, ensure_ascii=False, default=str) + "\n"
     )
+    opts_meta = None
+    if config.get("options") is not None:
+        so = config["options"]
+        opts_meta = {"overlap": so.overlap, "kv_consume": so.kv_consume}
+        if so.weights != "hbm":
+            opts_meta["weights"] = so.weights
+            if so.weight_hbf_frac is not None:
+                opts_meta["weight_hbf_frac"] = so.weight_hbf_frac
+            if so.weight_hbf_layers is not None:
+                opts_meta["weight_hbf_layers"] = so.weight_hbf_layers
+        if so.timing != "roofline":
+            opts_meta["timing"] = so.timing
+            if so.aic_framework is not None:
+                opts_meta["aic_framework"] = so.aic_framework
+            if so.aic_version is not None:
+                opts_meta["aic_version"] = so.aic_version
+            if so.aic_tables_dir is not None:
+                opts_meta["aic_tables_dir"] = str(so.aic_tables_dir)
+        if so.attach != "cascade" or so.hbm_stacks is not None or so.base_die_sram_mib != 64.0 or so.strict_hbm_fit:
+            opts_meta["attach"] = so.attach
+            if so.hbm_stacks is not None:
+                opts_meta["hbm_stacks"] = so.hbm_stacks
+            if so.base_die_sram_mib != 64.0:
+                opts_meta["base_die_sram_mib"] = so.base_die_sram_mib
+            if so.strict_hbm_fit:
+                opts_meta["strict_hbm_fit"] = True
     meta = {key: value for key, value in config.items()
             if key not in ("models", "gpu", "workloads", "options", "calibration_dir")}
     meta |= {"models": [model.name for model in config["models"]], "gpu": config["gpu_name"],
              "workloads": [{"name": w.name, "description": w.describe(), "source": w.source}
                            for w in config["workloads"]],
-             "options": None if config.get("options") is None else {
-                 "overlap": config["options"].overlap, "kv_consume": config["options"].kv_consume},
+             "options": opts_meta,
              "tool": "endurance", "analytic": analytic_mode, "argv": sys.argv}
     (directory / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False, default=str) + "\n")
     if calibrations:

@@ -11,7 +11,8 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
-from ...frontend.weights import (WEIGHT_MODES, resolve_weight_split, validate_weight_options,
+from ...config_options import add_options, cli_option, option_overrides
+from ...frontend.weights import (WEIGHT_MODES, WeightOptions, resolve_weight_split, validate_weight_options,
                                  weight_pages_and_rounds)
 from ...lifetime.clock import stack_link_floor_ns
 from ...lifetime.geometry import F1
@@ -35,20 +36,53 @@ REQUIRED_ROW_KEYS = ("step", "layer", "bound_ns", "burst_bytes", "attended_token
 
 @dataclass(frozen=True)
 class SystemOptions:
-    overlap: str = "serial"  # serial | prefetch:<d> | ideal
-    kv_consume: str = "stream"  # serial and ideal: attention streams HBF pages or reads them staged in HBM
-    weights: str = "hbm"  # hbm | hbf | split
+    overlap: str = cli_option(
+        "serial", section="ext.system",
+        help="serial, prefetch:<d> or ideal",
+    )
+    kv_consume: str = cli_option(
+        "stream", section="ext.system", choices=KV_CONSUME,
+        help="serial/ideal: attention consumes HBF pages as they arrive, or after staging in HBM",
+    )
+    weights: str = "hbm"  # CLI defined once on WeightOptions
     weight_hbf_frac: float | None = None
     weight_hbf_layers: int | None = None
-    timing: str = "roofline"  # roofline | aic
-    aic_framework: str | None = None
-    aic_version: str | None = None
-    aic_tables_dir: str | Path | None = None
-    attach: str = "cascade"  # cascade | replace | hbf_only
-    hbm_stacks: int | None = None
-    base_die_sram_mib: float = 64.0
-    shared_link_gb_s: float | None = None
-    strict_hbm_fit: bool = False
+    timing: str = cli_option(
+        "roofline", section="ext.system", choices=TIMINGS,
+        help="GPU timing model: roofline (default) or aic (AIConfigurator lookup tables)",
+    )
+    aic_framework: str | None = cli_option(
+        None, section="ext.system", omit_default=True,
+        help="AIConfigurator framework (default: manifest default, e.g. vllm)",
+    )
+    aic_version: str | None = cli_option(
+        None, section="ext.system", omit_default=True,
+        help="AIConfigurator framework version (default: manifest default)",
+    )
+    aic_tables_dir: str | Path | None = cli_option(
+        None, section="ext.system", type=Path, omit_default=True,
+        help="directory containing extracted AIConfigurator npz tables and manifest.json",
+    )
+    attach: str = cli_option(
+        "cascade", section="ext.system", choices=ATTACHS,
+        help="HBF attachment mode: cascade (default), replace, or hbf_only",
+    )
+    hbm_stacks: int | None = cli_option(
+        None, section="ext.system", type=int, omit_default=True,
+        help="override HBM stack count (validated against --attach)",
+    )
+    base_die_sram_mib: float = cli_option(
+        64.0, section="ext.system", type=float,
+        help="per-stack base-die SRAM capacity in MiB for hbf_only (default: 64.0)",
+    )
+    shared_link_gb_s: float | None = cli_option(
+        None, section="ext.system", type=float, omit_default=True,
+        help="aggregate shared link bandwidth cap in GB/s for cascade mode",
+    )
+    strict_hbm_fit: bool = cli_option(
+        False, section="ext.system", action="store_true",
+        help="fail with an error when HBM (or hbf_only base-die SRAM) capacity is exceeded",
+    )
 
     def __post_init__(self):
         parse_overlap(self.overlap)
@@ -1169,36 +1203,17 @@ def main(argv=None):
     parser.add_argument("--gpu", help="GPU preset, JSON text or JSON file (default: meta.json)")
     parser.add_argument("--batch", type=int, help="compute batch B (default: meta.json)")
     parser.add_argument("--stacks", type=int, help="HBF stacks N (default: meta.json)")
-    parser.add_argument("--overlap", help="serial, prefetch:<d> or ideal (default: meta.json or serial)")
-    parser.add_argument("--kv-consume", choices=KV_CONSUME, help="default: meta.json or stream")
     parser.add_argument("--selection", choices=SELECTIONS,
                         help="static or dynamic page selection (default: meta.json); prefetch needs static")
-    parser.add_argument("--timing", choices=TIMINGS,
-                        help="GPU timing model: roofline (default) or aic (AIConfigurator lookup tables)")
-    parser.add_argument("--aic-framework", help="AIConfigurator framework (default: manifest default, e.g. vllm)")
-    parser.add_argument("--aic-version", help="AIConfigurator framework version (default: manifest default)")
-    parser.add_argument("--aic-tables-dir", type=Path,
-                        help="directory containing extracted AIConfigurator npz tables and manifest.json")
-    parser.add_argument("--attach", choices=ATTACHS,
-                        help="HBF attachment mode: cascade (default), replace, or hbf_only")
-    parser.add_argument("--hbm-stacks", type=int,
-                        help="override HBM stack count (validated against --attach)")
-    parser.add_argument("--base-die-sram-mib", type=float,
-                        help="per-stack base-die SRAM capacity in MiB for hbf_only (default: 64.0)")
-    parser.add_argument("--shared-link-gb-s", type=float,
-                        help="aggregate shared link bandwidth cap in GB/s for cascade mode")
-    parser.add_argument("--strict-hbm-fit", action="store_true",
-                        help="fail with an error when HBM (or hbf_only base-die SRAM) capacity is exceeded")
-    parser.add_argument("--weights", choices=WEIGHTS,
-                        help="model weight placement: hbm (default), hbf, or split")
-    parser.add_argument("--weight-hbf-frac", type=float,
-                        help="fraction of weights placed on HBF when --weights split (0 < f < 1)")
-    parser.add_argument("--weight-hbf-layers", type=int,
-                        help="number of layers placed on HBF when --weights split")
+    add_options(parser, SystemOptions, defaults_to_none=True)
+    add_options(parser, WeightOptions, defaults_to_none=True)
     parser.add_argument("--output", type=Path, help="output directory (default: RUN_DIR)")
     args = parser.parse_args(argv)
     meta = json.loads((args.run_dir / "meta.json").read_text())
     system = dict(meta.get("system") or {})
+    if meta.get("weights") and "weights_in_trace" not in system:
+        system["weights_in_trace"] = True
+        system.setdefault("weights", meta["weights"].get("mode", "hbf"))
     for key in ("model", "gpu", "batch", "stacks", "selection"):
         if getattr(args, key) is not None:
             system[key] = getattr(args, key)
@@ -1216,38 +1231,8 @@ def main(argv=None):
                 raise ValueError(f"meta.json shape has {shape.get('kv_heads')} KV heads, not a multiple of "
                                  f"{model.name}'s {model.kv_heads}")
             system["analysis_batch"] = shape["kv_heads"] // model.kv_heads
-        timing = args.timing or system.get("timing") or "roofline"
-        aic_fw = args.aic_framework if args.aic_framework is not None else system.get("aic_framework")
-        aic_ver = args.aic_version if args.aic_version is not None else system.get("aic_version")
-        aic_dir = args.aic_tables_dir if args.aic_tables_dir is not None else system.get("aic_tables_dir")
-        attach = args.attach or system.get("attach") or "cascade"
-        hbm_stacks = args.hbm_stacks if args.hbm_stacks is not None else system.get("hbm_stacks")
-        base_sram = (args.base_die_sram_mib if args.base_die_sram_mib is not None
-                     else system.get("base_die_sram_mib", 64.0))
-        shared_link = (args.shared_link_gb_s if args.shared_link_gb_s is not None
-                       else system.get("shared_link_gb_s"))
-        strict_fit = bool(args.strict_hbm_fit or system.get("strict_hbm_fit", False))
-        weights_mode = args.weights or system.get("weights") or "hbm"
-        weight_hbf_frac = (args.weight_hbf_frac if args.weight_hbf_frac is not None
-                           else system.get("weight_hbf_frac"))
-        weight_hbf_layers = (args.weight_hbf_layers if args.weight_hbf_layers is not None
-                             else system.get("weight_hbf_layers"))
-        options = SystemOptions(
-            overlap=args.overlap or system.get("overlap") or "serial",
-            kv_consume=args.kv_consume or system.get("kv_consume") or "stream",
-            weights=weights_mode,
-            weight_hbf_frac=weight_hbf_frac,
-            weight_hbf_layers=weight_hbf_layers,
-            timing=timing,
-            aic_framework=aic_fw,
-            aic_version=aic_ver,
-            aic_tables_dir=aic_dir,
-            attach=attach,
-            hbm_stacks=hbm_stacks,
-            base_die_sram_mib=base_sram,
-            shared_link_gb_s=shared_link,
-            strict_hbm_fit=strict_fit,
-        )
+        opt_values = option_overrides(args, SystemOptions, system) | option_overrides(args, WeightOptions, system)
+        options = SystemOptions(**opt_values)
         check_shape(meta.get("shape"), model, system_meta(system)["analysis_batch"])
         result = evaluate(read_layers(args.run_dir / "analysis_layers.csv"), model, gpu, options, system)
     except (ValueError, NotImplementedError) as error:

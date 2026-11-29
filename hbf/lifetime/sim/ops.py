@@ -220,8 +220,17 @@ class _OpsMixin:
         duration = 0.0
         if opts.prefill == "colocated" and uncached > 0:
             scale = 1 if opts.stack_policy is not None else opts.stacks
+            clock_opts = getattr(self.clock, "options", None)
+            timing = getattr(clock_opts, "timing", "roofline")
             duration = scale * uncached / resolve_prefill_tok_s(
-                self.model, self.gpu, context, prefill_rate=opts.prefill_rate)
+                self.model, self.gpu, context,
+                prefill_rate=opts.prefill_rate,
+                timing=timing,
+                aic_framework=getattr(clock_opts, "aic_framework", None),
+                aic_version=getattr(clock_opts, "aic_version", None),
+                aic_tables_dir=getattr(clock_opts, "aic_tables_dir", None),
+                kv_format=getattr(self.clock, "kv_format", "bf16"),
+            )
             self.acc["prefill_s"] += duration
         if self.prefill_arrivals is None:
             self.prefill_dt += duration
