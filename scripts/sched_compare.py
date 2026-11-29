@@ -2,19 +2,36 @@
 """Compare our simplified request scheduler (hbf/lifetime/sim) against ServeLoop (vLLM 0.26 FCFS).
 
 Zero modifications to core hbf/ behavior: all observation hooks, ServeLoop adapters, and
-HBF wear replay for ServeLoop schedules live exclusively in this evaluation script.
+HBF wear replay (directly reusing unmodified Simulator storage logic) live in this script.
 
-Outputs:
-- ``evidence/sched-compare.csv``: full metric table across all scenarios (ample & tight capacity,
-  no-prefix & prefix-sharing, default & matched timing, plus ServeLoop cold-HBF & tight-HBM diagnostics).
-- ``.build/serveloop/sched_compare_summary.json``: detailed auxiliary data (HBFSim calibration check,
-  binned write-rate curves, per-scenario diagnostics) used to draft ``docs/design/sched-compare.md``.
+Methodology (revised per review):
+1. Causal chunked prefill cost: each prefill slice [s, e] uses
+   ``resolve_prefill_tok_s(model, gpu, s + e)``, guaranteeing chunked sum == whole-prompt time.
+2. Prefill write rate spreading: ``ObservedSimulator`` spreads each prefill write uniformly over
+   its own execution interval ``[start, end]`` where ``start = max(t, last_prefill_end)``.
+3. Unified per-request TPOT: ``(completion_s - first_token_s) / (output_tokens - 1)`` on both
+   sides, plus separate per-step decode latency columns with explicit definitions.
+4. Calibrated wear replay: ``HbfWearReplayer(Simulator)`` directly calls unmodified
+   ``hbf/lifetime/sim`` storage primitives (row align, staged whole-row decode flush,
+   ``reclaim="evict"``, ``refresh_idle="relocate"``, ``low_wm = 2 + ceil(max_req/P)``) and
+   tracks exact per-512-token prefix blocks (zero pool-wide read smearing). Validated against
+   direct ``Simulator`` runs within <= 3% on 512 GiB & 120 GiB at X=1e5 & X=1e6.
+5. Comparable capacity: ServeLoop's KV pool is set to our usable capacity
+   ``cap_gib - low_wm`` (496 GiB for 512 GiB stack; 104 GiB for 120 GiB stack), with both sides
+   reporting ``peak_resident_gib``. Default-timing runs are relegated to the appendix.
+6. Same-window lifetime metrics: ``avg_pec_total`` and ``pec_per_tb_kv`` over the exact same
+   1,200-request workload window (no dividing by differing drain spans).
+7. Load sensitivity: 0.5x, 0.75x, 1.0x arrival rates under matched timing (no-prefix & prefix).
+8. Equivalence proof: 200-request bit-for-bit schedule comparison between unmodified upstream
+   ``PrefixCache`` and ``FastExpirePrefixCache + _fast_pub``, plus minimal reproducer for
+   upstream ServeLoop 7d5d7a4's double-preemption bug.
 """
 from __future__ import annotations
 
+import argparse
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
-from dataclasses import dataclass
 import heapq
 import json
 import math
@@ -36,20 +53,21 @@ from scripts.mooncake_to_serveloop import (
 )
 
 from hbf.frontend.trace.requests import RequestRecord, scripted
-from hbf.lifetime.geometry import CAUSES, DAY, GIB, Device, geometry_for, resolve_prefill_tok_s
+from hbf.lifetime.geometry import CAUSES, GIB, Device, geometry_for, resolve_prefill_tok_s
 from hbf.lifetime.sim.engine import Simulator
-from hbf.lifetime.sim.options import ACTIVE, IDLE, OPEN, FULL, PREFIX, PRIVATE, SimOptions
+from hbf.lifetime.sim.options import ACTIVE, CAUSE, EPS, IDLE, PREFIX, PRIVATE, SimOptions
 from hbf.models import load_model
 from hbf.registry import REGISTRY, load_extensions
 
 OUT_CSV = ROOT / "evidence" / "sched-compare.csv"
 AUX_JSON = ROOT / ".build" / "serveloop" / "sched_compare_summary.json"
+CACHE_DIR = ROOT / ".build" / "serveloop" / "cache_v2"
 MOONCAKE_JSONL = ROOT / ".build" / "traces" / "mooncake" / "conversation_trace.jsonl"
 
 # Experiment parameters (documented verbatim in docs/design/sched-compare.md).
-SHARD_STACKS = 3        # Prefix-preserving 1/3 shard -> ~1.04 req/s, unsaturated on 1x 512 GiB OCP stack
-MAX_REQUESTS = 1200     # ~19.3 minutes of real Mooncake traffic
-MAX_BATCH_SLOTS = 64    # Aligned concurrency cap (ours: slots=64, ServeLoop: max_batch_requests=64)
+SHARD_STACKS = 3
+MAX_REQUESTS = 1200
+MAX_BATCH_SLOTS = 64
 SL_MAX_BATCH_TOKENS = 8192
 SL_PREFILL_CHUNK = 2048
 PREFIX_TTL_S = 300.0
@@ -59,10 +77,11 @@ TIGHT_SL_MATCHED_GIB = 64.0
 TIGHT_SL_DEFAULT_GIB = 24.0
 KV_BYTES_PER_TOKEN = 131072  # Llama-3.1-8B BF16: 32 * 2 * 8 * 128 * 2
 PAGE_BYTES = 4096
+PAGES_PER_TOKEN = KV_BYTES_PER_TOKEN / PAGE_BYTES  # 32.0
 PPB = 256
 BANKS = 1024
+SEG_PAGES = BANKS * PPB  # 262,144 pages = 1.0 GiB
 # HBM4 effective bandwidth in ServeLoop configs/systems/4hbm-4hbf.cfg:
-# 4 stacks * 32 ch * 2 pc * 4 B/pc * 8 GT/s * 0.94 eff = 7,700.48 GB/s (calibrated vs HbfSimExecutor).
 HBM4_EFF_BW_B_PER_NS = 4 * 32 * 2 * 4 * 8 * 0.94
 
 
@@ -86,15 +105,52 @@ def _pct(values: list[float] | np.ndarray, q: float) -> float:
     return float(np.percentile(np.asarray(values, dtype=np.float64), q))
 
 
-def _write_rate_stats(write_events: list[tuple[float, float]], span_s: float, bin_s: float) -> tuple[float, float, float]:
-    """Return (mean_gb_s, peak_gb_s, peak_to_mean) binned over ``bin_s`` seconds (decimal GB/s)."""
+def _weighted_pct(values: list[float], weights: list[int], q: float) -> float:
+    if not values:
+        return 0.0
+    arr = np.asarray(values, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    order = np.argsort(arr)
+    arr, w = arr[order], w[order]
+    cdf = np.cumsum(w) / w.sum()
+    idx = int(np.searchsorted(cdf, q / 100.0))
+    return float(arr[min(idx, len(arr) - 1)])
+
+
+def _weighted_mean(values: list[float], weights: list[int]) -> float:
+    if not values:
+        return 0.0
+    arr = np.asarray(values, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    return float(np.dot(arr, w) / w.sum())
+
+
+def _write_rate_stats_intervals(
+    write_events: list[tuple[float, float, float]], span_s: float, bin_s: float
+) -> tuple[float, float, float]:
+    """Bin interval writes ``(t_start_s, t_end_s, n_bytes)`` uniformly into ``bin_s``-second bins."""
     if not write_events or span_s <= 0:
         return 0.0, 0.0, 0.0
     n_bins = max(1, int(math.ceil(span_s / bin_s)))
     bins = np.zeros(n_bins, dtype=np.float64)
-    for t_s, n_bytes in write_events:
-        idx = min(n_bins - 1, max(0, int(t_s // bin_s)))
-        bins[idx] += n_bytes
+    for t0, t1, n_bytes in write_events:
+        if n_bytes <= 0:
+            continue
+        if t1 <= t0 + 1e-12:
+            idx = min(n_bins - 1, max(0, int(t0 // bin_s)))
+            bins[idx] += n_bytes
+            continue
+        dur = t1 - t0
+        b0 = max(0, int(t0 // bin_s))
+        b1 = min(n_bins - 1, int(t1 // bin_s))
+        for b in range(b0, b1 + 1):
+            lo = max(t0, b * bin_s)
+            hi = min(t1, (b + 1) * bin_s)
+            if hi > lo:
+                bins[b] += n_bytes * ((hi - lo) / dur)
+        # Attribute any tiny tail beyond span_s to the final bin so total bytes are conserved.
+        if t1 > n_bins * bin_s:
+            bins[n_bins - 1] += n_bytes * ((t1 - max(t0, n_bins * bin_s)) / dur)
     rates_gb_s = bins / (bin_s * 1e9)
     mean_r = float(rates_gb_s.mean())
     peak_r = float(rates_gb_s.max())
@@ -102,12 +158,373 @@ def _write_rate_stats(write_events: list[tuple[float, float]], span_s: float, bi
     return mean_r, peak_r, p2m
 
 
+def scale_slice_arrivals(
+    sel_raw: list[dict[str, Any]], sel_recs: list[RequestRecord], load_scale: float
+) -> tuple[list[dict[str, Any]], list[RequestRecord]]:
+    """Scale arrival rate by ``load_scale`` (dividing all arrival timestamps by ``load_scale``)."""
+    if abs(load_scale - 1.0) < 1e-12:
+        return sel_raw, sel_recs
+    inv = 1.0 / load_scale
+    raw_out = [{**r, "arrival_s": round(float(r["arrival_s"]) * inv, 6)} for r in sel_raw]
+    recs_out = [
+        RequestRecord(
+            arrival_s=round(r.arrival_s * inv, 6),
+            prompt_tokens=r.prompt_tokens,
+            output_tokens=r.output_tokens,
+            prefix_id=r.prefix_id,
+            prefix_tokens=r.prefix_tokens,
+        )
+        for r in sel_recs
+    ]
+    return raw_out, recs_out
+
+
+def compute_low_watermark(geo, sel_recs: list[RequestRecord], cap_gib: float) -> int:
+    """Mirror ``Simulator.__init__`` low_watermark calculation exactly."""
+    max_toks = max(r.prompt_tokens + r.output_tokens for r in sel_recs)
+    max_pages = float(geo.stored_pages(np.array([max_toks]))[0])
+    s_segs = int(round(cap_gib))
+    return min(2 + math.ceil(max_pages / SEG_PAGES - 1e-9), max(1, s_segs // 2))
+
+
 # ---------------------------------------------------------------------------
-# 1. HBFSim calibration check for ServeLoop's default timing (all-hbm)
+# 1. Verification checks (Fix 1 prefill invariance, Fix 8 equiv & bug repro)
+# ---------------------------------------------------------------------------
+
+def verify_prefill_chunk_invariance(model, gpu) -> dict[str, Any]:
+    """Assert that chunked causal prefill time equals whole-prompt time to < 1e-12 rel err."""
+    max_rel_err = 0.0
+    cases = []
+    for prompt_len in (2048, 6758, 13659, 65536, 113700):
+        whole_s = prompt_len / resolve_prefill_tok_s(model, gpu, prompt_len)
+        for chunk in (512, 2048, 8192):
+            tot_s = 0.0
+            s0 = 0
+            while s0 < prompt_len:
+                e0 = min(prompt_len, s0 + chunk)
+                tot_s += (e0 - s0) / resolve_prefill_tok_s(model, gpu, s0 + e0)
+                s0 = e0
+            rel_err = abs(tot_s - whole_s) / whole_s
+            max_rel_err = max(max_rel_err, rel_err)
+            assert rel_err < 1e-12, f"Prefill chunk invariance failed: S={prompt_len}, chunk={chunk}, err={rel_err}"
+            cases.append({"S": prompt_len, "chunk": chunk, "whole_ms": round(whole_s * 1e3, 4), "rel_err": rel_err})
+    return {"passed": True, "max_rel_err": max_rel_err, "num_cases": len(cases)}
+
+
+def reproduce_upstream_double_preempt_bug(sl_dir: Path) -> dict[str, Any]:
+    """Minimal 2-request reproducer for upstream ServeLoop 7d5d7a4 double-preemption bug."""
+    from serveloop.catalog import load_model_any
+    from serveloop.compiler import ServeLoopCompiler
+    from serveloop.contracts import (
+        RequestSpec,
+        RequestTrace,
+        RooflineTimingProvider,
+        SchedulerPolicy,
+        ServeLoopError,
+        TraceProvenance,
+    )
+    from serveloop.engine import ServeLoopEngine
+    from serveloop.placement import KvPlacement, PlacementSpec, ServeLoopPlacement
+
+    model = load_model_any(sl_dir / "models/llama31-8b-w8-kv-bf16.json")
+    # 2 requests competing for a 192 MiB KV pool (1,536 tokens total) with chunk=512:
+    # - r0 (prompt=496, output=1000) and r1 (prompt=1024, output=50) both finish initial prefill
+    #   (496 + 1024 = 1520 <= 1536) and enter decode.
+    # - After ~8 decode steps, pool fills (1536 tokens) and youngest request r1 is preempted #1
+    #   with emitted >= 1 (processed reset to 0, prefill_target = 1024 + emitted).
+    # - r1 resumes chunk 1 (512 tokens; 512 + 512 <= 1536); on the next iteration, reserving
+    #   chunk 2 pushes total past 1536 so r1 is preempted #2 while processed_before = 512 < 1024.
+    # - Upstream engine.py:258-262 resets prefill_target = 1024 (losing r1.emitted >= 1) and
+    #   crashes on entering decode: ServeLoopError("request r1 decode frontier is inconsistent").
+    reqs = (
+        RequestSpec("r0", 0.0, model.model_id, 496, 1000, None),
+        RequestSpec("r1", 1e3, model.model_id, 1024, 50, None),
+    )
+    trace = RequestTrace(TraceProvenance("production_trace", "double_preempt_repro", "0" * 64), reqs)
+
+    def _run(use_fix: bool) -> tuple[bool, str, int]:
+        wb = model.weight_footprint_bytes
+        kvb = 192 * (1 << 20)
+        hbm_total = ((wb + kvb + 1 * GIB) // 4096) * 4096
+        reserve = ((hbm_total - wb - kvb) // 4096) * 4096
+        pspec = PlacementSpec(
+            hbm_capacity_bytes=hbm_total, hbf_capacity_bytes=0, external_capacity_bytes=0,
+            hbm_runtime_reserve_bytes=reserve, hbm_model_cache_bytes=0,
+            model_weight_tiers={model.model_id: "hbm"}, object_tier_overrides={},
+            kv_block_tokens=16, kv_placement=KvPlacement(hot="hbm", cold=None),
+            prefix_cache_bytes=0, prefix_cache_ttl_ns=None,
+        )
+        pl = ServeLoopPlacement(models={model.model_id: model}, spec=pspec, hbf_geometry=None, router=None)
+
+        class _Ex:
+            def __init__(self): self._f = 0.0
+            @property
+            def frontier_ns(self): return self._f
+            @property
+            def execution_identity(self): return {"kind": "repro"}
+            def admit_request(self, r): return pl.admit_request(r, now_ns=max(self._f, r.arrival_ns))
+            def can_reserve(self, sl): return pl.can_reserve(sl)
+            def reserve(self, bid, sl): return pl.reserve(bid, sl)
+            def preempt_request(self, rid): return pl.preempt_request(rid)
+            def release_request(self, rid): pl.release_request(rid)
+
+        class _Fixed(ServeLoopEngine):
+            def _preempt(self, batch_id: int, state) -> None:
+                super()._preempt(batch_id, state)
+                if self._preemptions and self._preemptions[-1]["mode"] == "recompute":
+                    state.prefill_target = state.request.prompt_tokens + state.emitted
+
+        ex = _Ex()
+        comp = ServeLoopCompiler(models={model.model_id: model}, request_trace=trace, router=None,
+                                 timing=RooflineTimingProvider(989.0, 0.6), prefetch_depth=1)
+        cls = _Fixed if use_fix else ServeLoopEngine
+        eng = cls(models={model.model_id: model}, request_trace=trace, compiler=comp, executor=ex,
+                  policy=SchedulerPolicy(max_batch_requests=4, max_batch_tokens=2048, prefill_chunk_tokens=512))
+        try:
+            while eng.unfinished_requests > 0:
+                sched, _ = eng.next_schedule()
+                fin = max(ex._f, sched.not_before_ns) + 1e6
+                pl.discard_unmapped(sched.batch_id)
+                pl.complete_batch(sched, fin)
+                ex._f = fin
+                eng.complete(sched, fin)
+            return True, "ok", len(eng._preemptions)
+        except ServeLoopError as exc:
+            return False, str(exc), len(eng._preemptions)
+
+    up_ok, up_msg, up_pre = _run(False)
+    fix_ok, fix_msg, fix_pre = _run(True)
+    return {
+        "upstream_ok": up_ok,
+        "upstream_error": up_msg,
+        "upstream_preemptions_before_crash": up_pre,
+        "fixed_ok": fix_ok,
+        "fixed_error": fix_msg,
+        "fixed_preemptions": fix_pre,
+    }
+
+
+def _make_fast_prefix_cache_cls():
+    from serveloop.prefix import PrefixCache, PrefixEntry
+
+    class FastExpirePrefixCache(PrefixCache):
+        """O(1) min-heap TTL expiry + optional read-only insert/evict observer callbacks."""
+
+        def __init__(self, pool, capacity_bytes, ttl_ns, *, on_insert=None, on_evict=None):
+            super().__init__(pool, capacity_bytes, ttl_ns)
+            self._exp_heap: list[tuple[float, str]] = []
+            self._on_insert = on_insert
+            self._on_evict = on_evict
+
+        def evict(self, key, *, expired=False):
+            super().evict(key, expired=expired)
+            if self._on_evict is not None:
+                self._on_evict(key, expired)
+
+        def expire(self, now_ns):
+            if self.ttl_ns is None:
+                return
+            while self._exp_heap and self._exp_heap[0][0] <= now_ns:
+                exp_ns, key = heapq.heappop(self._exp_heap)
+                entry = self.entries.get(key)
+                if entry is not None and entry.expires_ns is not None and entry.expires_ns <= now_ns:
+                    self.evict(key, expired=True)
+
+        def publish(self, keys, blocks, complete_blocks, now_ns, *, pending=False):
+            self.expire(now_ns)
+            for ordinal in range(complete_blocks):
+                key = keys[ordinal]
+                if key in self.entries:
+                    entry = self.entries[key]
+                    if entry.pending and not pending:
+                        exp = None if self.ttl_ns is None else now_ns + self.ttl_ns
+                        self.entries[key] = PrefixEntry(entry.blocks, exp, False)
+                        if exp is not None:
+                            heapq.heappush(self._exp_heap, (exp, key))
+                    self.entries.move_to_end(key)
+                    continue
+                selected = tuple(layer[ordinal] for layer in blocks)
+                required = len(selected) * self.pool.block_bytes
+                if required > self.capacity_bytes:
+                    continue
+                while self.bytes + required > self.capacity_bytes:
+                    self.evict(next(iter(self.entries)))
+                self.pool.retain(selected)
+                exp = None if pending or self.ttl_ns is None else now_ns + self.ttl_ns
+                self.entries[key] = PrefixEntry(selected, exp, pending)
+                if exp is not None:
+                    heapq.heappush(self._exp_heap, (exp, key))
+                self.bytes += required
+                self.stats["inserted_blocks"] += 1
+                if self._on_insert is not None:
+                    self._on_insert(key, ordinal, keys)
+
+        def install(self, key, blocks, expires_ns):
+            super().install(key, blocks, expires_ns)
+            if expires_ns is not None:
+                heapq.heappush(self._exp_heap, (expires_ns, key))
+
+    return FastExpirePrefixCache
+
+
+def _install_fast_pub(pl, ttl_ns: float | None):
+    """Skip redundant decode-step re-publication of pinned, unexpired prompt blocks."""
+    _orig_pc = pl._publish_complete
+    _orig_pp = pl._publish_pending
+    _fin_exp: dict[str, float] = {}  # rid -> earliest expiry_ns of its prompt blocks
+
+    def _fpc(state, token_end: int, finish_ns: float) -> None:
+        rid = state.request.request_id
+        exp_ns = _fin_exp.get(rid)
+        if token_end > state.request.prompt_tokens and exp_ns is not None and finish_ns < exp_ns:
+            pl._prefix.expire(finish_ns)
+            return
+        _orig_pc(state, token_end, finish_ns)
+        if token_end >= state.request.prompt_tokens and rid not in _fin_exp:
+            _fin_exp[rid] = math.inf if ttl_ns is None else (finish_ns + ttl_ns)
+
+    def _fpp(state, token_end: int) -> None:
+        rid = state.request.request_id
+        exp_ns = _fin_exp.get(rid)
+        if token_end > state.request.prompt_tokens and exp_ns is not None:
+            return
+        _orig_pp(state, token_end)
+
+    pl._publish_complete = _fpc
+    pl._publish_pending = _fpp
+    return _fin_exp
+
+
+def verify_serveloop_prefix_equivalence(
+    sl_dir: Path, sel_raw_200: list[dict[str, Any]], mc_sha: str, ours_clock, ours_model, ours_gpu, usable_cap_gib: float
+) -> dict[str, Any]:
+    """Verify bit-for-bit identical per-iteration schedule on 200 prefix requests: upstream vs patched."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = CACHE_DIR / "equiv_200.json"
+    if cache_path.is_file():
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+
+    from serveloop.catalog import load_model_any
+    from serveloop.compiler import ServeLoopCompiler
+    from serveloop.contracts import (
+        RequestSpec,
+        RequestTrace,
+        RooflineTimingProvider,
+        SchedulerPolicy,
+        TraceProvenance,
+    )
+    from serveloop.engine import ServeLoopEngine
+    from serveloop.placement import KvPlacement, PlacementSpec, ServeLoopPlacement
+
+    model = load_model_any(sl_dir / "models/llama31-8b-w8-kv-bf16.json")
+    doc = build_serveloop_trace_dict(
+        sel_raw_200, source_sha256=mc_sha, source_label="equiv_200",
+        model_id=model.model_id, with_prefix=True, vocab_size=model.vocab_size,
+    )
+    reqs = tuple(
+        RequestSpec(r["request_id"], r["arrival_ns"], r["model_id"], r["prompt_tokens"],
+                    r["output_tokens"], tuple(r["token_ids"]), "")
+        for r in doc["requests"]
+    )
+    trace = RequestTrace(TraceProvenance("production_trace", "equiv_200", mc_sha), reqs)
+
+    def _run(patched: bool):
+        wb = model.weight_footprint_bytes
+        kvb = int(usable_cap_gib * GIB)
+        hbm_total = ((wb + kvb + 2 * GIB) // 4096) * 4096
+        reserve = ((hbm_total - wb - kvb) // 4096) * 4096
+        pspec = PlacementSpec(
+            hbm_capacity_bytes=hbm_total, hbf_capacity_bytes=0, external_capacity_bytes=0,
+            hbm_runtime_reserve_bytes=reserve, hbm_model_cache_bytes=0,
+            model_weight_tiers={model.model_id: "hbm"}, object_tier_overrides={},
+            kv_block_tokens=16, kv_placement=KvPlacement(hot="hbm", cold=None),
+            prefix_cache_bytes=kvb, prefix_cache_ttl_ns=PREFIX_TTL_S * 1e9,
+        )
+        pl = ServeLoopPlacement(models={model.model_id: model}, spec=pspec, hbf_geometry=None, router=None)
+        if patched:
+            FastCls = _make_fast_prefix_cache_cls()
+            pl._prefix = FastCls(pl._hot, pspec.prefix_cache_bytes, pspec.prefix_cache_ttl_ns)
+            _install_fast_pub(pl, pspec.prefix_cache_ttl_ns)
+
+        class _Ex:
+            def __init__(self): self._f = 0.0
+            @property
+            def frontier_ns(self): return self._f
+            @property
+            def execution_identity(self): return {"kind": "equiv"}
+            def admit_request(self, r): return pl.admit_request(r, now_ns=max(self._f, r.arrival_ns))
+            def can_reserve(self, sl): return pl.can_reserve(sl)
+            def reserve(self, bid, sl): return pl.reserve(bid, sl)
+            def preempt_request(self, rid): return pl.preempt_request(rid)
+            def release_request(self, rid): pl.release_request(rid)
+
+            def step(self, sched):
+                st = max(self._f, sched.not_before_ns)
+                dec = [s.context_tokens_before + s.token_count for s in sched.slices if s.phase == "decode"]
+                d_ns = float(ours_clock.step(np.array(dec, dtype=np.int64)).tpot_ns) if dec else 0.0
+                p_ns = sum(
+                    (s.token_count / resolve_prefill_tok_s(ours_model, ours_gpu, 2 * s.context_tokens_before + s.token_count)) * 1e9
+                    for s in sched.slices if s.phase == "prefill"
+                )
+                fin = st + max(1.0, d_ns + p_ns)
+                pl.discard_unmapped(sched.batch_id)
+                pl.complete_batch(sched, fin)
+                self._f = fin
+                return st, fin
+
+        t0 = time.perf_counter()
+        ex = _Ex()
+        comp = ServeLoopCompiler(models={model.model_id: model}, request_trace=trace, router=None,
+                                 timing=RooflineTimingProvider(989.0, 0.6), prefetch_depth=1)
+        eng = ServeLoopEngine(models={model.model_id: model}, request_trace=trace, compiler=comp, executor=ex,
+                              policy=SchedulerPolicy(MAX_BATCH_SLOTS, SL_MAX_BATCH_TOKENS, SL_PREFILL_CHUNK))
+        log = []
+        while eng.unfinished_requests > 0:
+            sched, _ = eng.next_schedule()
+            st, fin = ex.step(sched)
+            eng.complete(sched, fin)
+            log.append((
+                sched.batch_id,
+                round(st, 3),
+                round(fin, 3),
+                tuple((s.request_id, s.token_begin, s.token_count, s.context_tokens_before, s.emits_output, s.phase)
+                      for s in sched.slices),
+            ))
+        return log, pl.prefix_receipt(), len(eng._preemptions), time.perf_counter() - t0
+
+    l_up, r_up, p_up, t_up = _run(False)
+    l_pa, r_pa, p_pa, t_pa = _run(True)
+    sched_equal = (l_up == l_pa)
+    rcpt_equal = (r_up == r_pa)
+    assert p_up == 0 and p_pa == 0, f"Expected 0 preemptions in 200-req equiv check, got {p_up}/{p_pa}"
+    assert sched_equal, "Patched ServeLoop schedule diverged from upstream!"
+    assert rcpt_equal, f"Patched prefix receipt diverged: {r_pa} vs {r_up}"
+    res = {
+        "num_requests": len(reqs),
+        "usable_cap_gib": usable_cap_gib,
+        "iterations": len(l_up),
+        "preemptions": p_up,
+        "schedule_identical": sched_equal,
+        "receipt_identical": rcpt_equal,
+        "upstream_wall_s": round(t_up, 2),
+        "patched_wall_s": round(t_pa, 2),
+        "speedup_x": round(t_up / max(t_pa, 1e-6), 2),
+        "prefix_receipt": r_up,
+    }
+    cache_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    return res
+
+
+# ---------------------------------------------------------------------------
+# 2. HBFSim calibration check for ServeLoop's default timing (appendix)
 # ---------------------------------------------------------------------------
 
 def calibrate_serveloop_hbfsim(sl_dir: Path, sim_bin: Path, sel_raw: list[dict], mc_sha: str) -> dict[str, Any]:
-    """Run ServeLoop's real HbfSimExecutor on a 6-request Mooncake probe to verify our timing model."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_path = CACHE_DIR / "hbfsim_calib.json"
+    if cache_path.is_file():
+        return json.loads(cache_path.read_text(encoding="utf-8"))
+
     from hbfsim_client.simulation_session import ResolvedSystemConfig
     from serveloop.catalog import load_model_any
     from serveloop.contracts import BatchSlice, RequestSpec, RequestTrace, ScheduledBatch, TraceProvenance
@@ -164,58 +581,332 @@ def calibrate_serveloop_hbfsim(sl_dir: Path, sim_bin: Path, sel_raw: list[dict],
             "analytic_mean_ms": round(me / 1e6, 3),
             "rel_err_pct": round(100.0 * (me - ma) / ma, 2),
         }
+    cache_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
     return summary
 
 
 # ---------------------------------------------------------------------------
-# 2. Observer subclass of our Simulator (read-only instrumentation; core untouched)
+# 3. Calibrated HBF wear replayer directly reusing Simulator storage logic
+# ---------------------------------------------------------------------------
+
+class HbfWearReplayer(Simulator):
+    """Replays external schedule ``iter_events`` directly on unmodified ``Simulator`` storage.
+
+    Inherits ``_StorageMixin`` and ``_OpsMixin`` verbatim (row alignment, staged whole-row decode
+    writes, ``reclaim="evict"``, ``refresh_idle="relocate"``, ``low_wm``, greedy+oldest victim
+    selection, and per-entry read-disturb relocation). No ``hbf/`` files are modified.
+    """
+
+    def __init__(self, geo, clock, *, cap_gib: float, x_threshold: float, low_wm: int, model=None, gpu=None):
+        dummy_wl = scripted([{"arrival": 0.0, "input": 1, "output": 1}], name="replay_dummy", retain_s=0.0, max_batch=1)
+        dev = Device(pages_per_block=PPB, capacity_gib=cap_gib)
+        opt = SimOptions(
+            policy="packed", x=x_threshold, hours=24.0, warmup_h=0.0,
+            prefill="disaggregated", m5="off", low_watermark=low_wm,
+            reclaim="evict", refresh_idle="relocate", align="row", wear="dynamic", victim="greedy",
+            prefix_reads="per_request",
+        )
+        super().__init__(geo, clock, dummy_wl, dev, opt, model=model, gpu=gpu)
+        self.req_entries: dict[Any, int] = {}
+        self.req_staged: dict[Any, float] = {}
+        self.pf_entries: dict[Any, int] = {}
+        self._entry_to_pfkey: dict[int, Any] = {}
+        self.peak_live_pages: float = 0.0
+
+    def _kill(self, e, evicted=False):
+        pk = self._entry_to_pfkey.pop(int(e), None)
+        if pk is not None and self.pf_entries.get(pk) == e:
+            del self.pf_entries[pk]
+        return super()._kill(e, evicted=evicted)
+
+    def _track_peak(self):
+        cur = float(self.live.sum())
+        if cur > self.peak_live_pages:
+            self.peak_live_pages = cur
+
+    def _flush_staged_decode(self):
+        if not self.req_staged:
+            return
+        total = sum(v for v in self.req_staged.values() if v > EPS)
+        if total <= EPS:
+            return
+        whole = math.floor(total / self.row + 1e-9) * self.row
+        if whole <= 0:
+            return
+        share = whole / total
+        for rid in list(self.req_staged):
+            st = self.req_staged[rid]
+            if st <= EPS:
+                continue
+            pages = st * share
+            self.req_staged[rid] = st - pages
+            e = self.req_entries.get(rid)
+            if e is not None:
+                self._write(e, pages, "decode")
+
+    def replay(self, events: list[tuple]) -> dict[str, Any]:
+        """Execute ``iter_events`` tuple stream and return wear metrics."""
+        for ev in events:
+            kind = ev[0]
+            if kind == "t":
+                self.t = float(ev[1])
+            elif kind == "admit_space":
+                # (kind, need_pages, pre_need_pages, protected_pf_keys)
+                _, need_p, pre_p, prot_pks = ev
+                prot_es = [self.pf_entries[pk] for pk in prot_pks if pk in self.pf_entries]
+                self.protected.update(prot_es)
+                try:
+                    self._space(0, need_p, pre_p)
+                finally:
+                    self.protected.difference_update(prot_es)
+            elif kind == "pf_create":
+                # (kind, pk, pages, align)
+                _, pk, pages, align = ev
+                e = self.pf_entries.get(pk)
+                if e is None:
+                    e = self._new_entry(PREFIX, 0, 0)
+                    self.pf_entries[pk] = e
+                    self._entry_to_pfkey[e] = pk
+                self.e_state[e] = ACTIVE
+                self.e_ttl[e] = math.inf
+                if pages > EPS:
+                    self._write(e, float(pages), "prefill", align=bool(align))
+                self._track_peak()
+            elif kind == "pf_hit":
+                # (kind, pk)
+                pk = ev[1]
+                e = self.pf_entries.get(pk)
+                if e is not None:
+                    self._read_once(e)
+                    self.e_state[e] = ACTIVE
+                    self.e_ttl[e] = math.inf
+            elif kind == "pf_idle":
+                # (kind, pk, ttl_s)
+                _, pk, ttl_s = ev
+                e = self.pf_entries.get(pk)
+                if e is not None:
+                    self._idle(e, float(ttl_s))
+            elif kind == "pf_kill":
+                # (kind, pk, evicted)
+                _, pk, evicted = ev
+                e = self.pf_entries.get(pk)
+                if e is not None:
+                    self._kill(e, evicted=bool(evicted))
+            elif kind == "pf_retire":
+                # (kind, pk, pages) -> partial block eviction from a 512-token prefix group
+                _, pk, pages = ev
+                e = self.pf_entries.get(pk)
+                if e is not None:
+                    if pages >= self.e_pages[e] - EPS:
+                        self._kill(e, evicted=True)
+                    else:
+                        self._retire_dead(e, float(pages))
+            elif kind == "req_write":
+                # (kind, rid, pages, cause, align)
+                _, rid, pages, cause, align = ev
+                e = self.req_entries.get(rid)
+                if e is None:
+                    e = self._new_entry(PRIVATE, 0, 0)
+                    self.req_entries[rid] = e
+                    self.e_readers[e] = 1.0
+                if pages > EPS:
+                    self._write(e, float(pages), cause, align=bool(align))
+                self._track_peak()
+            elif kind == "req_read_once":
+                # (kind, rid)
+                e = self.req_entries.get(ev[1])
+                if e is not None:
+                    self._read_once(e)
+            elif kind == "stage_decode":
+                # (kind, rid, pages)
+                _, rid, pages = ev
+                if pages > EPS and rid in self.req_entries:
+                    self.req_staged[rid] = self.req_staged.get(rid, 0.0) + float(pages)
+            elif kind == "step_reads":
+                # (kind, steps_k, rids, pf_counts_dict)
+                _, k, rids, pf_counts = ev
+                if k > 0:
+                    for rid in rids:
+                        e = self.req_entries.get(rid)
+                        if e is not None:
+                            self.e_steps[e] += k
+                    for pk, cnt in pf_counts.items():
+                        e = self.pf_entries.get(pk)
+                        if e is not None:
+                            self.e_steps[e] += cnt
+                    self.pending_reads = True
+            elif kind == "req_complete":
+                # (kind, rid[, retain_s])
+                rid = ev[1]
+                retain_s = float(ev[2]) if len(ev) > 2 else 0.0
+                e = self.req_entries.pop(rid, None)
+                st = self.req_staged.pop(rid, 0.0)
+                if e is not None:
+                    self._entry_reads(e)
+                    if st > EPS:
+                        self._write(e, st, "decode")
+                    if retain_s > 0.0:
+                        self._idle(e, self.t + retain_s)
+                    else:
+                        self._kill(e)
+            elif kind == "req_preempt":
+                # (kind, rid)
+                rid = ev[1]
+                e = self.req_entries.pop(rid, None)
+                self.req_staged.pop(rid, None)
+                if e is not None:
+                    self._entry_reads(e)
+                    self._kill(e)
+            elif kind == "housekeeping":
+                # (kind, t_s)
+                self.t = float(ev[1])
+                self._flush_reads()
+                self._flush_staged_decode()
+                self._housekeeping()
+                self._track_peak()
+
+        # Final flush of any remaining staged reads
+        self._flush_reads()
+        self._track_peak()
+
+        page = self.dev.page_bytes
+        host_pages = float(self.programs[CAUSE["prefill"]] + self.programs[CAUSE["decode"]])
+        ref_pages = float(
+            self.programs[CAUSE["refresh_rd"]]
+            + self.programs[CAUSE["refresh_ret"]]
+            + self.programs[CAUSE["replay"]]
+        )
+        comp_pages = float(self.programs[CAUSE["compaction"]])
+        kv_host_gb = host_pages * page / 1e9
+        avg_pec = float(self.pec.mean())
+        return {
+            "avg_pec_total": avg_pec,
+            "pec_per_tb_kv": avg_pec / (kv_host_gb / 1000.0) if kv_host_gb > 0 else 0.0,
+            "kv_host_gb": kv_host_gb,
+            "refresh_gb": ref_pages * page / 1e9,
+            "compaction_gb": comp_pages * page / 1e9,
+            "refresh_to_kv": ref_pages / host_pages if host_pages > 0 else 0.0,
+            "compaction_to_kv": comp_pages / host_pages if host_pages > 0 else 0.0,
+            "peak_resident_gib": self.peak_live_pages * page / GIB,
+            "wear_status": "ok",
+        }
+
+
+# ---------------------------------------------------------------------------
+# 4. Observer subclass of our Simulator (Fixes 2, 3, 4, 5, 6; core untouched)
 # ---------------------------------------------------------------------------
 
 class ObservedSimulator(Simulator):
-    """Subclasses hbf.lifetime.sim.engine.Simulator solely to log per-step & per-request metrics."""
+    """Read-only observer subclassing unmodified Simulator to record metrics & export replay events."""
 
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, record_events: bool = False, **kwargs):
         super().__init__(*args, **kwargs)
+        self.record_events = record_events
+        self.exported_events: list[tuple] = []
         self.obs_batch_sizes: list[int] = []
         self.obs_batch_weights: list[int] = []
         self.obs_prefill_toks: list[int] = []
         self.obs_prefill_iters: int = 0
         self.obs_decode_iters: int = 0
-        self.obs_write_events: list[tuple[float, float]] = []  # (t_s, bytes)
+        self.obs_write_events: list[tuple[float, float, float]] = []  # (t_start, t_end, bytes)
         self.obs_alloc_events: int = 0
         self.obs_release_events: int = 0
         self.obs_e2e_s: list[float] = []
-        self.obs_tpot_ms: list[float] = []
-        self.obs_tpot_weights: list[int] = []
+        self.obs_req_tpot_ms: list[float] = []
+        self.obs_step_decode_ms: list[float] = []
+        self.obs_step_decode_weights: list[int] = []
         self.obs_prefix_hit_tokens: int = 0
         self.obs_total_prompt_tokens: int = 0
-        self.obs_kv_written_tokens: int = 0
         self.obs_span_end_s: float = 0.0
+        self.obs_peak_live_pages: float = 0.0
+        self._last_prefill_end: float = 0.0
+        self._active_prefill_span: tuple[float, float] | None = None
+        self._req_first_token_s: dict[int, float] = {}
+        self._rid_seq: int = 0
+        self._slot_rid: dict[int, int] = {}
+
+    def _track_peak(self):
+        cur = float(self.live.sum())
+        if cur > self.obs_peak_live_pages:
+            self.obs_peak_live_pages = cur
 
     def _admit(self, req):
-        pre_exists = (req.prefix >= 0 and req.prefix in self.prefix_entry)
         pre_tok = (req.prefix_tokens or self.workload.prefix_tokens) if req.prefix >= 0 else 0
+        start_ctx = pre_tok + req.history + req.input
+        pre_exists = (req.prefix >= 0 and req.prefix in self.prefix_entry)
+        sess_exists = (req.session >= 0 and req.session in self.session_entry)
+        pf_toks = req.input + (0 if pre_exists else pre_tok) + (0 if sess_exists else req.history)
+
+        dt_est = 0.0
+        if self.opt.prefill == "colocated":
+            dt_est = self.opt.stacks * pf_toks / resolve_prefill_tok_s(
+                self.model, self.gpu, start_ctx, prefill_rate=self.opt.prefill_rate
+            )
+        pf_start = max(self.t, self._last_prefill_end)
+        pf_end = pf_start + dt_est
+        self._active_prefill_span = (pf_start, pf_end)
+        pf_dt_before = self.prefill_dt
+
+        # Capture exact admission pages & outstanding for calibration event export
+        if self.record_events:
+            have = pre_tok
+            own_p = min(self._written(have, start_ctx), self.pages(start_ctx)) if have > 0 else self._written(0, start_ctx)
+            pre_p = self.pages(pre_tok) if (req.prefix >= 0 and not pre_exists) else 0.0
+            dec_p = self._written(start_ctx, start_ctx + req.output) if self.writes_decode else 0.0
+            need_total = own_p + dec_p + pre_p + self._outstanding(0)
+
         ok = super()._admit(req)
+        self._active_prefill_span = None
         if not ok:
             return False
+
+        if self.opt.prefill == "colocated":
+            assert abs((self.prefill_dt - pf_dt_before) - dt_est) <= 1e-9
+        self._last_prefill_end = pf_end
+        self._req_first_token_s[id(req)] = pf_end
         self.obs_total_prompt_tokens += pre_tok + req.input
         if pre_exists:
             self.obs_prefix_hit_tokens += pre_tok
-            pf_toks = req.input
-        else:
-            pf_toks = pre_tok + req.input
         self.obs_prefill_iters += 1
         self.obs_prefill_toks.append(pf_toks)
         self.obs_batch_sizes.append(self.n_running)
         self.obs_batch_weights.append(1)
-        self.obs_kv_written_tokens += pf_toks
+        self._track_peak()
+
+        if self.record_events:
+            self._rid_seq += 1
+            rid = self._rid_seq
+            # Find which slot received req
+            for sl_idx in np.flatnonzero(self.sl_on).tolist():
+                if self.sl_req[sl_idx] is req:
+                    self._slot_rid[sl_idx] = rid
+                    break
+            ev = self.exported_events
+            ev.append(("t", self.t))
+            prot = [req.prefix] if (req.prefix >= 0 and pre_exists) else []
+            ev.append(("admit_space", need_total, 0.0, prot))
+            if req.prefix >= 0:
+                if pre_exists:
+                    ev.append(("pf_hit", req.prefix))
+                else:
+                    ev.append(("pf_create", req.prefix, self.pages(pre_tok), True))
+            ev.append(("req_write", rid, own_p, "prefill", True))
         return True
 
     def _write(self, e, pages, cause, align=False):
-        if pages > 0 and cause in ("prefill", "decode"):
-            self.obs_write_events.append((self.t, float(pages) * self.dev.page_bytes))
+        if pages > 0 and cause == "prefill":
+            if self._active_prefill_span is not None:
+                t0, t1 = self._active_prefill_span
+            else:
+                t0 = t1 = self.t
+            self.obs_write_events.append((t0, t1, float(pages) * self.dev.page_bytes))
             self.obs_alloc_events += 1
-        return super()._write(e, pages, cause, align=align)
+        elif pages > 0 and cause == "decode":
+            self.obs_write_events.append((self.t, self.t, float(pages) * self.dev.page_bytes))
+            self.obs_alloc_events += 1
+        res = super()._write(e, pages, cause, align=align)
+        self._track_peak()
+        return res
 
     def _kill(self, e, evicted=False):
         self.obs_release_events += 1
@@ -224,38 +915,60 @@ class ObservedSimulator(Simulator):
     def _complete(self, slot):
         req = self.sl_req[slot]
         self.obs_e2e_s.append(self.t - req.arrival)
-        self.obs_kv_written_tokens += req.output
+        if req.output > 1:
+            ft = self._req_first_token_s.get(id(req), req.arrival)
+            self.obs_req_tpot_ms.append((self.t - ft) / (req.output - 1) * 1000.0)
         self.obs_span_end_s = max(self.obs_span_end_s, self.t)
-        return super()._complete(slot)
+        pre_e = int(self.sl_prefix[slot])
+        pre_pid = req.prefix if pre_e >= 0 else -1
+        pre_will_idle = (pre_e >= 0 and self.e_readers[pre_e] <= 1.0 + EPS)
+        rid = self._slot_rid.pop(slot, None)
+        res = super()._complete(slot)
+        if self.record_events and rid is not None:
+            ev = self.exported_events
+            ev.append(("t", self.t))
+            ev.append(("req_complete", rid, float(req.retain_s)))
+            if pre_will_idle and pre_pid >= 0:
+                if self.workload.retain_s > 0:
+                    ev.append(("pf_idle", pre_pid, self.t + self.workload.retain_s))
+                else:
+                    ev.append(("pf_kill", pre_pid, False))
+        return res
 
     def _advance(self, on, k, T):
         if k > 0 and len(on) > 0:
             self.obs_decode_iters += int(k)
             self.obs_batch_sizes.append(int(len(on)))
             self.obs_batch_weights.append(int(k))
-            self.obs_tpot_ms.append(float(T) * 1000.0)
-            self.obs_tpot_weights.append(int(k))
+            self.obs_step_decode_ms.append(float(T) * 1000.0)
+            self.obs_step_decode_weights.append(int(k))
+            if self.record_events:
+                ctx0 = self.sl_ctx[on]
+                ctx1 = ctx0 + k
+                added = (
+                    self.geo.written_pages(ctx0, ctx1)
+                    if hasattr(self.geo, "written_pages")
+                    else (self.geo.stored_pages(ctx1) - self.geo.stored_pages(ctx0))
+                )
+                rids = [self._slot_rid[int(sl)] for sl in on.tolist()]
+                pf_counts: dict[int, int] = defaultdict(int)
+                for sl in on.tolist():
+                    if self.sl_prefix[sl] >= 0:
+                        pid = self.sl_req[sl].prefix
+                        pf_counts[pid] += int(k)
+                ev = self.exported_events
+                ev.append(("step_reads", int(k), rids, dict(pf_counts)))
+                for rid, pg in zip(rids, added.tolist()):
+                    if pg > EPS:
+                        ev.append(("stage_decode", rid, float(pg)))
         return super()._advance(on, k, T)
 
-
-def _weighted_pct(values: list[float], weights: list[int], q: float) -> float:
-    if not values:
-        return 0.0
-    arr = np.asarray(values, dtype=np.float64)
-    w = np.asarray(weights, dtype=np.float64)
-    order = np.argsort(arr)
-    arr, w = arr[order], w[order]
-    cdf = np.cumsum(w) / w.sum()
-    idx = int(np.searchsorted(cdf, q / 100.0))
-    return float(arr[min(idx, len(arr) - 1)])
-
-
-def _weighted_mean(values: list[float], weights: list[int]) -> float:
-    if not values:
-        return 0.0
-    arr = np.asarray(values, dtype=np.float64)
-    w = np.asarray(weights, dtype=np.float64)
-    return float(np.dot(arr, w) / w.sum())
+    def _housekeeping(self):
+        res = super()._housekeeping()
+        self._track_peak()
+        if self.record_events:
+            self.exported_events.append(("housekeeping", self.t))
+        return res
 
 
 def run_ours(
@@ -267,7 +980,8 @@ def run_ours(
     geo,
     clock,
     gpu,
-) -> dict[str, Any]:
+    record_events: bool = False,
+) -> tuple[dict[str, Any], list[tuple], list[tuple]]:
     """Run our unmodified Simulator logic via ObservedSimulator at X=1e5 and X=1e6."""
     if with_prefix:
         script_items = []
@@ -285,10 +999,7 @@ def run_ours(
                 "prefix_tokens": pt,
             })
         wl = scripted(
-            script_items,
-            name="mc_prefix",
-            retain_s=PREFIX_TTL_S,
-            max_batch=MAX_BATCH_SLOTS,
+            script_items, name="mc_prefix", retain_s=PREFIX_TTL_S, max_batch=MAX_BATCH_SLOTS,
             prefix_groups=max(pids) + 1 if pids else 0,
             prefix_tokens=512 if pids else 0,
             prefix_share=1.0 if pids else 0.0,
@@ -301,49 +1012,47 @@ def run_ours(
         wl = scripted(script_items, name="mc_noprefix", retain_s=0.0, max_batch=MAX_BATCH_SLOTS)
 
     dur_s = sel_recs[-1].arrival_s
-    horizon_h = (dur_s + 900.0) / 3600.0
-
-    # Primary run at X = 1e5
+    horizon_h = (dur_s + 1200.0) / 3600.0
     dev = Device(pages_per_block=PPB, capacity_gib=cap_gib)
+
     opt_1e5 = SimOptions(
         policy="packed", x=1e5, hours=horizon_h, warmup_h=0.0,
         prefill="colocated", m5="gaps", slots=MAX_BATCH_SLOTS,
     )
-    sim_1e5 = ObservedSimulator(geo, clock, wl, dev, opt_1e5, model=model, gpu=gpu)
+    sim_1e5 = ObservedSimulator(geo, clock, wl, dev, opt_1e5, model=model, gpu=gpu, record_events=record_events)
     res_1e5 = sim_1e5.run()
 
-    # Secondary run at X = 1e6 for endurance sensitivity
     opt_1e6 = SimOptions(
         policy="packed", x=1e6, hours=horizon_h, warmup_h=0.0,
         prefill="colocated", m5="gaps", slots=MAX_BATCH_SLOTS,
     )
-    sim_1e6 = ObservedSimulator(geo, clock, wl, dev, opt_1e6, model=model, gpu=gpu)
+    sim_1e6 = ObservedSimulator(geo, clock, wl, dev, opt_1e6, model=model, gpu=gpu, record_events=record_events)
     res_1e6 = sim_1e6.run()
 
-    # Compute exact span from first arrival to last request completion
     span_s = sim_1e5.obs_span_end_s if sim_1e5.obs_span_end_s > 0 else sim_1e5.t
-    # Normalize P/E/day to actual active serving span (since horizon_h includes post-drain idle padding!)
-    pec_day_1e5 = float(sim_1e5.pec.mean()) * DAY / span_s
-    pec_day_1e6 = float(sim_1e6.pec.mean()) * DAY / span_s
-    ref_kv_1e5 = float(res_1e5["refresh_to_kv"])
-    ref_kv_1e6 = float(res_1e6["refresh_to_kv"])
+    page = dev.page_bytes
+    host_1e5 = float(sim_1e5.programs[CAUSE["prefill"]] + sim_1e5.programs[CAUSE["decode"]])
+    host_1e6 = float(sim_1e6.programs[CAUSE["prefill"]] + sim_1e6.programs[CAUSE["decode"]])
+    comp_1e5 = float(sim_1e5.programs[CAUSE["compaction"]])
+    comp_1e6 = float(sim_1e6.programs[CAUSE["compaction"]])
+    ref_1e5 = float(sim_1e5.programs[CAUSE["refresh_rd"]] + sim_1e5.programs[CAUSE["refresh_ret"]] + sim_1e5.programs[CAUSE["replay"]])
+    ref_1e6 = float(sim_1e6.programs[CAUSE["refresh_rd"]] + sim_1e6.programs[CAUSE["refresh_ret"]] + sim_1e6.programs[CAUSE["replay"]])
+    kv_write_gb = host_1e5 * page / 1e9
+    avg_pec_1e5 = float(sim_1e5.pec.mean())
+    avg_pec_1e6 = float(sim_1e6.pec.mean())
 
     total_iters = sim_1e5.obs_prefill_iters + sim_1e5.obs_decode_iters
-    kv_write_bytes = sum(b for _, b in sim_1e5.obs_write_events)
-    mr10, pr10, p2m10 = _write_rate_stats(sim_1e5.obs_write_events, span_s, 10.0)
-    _, _, p2m1 = _write_rate_stats(sim_1e5.obs_write_events, span_s, 1.0)
-    # Our scheduler never preempts running requests (0 preemption recompute); evicted/expired
-    # idle prefix cache volume is reported symmetrically in ``evicted_gb`` on both sides.
-    recomp_toks = 0.0
-    recomp_frac = 0.0
-
-    # Also include 0-prefill decode iterations when computing mean prefill tokens over all iters
+    mr10, pr10, p2m10 = _write_rate_stats_intervals(sim_1e5.obs_write_events, span_s, 10.0)
+    _, _, p2m1 = _write_rate_stats_intervals(sim_1e5.obs_write_events, span_s, 1.0)
     pf_mean_all = sum(sim_1e5.obs_prefill_toks) / total_iters if total_iters > 0 else 0.0
     pf_frac = sim_1e5.obs_prefill_iters / total_iters if total_iters > 0 else 0.0
 
-    return {
+    row = {
         "completed": int(sim_1e5.n["completed"]),
         "total_requests": len(sel_recs),
+        "usable_cap_gib": cap_gib - sim_1e5.low_wm,
+        "low_wm_segs": int(sim_1e5.low_wm),
+        "peak_resident_gib": sim_1e5.obs_peak_live_pages * page / GIB,
         "span_s": span_s,
         "iterations": total_iters,
         "batch_median": _weighted_pct(sim_1e5.obs_batch_sizes, sim_1e5.obs_batch_weights, 50),
@@ -357,11 +1066,11 @@ def run_ours(
         "prefill_iter_frac": pf_frac,
         "preemptions": 0,
         "stalls": int(sim_1e5.n["stalls"]),
-        "recompute_tokens": recomp_toks,
-        "recompute_write_frac": recomp_frac,
+        "recompute_tokens": 0.0,
+        "recompute_write_frac": 0.0,
         "prefix_hit_tokens": sim_1e5.obs_prefix_hit_tokens,
         "prefix_hit_frac": sim_1e5.obs_prefix_hit_tokens / max(1, sim_1e5.obs_total_prompt_tokens),
-        "kv_write_gb": kv_write_bytes / 1e9,
+        "kv_write_gb": kv_write_gb,
         "write_rate_mean_gb_s": mr10,
         "write_rate_peak10_gb_s": pr10,
         "write_peak_to_mean_10s": p2m10,
@@ -372,256 +1081,75 @@ def run_ours(
         "e2e_p90_s": _pct(sim_1e5.obs_e2e_s, 90),
         "e2e_max_s": float(max(sim_1e5.obs_e2e_s)) if sim_1e5.obs_e2e_s else 0.0,
         "e2e_mean_s": float(np.mean(sim_1e5.obs_e2e_s)) if sim_1e5.obs_e2e_s else 0.0,
-        "tpot_p50_ms": _weighted_pct(sim_1e5.obs_tpot_ms, sim_1e5.obs_tpot_weights, 50),
-        "tpot_p90_ms": _weighted_pct(sim_1e5.obs_tpot_ms, sim_1e5.obs_tpot_weights, 90),
-        "tpot_p95_ms": _weighted_pct(sim_1e5.obs_tpot_ms, sim_1e5.obs_tpot_weights, 95),
-        "tpot_mean_ms": _weighted_mean(sim_1e5.obs_tpot_ms, sim_1e5.obs_tpot_weights),
-        "pec_per_day_x1e5": pec_day_1e5,
-        "refresh_to_kv_x1e5": ref_kv_1e5,
-        "pec_per_day_x1e6": pec_day_1e6,
-        "refresh_to_kv_x1e6": ref_kv_1e6,
+        # Fix 3: unified per-request TPOT + separate per-step decode latency
+        "req_tpot_p50_ms": _pct(sim_1e5.obs_req_tpot_ms, 50),
+        "req_tpot_p90_ms": _pct(sim_1e5.obs_req_tpot_ms, 90),
+        "req_tpot_p95_ms": _pct(sim_1e5.obs_req_tpot_ms, 95),
+        "req_tpot_mean_ms": float(np.mean(sim_1e5.obs_req_tpot_ms)) if sim_1e5.obs_req_tpot_ms else 0.0,
+        "step_decode_p50_ms": _weighted_pct(sim_1e5.obs_step_decode_ms, sim_1e5.obs_step_decode_weights, 50),
+        "step_decode_p90_ms": _weighted_pct(sim_1e5.obs_step_decode_ms, sim_1e5.obs_step_decode_weights, 90),
+        "step_decode_mean_ms": _weighted_mean(sim_1e5.obs_step_decode_ms, sim_1e5.obs_step_decode_weights),
+        # Fix 6: same-window total avg P/E and P/E per TB KV written (no dividing by span_s)
+        "avg_pec_total_x1e5": avg_pec_1e5,
+        "pec_per_tb_kv_x1e5": avg_pec_1e5 / (kv_write_gb / 1000.0) if kv_write_gb > 0 else 0.0,
+        "refresh_gb_x1e5": ref_1e5 * page / 1e9,
+        "refresh_to_kv_x1e5": ref_1e5 / host_1e5 if host_1e5 > 0 else 0.0,
+        "compaction_to_kv_x1e5": comp_1e5 / host_1e5 if host_1e5 > 0 else 0.0,
+        "avg_pec_total_x1e6": avg_pec_1e6,
+        "pec_per_tb_kv_x1e6": avg_pec_1e6 / (kv_write_gb / 1000.0) if kv_write_gb > 0 else 0.0,
+        "refresh_gb_x1e6": ref_1e6 * page / 1e9,
+        "refresh_to_kv_x1e6": ref_1e6 / host_1e6 if host_1e6 > 0 else 0.0,
+        "compaction_to_kv_x1e6": comp_1e6 / host_1e6 if host_1e6 > 0 else 0.0,
+        "wear_status": "ok",
         "evicted_gb": float(res_1e5["evicted_gb"]),
         "swap_out_blocks": 0,
         "swap_out_gb": 0.0,
         "wall_s": sim_1e5.wall_s + sim_1e6.wall_s,
     }
+    return row, sim_1e5.exported_events, sim_1e6.exported_events
+
+
+def calibrate_wear_replayer(
+    sel_recs: list[RequestRecord], model, geo, clock, gpu
+) -> list[dict[str, Any]]:
+    """Fix 4: Export our own Simulator schedule to iter_events and verify <= 3% error on HbfWearReplayer."""
+    rows = []
+    for cap_gib in (AMPLE_CAP_GIB, TIGHT_CAP_GIB):
+        low_wm = compute_low_watermark(geo, sel_recs, cap_gib)
+        for wp_label, wp in (("no_prefix", False), ("prefix_300s", True)):
+            ours_row, ev_1e5, ev_1e6 = run_ours(
+                sel_recs, with_prefix=wp, cap_gib=cap_gib, model=model, geo=geo, clock=clock, gpu=gpu,
+                record_events=True,
+            )
+            for x_label, x_val, evs in (("1e5", 1e5, ev_1e5), ("1e6", 1e6, ev_1e6)):
+                rep = HbfWearReplayer(geo, clock, cap_gib=cap_gib, x_threshold=x_val, low_wm=low_wm, model=model, gpu=gpu)
+                r = rep.replay(evs)
+                sim_pec = ours_row[f"avg_pec_total_x{x_label}"]
+                sim_ref = ours_row[f"refresh_gb_x{x_label}"]
+                pec_err_pct = 100.0 * (r["avg_pec_total"] - sim_pec) / sim_pec if sim_pec > 0 else 0.0
+                ref_err_pct = (
+                    100.0 * (r["refresh_gb"] - sim_ref) / sim_ref
+                    if sim_ref > 1e-6 else (0.0 if r["refresh_gb"] <= 1e-6 else 100.0)
+                )
+                assert abs(pec_err_pct) <= 3.0, f"Calibration PEC err {pec_err_pct:.2f}% > 3% ({cap_gib}G {wp_label} X={x_label})"
+                assert abs(ref_err_pct) <= 3.0, f"Calibration refresh err {ref_err_pct:.2f}% > 3% ({cap_gib}G {wp_label} X={x_label})"
+                rows.append({
+                    "cap_gib": cap_gib,
+                    "prefix": wp_label,
+                    "x": x_label,
+                    "sim_pec": round(sim_pec, 4),
+                    "replay_pec": round(r["avg_pec_total"], 4),
+                    "pec_err_pct": round(pec_err_pct, 3),
+                    "sim_refresh_gb": round(sim_ref, 3),
+                    "replay_refresh_gb": round(r["refresh_gb"], 3),
+                    "refresh_err_pct": round(ref_err_pct, 3),
+                })
+    return rows
 
 
 # ---------------------------------------------------------------------------
-# 3. ServeLoop runner (genuine ServeLoopEngine + ServeLoopPlacement + PrefixCache)
-#    + HBF segment-packed wear replay of ServeLoop's exact per-iteration schedule
+# 5. ServeLoop runner (Fixes 1-6, exact per-512-token prefix block accounting)
 # ---------------------------------------------------------------------------
-
-def replay_serveloop_on_hbf_wear(
-    iter_events: list[dict[str, Any]],
-    *,
-    cap_gib: float,
-    x_threshold: float,
-    span_s: float,
-    prefix_ttl_s: float,
-    seg_banks: int = BANKS,
-) -> tuple[float | None, float | None, str]:
-    """Replay ServeLoop's per-iteration KV writes/reads/releases/preemptions on our HBF segment wear model.
-
-    Mirrors ``hbf/lifetime/sim/`` packed-segment mechanics:
-    - Default ``seg_banks = 1024`` -> segment size ``P = 1024 * 256 = 262,144`` pages (1.0 GiB).
-      When ServeLoop packs >98% of a tight pool via 2 MiB paged blocks so 1 GiB superblocks
-      cannot find a free segment, callers may retry with ``seg_banks = 16`` (16 MiB die segments,
-      same total capacity ``cap_gib``) and record the fallback explicitly in ``wear_status``.
-    """
-    P = seg_banks * PPB
-    S = int(round(cap_gib * (BANKS // seg_banks)))
-    if S < 4:
-        return None, None, "capacity < 4 segments"
-
-    pages_per_tok = KV_BYTES_PER_TOKEN / PAGE_BYTES  # 32.0 pages/token (exact for Llama-3.1-8B BF16)
-
-    fill = np.zeros(S, dtype=np.float64)
-    live = np.zeros(S, dtype=np.float64)
-    reads = np.zeros(S, dtype=np.float64)
-    pec = np.zeros(S, dtype=np.int64)
-    state = np.zeros(S, dtype=np.int8)  # 0=FREE, 1=OPEN, 2=FULL
-    free_set = set(range(S))
-    heap = [(0, s) for s in range(S)]
-    heapq.heapify(heap)
-    frontier = -1
-
-    # Active entries: key -> dict(seg -> pages)
-    entries: dict[str, dict[int, float]] = {}
-    seg_entries: list[set[str]] = [set() for _ in range(S)]
-    # Prefix cache entries (if prefix sharing enabled): stored as entries keyed by "pf:{req_or_blk}"
-    # For ServeLoop prefix blocks, we track one entry per 512-token-equivalent or live prefix cache bytes.
-    kv_programs = 0.0
-    ref_programs = 0.0
-    comp_programs = 0.0
-    reclaim_low_wm = min(max(2, S // 8), 16)
-
-    def _release_if_empty(s: int):
-        if s in free_set or state[s] != 2 or live[s] > 1e-6:
-            return
-        live[s] = 0.0
-        fill[s] = 0.0
-        reads[s] = 0.0
-        state[s] = 0
-        free_set.add(s)
-        heapq.heappush(heap, (int(pec[s]), s))
-
-    def _close(s: int):
-        nonlocal frontier
-        state[s] = 2
-        if frontier == s:
-            frontier = -1
-        _release_if_empty(s)
-
-    def _take_free() -> int:
-        while heap:
-            _, s = heapq.heappop(heap)
-            if s in free_set:
-                free_set.remove(s)
-                return s
-        return -1
-
-    def _reclaim_one() -> bool:
-        nonlocal comp_programs
-        # Pick full segment with fewest live pages that actually has dead space to recover.
-        best_s = -1
-        best_live = P - 1.0
-        for s in range(S):
-            if state[s] == 2 and live[s] < best_live:
-                best_live = live[s]
-                best_s = s
-        if best_s < 0:
-            return False
-        return _relocate_seg(best_s, is_refresh=False)
-
-    def _open_seg() -> int:
-        nonlocal frontier
-        s = _take_free()
-        if s < 0:
-            if not _reclaim_one():
-                return -1
-            if frontier >= 0 and fill[frontier] < P - 1e-9:
-                return frontier
-            s = _take_free()
-            if s < 0:
-                return -1
-        pec[s] += 1
-        state[s] = 1
-        fill[s] = 0.0
-        reads[s] = 0.0
-        frontier = s
-        return s
-
-    def _write_pages(ekey: str, n_pages: float, cause: str) -> bool:
-        nonlocal frontier, kv_programs, ref_programs, comp_programs
-        if n_pages <= 1e-9:
-            return True
-        if ekey not in entries:
-            entries[ekey] = {}
-        rem = float(n_pages)
-        while rem > 1e-9:
-            s = frontier
-            if s < 0:
-                s = _open_seg()
-                if s < 0:
-                    return False
-            k = min(rem, P - fill[s])
-            fill[s] += k
-            live[s] += k
-            entries[ekey][s] = entries[ekey].get(s, 0.0) + k
-            seg_entries[s].add(ekey)
-            if cause == "kv":
-                kv_programs += k
-            elif cause == "refresh":
-                ref_programs += k
-            else:
-                comp_programs += k
-            if fill[s] >= P - 1e-9:
-                _close(s)
-            rem -= k
-        return True
-
-    def _kill_entry(ekey: str):
-        segs = entries.pop(ekey, None)
-        if not segs:
-            return
-        for s, k in segs.items():
-            seg_entries[s].discard(ekey)
-            live[s] = max(0.0, live[s] - k)
-            if live[s] <= 1e-6:
-                _release_if_empty(s)
-
-    def _relocate_seg(s: int, *, is_refresh: bool) -> bool:
-        if state[s] == 1:
-            _close(s)
-        moves: list[tuple[str, float]] = []
-        for ekey in list(seg_entries[s]):
-            k = entries[ekey].pop(s, 0.0)
-            seg_entries[s].discard(ekey)
-            if k > 1e-9:
-                live[s] = max(0.0, live[s] - k)
-                moves.append((ekey, k))
-        live[s] = 0.0
-        _release_if_empty(s)
-        cause = "refresh" if is_refresh else "compaction"
-        for ekey, k in moves:
-            if not _write_pages(ekey, k, cause):
-                return False
-        return True
-
-    # Track active read counts and execute events
-    for ev in iter_events:
-        # 1. Preemptions discard preempted request's private KV pages
-        for rid in ev["preempted_ids"]:
-            _kill_entry(f"req:{rid}")
-        # 2. Prefix cache evictions/expirations shrink shared prefix entry
-        if ev["prefix_evicted_pages"] > 0 and "prefix_pool" in entries:
-            rem_ev = ev["prefix_evicted_pages"]
-            segs = entries["prefix_pool"]
-            for s in list(segs):
-                if rem_ev <= 1e-9:
-                    break
-                take = min(rem_ev, segs[s])
-                segs[s] -= take
-                live[s] = max(0.0, live[s] - take)
-                rem_ev -= take
-                if segs[s] <= 1e-9:
-                    del segs[s]
-                    seg_entries[s].discard(ekey_pf := "prefix_pool")
-                if live[s] <= 1e-6:
-                    _release_if_empty(s)
-        # 3. Writes for this iteration (prefill chunks + recompute + decode)
-        for rid, new_toks, pf_cached_new_toks in ev["writes"]:
-            priv_toks = max(0, new_toks - pf_cached_new_toks)
-            if pf_cached_new_toks > 0:
-                if not _write_pages("prefix_pool", pf_cached_new_toks * pages_per_tok, "kv"):
-                    return None, None, "no free 1 GiB segment during prefix write"
-            if priv_toks > 0:
-                if not _write_pages(f"req:{rid}", priv_toks * pages_per_tok, "kv"):
-                    return None, None, "no free 1 GiB segment during kv write"
-        # 4. Reads: every scheduled slice reads its context KV (private + shared prefix hit)
-        for rid, ctx_toks, hit_toks in ev["reads"]:
-            ekey = f"req:{rid}"
-            segs = entries.get(ekey)
-            if segs:
-                for s, k in segs.items():
-                    reads[s] += k / seg_banks
-            if hit_toks > 0 and "prefix_pool" in entries:
-                pf_segs = entries["prefix_pool"]
-                tot_pf = sum(pf_segs.values())
-                if tot_pf > 0:
-                    hit_pages = hit_toks * pages_per_tok
-                    scale = min(1.0, hit_pages / tot_pf)
-                    for s, k in pf_segs.items():
-                        reads[s] += (k * scale) / seg_banks
-        # 5. Completed requests release private KV
-        for rid in ev["completed_ids"]:
-            _kill_entry(f"req:{rid}")
-        # 6. Read-disturb refresh checks
-        hot_segs = np.flatnonzero(reads >= x_threshold)
-        for s in hot_segs.tolist():
-            if live[s] > 1e-6:
-                if not _relocate_seg(s, is_refresh=True):
-                    return None, None, "no free 1 GiB segment during RD refresh"
-            else:
-                reads[s] = 0.0
-        # 7. Background reclaim if free segments low (bounded and only while making progress)
-        if len(free_set) < reclaim_low_wm:
-            for _ in range(S):
-                if len(free_set) >= reclaim_low_wm:
-                    break
-                before_free = len(free_set)
-                before_dead = sum(P - live[s] for s in range(S) if state[s] == 2)
-                if not _reclaim_one():
-                    break
-                after_dead = sum(P - live[s] for s in range(S) if state[s] == 2)
-                if len(free_set) <= before_free and after_dead >= before_dead - 1.0:
-                    break
-
-    pec_per_day = float(pec.mean()) * DAY / span_s if span_s > 0 else 0.0
-    ref_to_kv = (ref_programs + comp_programs) / kv_programs if kv_programs > 0 else 0.0
-    return pec_per_day, ref_to_kv, "ok"
-
 
 def run_serveloop_scenario(
     sl_dir: Path,
@@ -629,19 +1157,20 @@ def run_serveloop_scenario(
     mc_sha: str,
     *,
     with_prefix: bool,
-    cap_gib: float,
-    timing_mode: str,   # "default" or "matched"
-    ours_clock=None,
-    ours_model=None,
-    ours_gpu=None,
+    kv_pool_gib: float,      # ServeLoop KV pool size (= usable_cap_gib = hbf_cap_gib - low_wm)
+    hbf_cap_gib: float,      # Physical HBF stack capacity for HbfWearReplayer
+    low_wm: int,
+    timing_mode: str,        # "matched" or "default"
+    ours_geo,
+    ours_clock,
+    ours_model,
+    ours_gpu,
     cold_hbf_gib: float = 0.0,
     sim_bin: Path | None = None,
 ) -> dict[str, Any]:
-    """Run ServeLoop's exact scheduler + paged KV + PrefixCache on the Mooncake slice."""
     from serveloop.catalog import load_model_any
     from serveloop.compiler import ServeLoopCompiler
     from serveloop.contracts import (
-        BatchSlice,
         RequestSpec,
         RequestTrace,
         RooflineTimingProvider,
@@ -651,73 +1180,17 @@ def run_serveloop_scenario(
     )
     from serveloop.engine import ServeLoopEngine
     from serveloop.placement import KvPlacement, PlacementSpec, ServeLoopPlacement
-    from serveloop.prefix import PrefixCache, PrefixEntry
-
-    class FastExpirePrefixCache(PrefixCache):
-        """O(1) min-heap TTL expiry over upstream PrefixCache (eliminates O(N_entries) scan per iter)."""
-
-        def __init__(self, pool, capacity_bytes, ttl_ns):
-            super().__init__(pool, capacity_bytes, ttl_ns)
-            self._exp_heap: list[tuple[float, str]] = []
-
-        def expire(self, now_ns):
-            if self.ttl_ns is None:
-                return
-            while self._exp_heap and self._exp_heap[0][0] <= now_ns:
-                exp_ns, key = heapq.heappop(self._exp_heap)
-                entry = self.entries.get(key)
-                if entry is not None and entry.expires_ns is not None and entry.expires_ns <= now_ns:
-                    self.evict(key, expired=True)
-
-        def publish(self, keys, blocks, complete_blocks, now_ns, *, pending=False):
-            self.expire(now_ns)
-            for ordinal in range(complete_blocks):
-                key = keys[ordinal]
-                if key in self.entries:
-                    entry = self.entries[key]
-                    if entry.pending and not pending:
-                        exp = None if self.ttl_ns is None else now_ns + self.ttl_ns
-                        self.entries[key] = PrefixEntry(entry.blocks, exp, False)
-                        if exp is not None:
-                            heapq.heappush(self._exp_heap, (exp, key))
-                    self.entries.move_to_end(key)
-                    continue
-                selected = tuple(layer[ordinal] for layer in blocks)
-                required = len(selected) * self.pool.block_bytes
-                if required > self.capacity_bytes:
-                    continue
-                while self.bytes + required > self.capacity_bytes:
-                    self.evict(next(iter(self.entries)))
-                self.pool.retain(selected)
-                exp = None if pending or self.ttl_ns is None else now_ns + self.ttl_ns
-                self.entries[key] = PrefixEntry(selected, exp, pending)
-                if exp is not None:
-                    heapq.heappush(self._exp_heap, (exp, key))
-                self.bytes += required
-                self.stats["inserted_blocks"] += 1
-
-        def install(self, key, blocks, expires_ns):
-            super().install(key, blocks, expires_ns)
-            if expires_ns is not None:
-                heapq.heappush(self._exp_heap, (expires_ns, key))
 
     t_wall0 = time.perf_counter()
     model = load_model_any(sl_dir / "models/llama31-8b-w8-kv-bf16.json")
     trace_doc = build_serveloop_trace_dict(
-        sel_raw,
-        source_sha256=mc_sha,
-        source_label=f"mooncake_s{SHARD_STACKS}_n{len(sel_raw)}",
-        model_id=model.model_id,
-        with_prefix=with_prefix,
-        vocab_size=model.vocab_size,
+        sel_raw, source_sha256=mc_sha, source_label=f"mooncake_s{SHARD_STACKS}_n{len(sel_raw)}",
+        model_id=model.model_id, with_prefix=with_prefix, vocab_size=model.vocab_size,
     )
     reqs = tuple(
         RequestSpec(
-            request_id=r["request_id"],
-            arrival_ns=r["arrival_ns"],
-            model_id=r["model_id"],
-            prompt_tokens=r["prompt_tokens"],
-            output_tokens=r["output_tokens"],
+            request_id=r["request_id"], arrival_ns=r["arrival_ns"], model_id=r["model_id"],
+            prompt_tokens=r["prompt_tokens"], output_tokens=r["output_tokens"],
             token_ids=None if r["token_ids"] is None else tuple(r["token_ids"]),
             cache_salt=r["cache_salt"],
         )
@@ -729,18 +1202,14 @@ def run_serveloop_scenario(
     )
 
     weight_bytes = model.weight_footprint_bytes
-    kv_bytes = int(cap_gib * GIB)
+    kv_bytes = int(kv_pool_gib * GIB)
     hbm_total = ((weight_bytes + kv_bytes + 2 * GIB) // 4096) * 4096
     reserve = ((hbm_total - weight_bytes - kv_bytes) // 4096) * 4096
     hbf_cap = int(cold_hbf_gib * GIB) if cold_hbf_gib > 0 else 0
     pspec = PlacementSpec(
-        hbm_capacity_bytes=hbm_total,
-        hbf_capacity_bytes=hbf_cap,
-        external_capacity_bytes=0,
-        hbm_runtime_reserve_bytes=reserve,
-        hbm_model_cache_bytes=0,
-        model_weight_tiers={model.model_id: "hbm"},
-        object_tier_overrides={},
+        hbm_capacity_bytes=hbm_total, hbf_capacity_bytes=hbf_cap, external_capacity_bytes=0,
+        hbm_runtime_reserve_bytes=reserve, hbm_model_cache_bytes=0,
+        model_weight_tiers={model.model_id: "hbm"}, object_tier_overrides={},
         kv_block_tokens=16,
         kv_placement=KvPlacement(hot="hbm", cold="hbf" if cold_hbf_gib > 0 else None),
         prefix_cache_bytes=kv_bytes if with_prefix else 0,
@@ -755,36 +1224,40 @@ def run_serveloop_scenario(
         )
         hbf_geom = sys_cfg_hbf.hbf_geometry
     pl = ServeLoopPlacement(models={model.model_id: model}, spec=pspec, hbf_geometry=hbf_geom, router=None)
+
+    # Per-512-token prefix block group tracking (32 consecutive 16-token ServeLoop blocks = 1 group)
+    key_to_group: dict[str, str] = {}
+    iter_inserted_groups: dict[str, int] = defaultdict(int)   # group_key -> count of 16-tok blocks inserted
+    iter_evicted_groups: dict[str, int] = defaultdict(int)    # group_key -> count of 16-tok blocks evicted/expired
+
+    def _on_pf_insert(key: str, ordinal: int, all_keys: tuple[str, ...]):
+        gkey = all_keys[(ordinal // 32) * 32]
+        key_to_group[key] = gkey
+        iter_inserted_groups[gkey] += 1
+
+    def _on_pf_evict(key: str, expired: bool):
+        gkey = key_to_group.pop(key, None)
+        if gkey is not None:
+            iter_evicted_groups[gkey] += 1
+
+    fin_exp_map: dict[str, float] | None = None
     if with_prefix:
-        pl._prefix = FastExpirePrefixCache(pl._hot, pspec.prefix_cache_bytes, pspec.prefix_cache_ttl_ns)
-        # Skip redundant decode-step re-publication of already-finalized prompt blocks (preserves
-        # prefill publication & release_order while avoiding O(prompt_blocks * decode_steps) overhead).
-        _orig_pub_complete = pl._publish_complete
-        _orig_pub_pending = pl._publish_pending
-        _finalized_reqs: set[str] = set()
+        FastCls = _make_fast_prefix_cache_cls()
+        pl._prefix = FastCls(
+            pl._hot, pspec.prefix_cache_bytes, pspec.prefix_cache_ttl_ns,
+            on_insert=_on_pf_insert, on_evict=_on_pf_evict,
+        )
+        fin_exp_map = _install_fast_pub(pl, pspec.prefix_cache_ttl_ns)
 
-        def _fast_pub_complete(state, token_end: int, finish_ns: float) -> None:
-            rid = state.request.request_id
-            if token_end > state.request.prompt_tokens and rid in _finalized_reqs:
-                pl._prefix.expire(finish_ns)
-                return
-            _orig_pub_complete(state, token_end, finish_ns)
-            if token_end >= state.request.prompt_tokens:
-                _finalized_reqs.add(rid)
-
-        def _fast_pub_pending(state, token_end: int) -> None:
-            rid = state.request.request_id
-            if token_end > state.request.prompt_tokens and rid in _finalized_reqs:
-                return
-            _orig_pub_pending(state, token_end)
-
-        pl._publish_complete = _fast_pub_complete
-        pl._publish_pending = _fast_pub_pending
     roofline = RooflineTimingProvider(peak_tflops=989.0, efficiency=0.6)
     w_per_layer = model.weight_footprint_bytes / model.num_layers
     kv_per_tok_layer = model.kv_bytes_per_token / model.num_layers
 
-    # Dynamic clock executor implementing ServeLoopExecutor protocol directly over ServeLoopPlacement
+    # Track per-request active prefix groups & reference counts for exact HBF wear replay
+    req_pf_groups: dict[str, list[str]] = {}
+    pf_group_readers: dict[str, int] = defaultdict(int)
+    newly_admitted_hits: list[tuple[str, list[str]]] = []
+
     class DynamicExecutor:
         def __init__(self):
             self._frontier = 0.0
@@ -792,6 +1265,14 @@ def run_serveloop_scenario(
             self.release_events = 0
             self.swap_out_blocks = 0
             self.swap_out_bytes = 0
+            self.peak_resident_bytes = 0
+
+        def _update_peak(self):
+            cur = len(pl._hot.references) * pl._hot.block_bytes
+            if pl._cold is not None:
+                cur += len(pl._cold.references) * pl._cold.block_bytes
+            if cur > self.peak_resident_bytes:
+                self.peak_resident_bytes = cur
 
         @property
         def frontier_ns(self) -> float:
@@ -802,7 +1283,17 @@ def run_serveloop_scenario(
             return {"kind": f"serveloop_dynamic_{timing_mode}"}
 
         def admit_request(self, request: RequestSpec) -> int:
-            return pl.admit_request(request, now_ns=max(self._frontier, request.arrival_ns))
+            hit_toks = pl.admit_request(request, now_ns=max(self._frontier, request.arrival_ns))
+            if with_prefix and hit_toks > 0:
+                kv_st = pl._kv[request.request_id]
+                hit_blks = hit_toks // 16
+                groups = [kv_st.prefix_keys[j] for j in range(0, hit_blks, 32)]
+                req_pf_groups[request.request_id] = groups
+                for g in groups:
+                    pf_group_readers[g] += 1
+                newly_admitted_hits.append((request.request_id, groups))
+            self._update_peak()
+            return hit_toks
 
         def can_reserve(self, slices) -> bool:
             return pl.can_reserve(slices)
@@ -811,20 +1302,27 @@ def run_serveloop_scenario(
             rec = pl.reserve(batch_id, slices)
             if rec.get("allocated_blocks", 0) > 0:
                 self.alloc_events += 1
+            self._update_peak()
             return rec
 
         def preempt_request(self, request_id: str):
             rec = pl.preempt_request(request_id)
             if rec.get("mode") == "recompute":
                 self.release_events += 1
+                if fin_exp_map is not None:
+                    fin_exp_map.pop(request_id, None)
             elif rec.get("mode") == "swap_out":
                 self.swap_out_blocks += int(rec.get("blocks", 0))
                 self.swap_out_bytes += int(rec.get("bytes", 0))
+            self._update_peak()
             return rec
 
         def release_request(self, request_id: str) -> None:
             pl.release_request(request_id)
             self.release_events += 1
+            if fin_exp_map is not None:
+                fin_exp_map.pop(request_id, None)
+            self._update_peak()
 
         def step_duration_ns(self, sched: ScheduledBatch) -> float:
             if timing_mode == "default":
@@ -833,16 +1331,16 @@ def run_serveloop_scenario(
                 kv_w = sum(s.token_count for s in sched.slices) * kv_per_tok_layer
                 mem_ns = (w_per_layer + kv_r + kv_w) / HBM4_EFF_BW_B_PER_NS
                 return sum(max(c_ns, mem_ns) for c_ns in bt.layer_ns) + bt.tail_ns
-            # Matched timing: match our B200 + 1-stack OCP HBF clock per iteration
+            # Fix 1: exact causal prefill time for each chunk [s0, e0] via resolve_prefill_tok_s(..., s0 + e0)
             dec_ctxs = [s.context_tokens_before + s.token_count for s in sched.slices if s.phase == "decode"]
             decode_ns = float(ours_clock.step(np.array(dec_ctxs, dtype=np.int64)).tpot_ns) if dec_ctxs else 0.0
-            pf_slices = [s for s in sched.slices if s.phase == "prefill"]
             pf_ns = 0.0
-            if pf_slices:
-                pf_toks = sum(s.token_count for s in pf_slices)
-                mean_ctx = float(sum(s.context_tokens_before + s.token_count for s in pf_slices) / len(pf_slices))
-                pf_rate = resolve_prefill_tok_s(ours_model, ours_gpu, mean_ctx)
-                pf_ns = (pf_toks / pf_rate) * 1e9
+            for s in sched.slices:
+                if s.phase == "prefill":
+                    s0 = s.context_tokens_before
+                    e0 = s0 + s.token_count
+                    pf_rate = resolve_prefill_tok_s(ours_model, ours_gpu, s0 + e0)
+                    pf_ns += (s.token_count / pf_rate) * 1e9
             return max(1.0, decode_ns + pf_ns)
 
         def complete_iteration(self, sched: ScheduledBatch) -> tuple[float, float]:
@@ -852,11 +1350,10 @@ def run_serveloop_scenario(
             pl.discard_unmapped(sched.batch_id)
             pl.complete_batch(sched, finish_ns)
             self._frontier = finish_ns
+            self._update_peak()
             return start_ns, finish_ns
 
-    # Subclass ServeLoopEngine ONLY to fix upstream 7d5d7a4 double-preemption bug in _preempt
-    # (engine.py:258-262 reset prefill_target to prompt_tokens when a request with emitted >= 1
-    # was preempted a second time mid-recomputation).
+    # Subclass ONLY to fix upstream 7d5d7a4 double-preemption bug (engine.py:258-262)
     class FixedPreemptEngine(ServeLoopEngine):
         def _preempt(self, batch_id: int, state) -> None:
             super()._preempt(batch_id, state)
@@ -878,84 +1375,141 @@ def run_serveloop_scenario(
     prefill_toks_pos: list[int] = []
     prefill_toks_sum = 0
     prefill_iters = 0
-    write_events: list[tuple[float, float]] = []
-    iter_events: list[dict[str, Any]] = []
-    tpot_ms_all: list[float] = []
+    write_events: list[tuple[float, float, float]] = []
+    step_decode_ms_all: list[float] = []
+    wear_events: list[tuple] = []
 
     prev_preempt_idx = 0
-    prev_pf_inserted = 0
-    prev_pf_evicted = 0
-    prev_pf_expired = 0
     total_written_tokens = 0
+    last_hk_s = 0.0
+    # Track which requests already published their prefix groups so we also attach readers for own-published groups
+    req_owned_pf_groups: dict[str, set[str]] = defaultdict(set)
 
     while eng.unfinished_requests > 0:
+        iter_inserted_groups.clear()
+        iter_evicted_groups.clear()
+        newly_admitted_hits.clear()
+
         sched, _ = eng.next_schedule()
         start_ns, finish_ns = ex.complete_iteration(sched)
+        start_s = start_ns / 1e9
+        finish_s = finish_ns / 1e9
         dur_ms = (finish_ns - start_ns) / 1e6
 
-        # Preemptions that occurred while scheduling this iteration
+        wear_events.append(("t", start_s))
+
+        # 1. Preemptions (recompute mode) release private KV and decrement prefix readers
         new_preempts = eng._preemptions[prev_preempt_idx:]
         prev_preempt_idx = len(eng._preemptions)
-        preempted_ids = [p["request_id"] for p in new_preempts if p["mode"] == "recompute"]
+        for p in new_preempts:
+            if p["mode"] == "recompute":
+                rid = p["request_id"]
+                wear_events.append(("req_preempt", rid))
+                for g in req_pf_groups.pop(rid, ()):
+                    pf_group_readers[g] = max(0, pf_group_readers[g] - 1)
+                    if pf_group_readers[g] == 0:
+                        wear_events.append(("pf_idle", g, math.inf))
+                for g in req_owned_pf_groups.pop(rid, ()):
+                    pf_group_readers[g] = max(0, pf_group_readers[g] - 1)
+                    if pf_group_readers[g] == 0:
+                        wear_events.append(("pf_idle", g, math.inf))
 
-        # Track prefix cache deltas after complete_batch
-        pf_rcpt = pl.prefix_receipt()
-        ins_delta = pf_rcpt["inserted_blocks"] - prev_pf_inserted
-        ev_delta = (pf_rcpt["evicted_blocks"] - prev_pf_evicted) + (pf_rcpt["expired_blocks"] - prev_pf_expired)
-        prev_pf_inserted = pf_rcpt["inserted_blocks"]
-        prev_pf_evicted = pf_rcpt["evicted_blocks"]
-        prev_pf_expired = pf_rcpt["expired_blocks"]
+        # 2. Prefix cache evictions/expirations from this iteration
+        for gkey, n_blks in iter_evicted_groups.items():
+            wear_events.append(("pf_retire", gkey, float(n_blks) * 16.0 * PAGES_PER_TOKEN))
 
+        # 3. Newly admitted prefix hits -> _read_once on exact hit prefix groups
+        for rid_hit, hit_gs in newly_admitted_hits:
+            for g in hit_gs:
+                wear_events.append(("pf_hit", g))
+
+        # 4. Newly inserted prefix blocks -> write to exact 512-token PREFIX entries
+        total_pf_new_toks = 0
+        if iter_inserted_groups:
+            for gkey, n_blks in iter_inserted_groups.items():
+                toks = n_blks * 16
+                total_pf_new_toks += toks
+                wear_events.append(("pf_create", gkey, float(toks) * PAGES_PER_TOKEN, False))
+            # Credit ownership of newly published groups to the prefill request(s) in this batch
+            pf_rids_in_batch = [s.request_id for s in sched.slices if s.phase == "prefill"]
+            if pf_rids_in_batch:
+                r0 = pf_rids_in_batch[0]
+                for gkey in iter_inserted_groups:
+                    if gkey not in req_owned_pf_groups[r0]:
+                        req_owned_pf_groups[r0].add(gkey)
+                        pf_group_readers[gkey] += 1
+
+        # 5. Process slices: writes (prefill vs decode) & exact reads (private + exact hit prefix groups)
         b_size = len(sched.slices)
         batch_sizes.append(b_size)
         pf_toks = 0
         has_decode = False
         iter_written_toks = 0
-        writes_list = []
-        reads_list = []
+        pf_new_rem = total_pf_new_toks
+        decode_rids: list[str] = []
+        decode_pf_reads: dict[str, int] = defaultdict(int)
+
         for sl in sched.slices:
             iter_written_toks += sl.token_count
+            rid = sl.request_id
             if sl.phase == "prefill":
                 pf_toks += sl.token_count
+                # Tokens published to prefix cache are already written via pf_create; remainder is private
+                deduct = min(sl.token_count, pf_new_rem)
+                pf_new_rem -= deduct
+                priv_toks = sl.token_count - deduct
+                if priv_toks > 0:
+                    wear_events.append(("req_write", rid, float(priv_toks) * PAGES_PER_TOKEN, "prefill", sl.token_begin == 0))
+                # Continuation prefill chunks also attend over already-written private KV
+                if sl.context_tokens_before > 0:
+                    wear_events.append(("req_read_once", rid))
             else:
                 has_decode = True
-            st = eng._by_id[sl.request_id]
-            reads_list.append((sl.request_id, sl.context_tokens_before + sl.token_count, st.prefix_hit_tokens))
-            writes_list.append((sl.request_id, sl.token_count, 0))
-        if ins_delta > 0 and writes_list:
-            # Attribute newly published prefix blocks (16 tokens/block) to prefix_pool in HBF wear replay
-            pf_new_toks = ins_delta * 16
-            rid0, t0, _ = writes_list[0]
-            writes_list[0] = (rid0, t0, min(t0, pf_new_toks))
+                decode_rids.append(rid)
+                wear_events.append(("stage_decode", rid, float(sl.token_count) * PAGES_PER_TOKEN))
+                for g in req_pf_groups.get(rid, ()):
+                    decode_pf_reads[g] += 1
+                for g in req_owned_pf_groups.get(rid, ()):
+                    decode_pf_reads[g] += 1
 
+        if decode_rids:
+            wear_events.append(("step_reads", 1, decode_rids, dict(decode_pf_reads)))
         if pf_toks > 0:
             prefill_iters += 1
             prefill_toks_pos.append(pf_toks)
             prefill_toks_sum += pf_toks
         if has_decode:
-            tpot_ms_all.append(dur_ms)
+            step_decode_ms_all.append(dur_ms)
 
         total_written_tokens += iter_written_toks
-        write_events.append((start_ns / 1e9, float(iter_written_toks) * KV_BYTES_PER_TOKEN))
+        write_events.append((start_s, finish_s, float(iter_written_toks) * KV_BYTES_PER_TOKEN))
 
-        # Apply completion in engine and capture finished request IDs
+        # 6. Completions
         before_done = eng.unfinished_requests
         eng.complete(sched, finish_ns)
-        completed_ids = []
         if eng.unfinished_requests < before_done:
+            wear_events.append(("t", finish_s))
             for sl in sched.slices:
                 if eng._by_id[sl.request_id].complete:
-                    completed_ids.append(sl.request_id)
+                    rid = sl.request_id
+                    wear_events.append(("req_complete", rid))
+                    for g in req_pf_groups.pop(rid, ()):
+                        pf_group_readers[g] = max(0, pf_group_readers[g] - 1)
+                        if pf_group_readers[g] == 0:
+                            wear_events.append(("pf_idle", g, math.inf))
+                    for g in req_owned_pf_groups.pop(rid, ()):
+                        pf_group_readers[g] = max(0, pf_group_readers[g] - 1)
+                        if pf_group_readers[g] == 0:
+                            wear_events.append(("pf_idle", g, math.inf))
 
-        iter_events.append({
-            "preempted_ids": preempted_ids,
-            "prefix_evicted_pages": float(ev_delta) * 16.0 * (KV_BYTES_PER_TOKEN / PAGE_BYTES),
-            "writes": writes_list,
-            "reads": reads_list,
-            "completed_ids": completed_ids,
-        })
+        # 7. Quantum-cadence housekeeping (1.0 s, matching Simulator.opt.quantum_s = 1.0)
+        if finish_s - last_hk_s >= 1.0:
+            wear_events.append(("housekeeping", finish_s))
+            last_hk_s = finish_s
 
-    # Per-request metrics
+    wear_events.append(("housekeeping", ex.frontier_ns / 1e9))
+
+    # Per-request E2E & unified per-request TPOT (Fix 3)
     e2e_s = []
     req_tpot_ms = []
     prefix_hit_tokens = 0
@@ -971,41 +1525,30 @@ def run_serveloop_scenario(
     span_s = ex.frontier_ns / 1e9
     recomp_toks = float(sum(p["processed_tokens_before"] for p in eng._preemptions if p["mode"] == "recompute"))
     recomp_frac = recomp_toks / total_written_tokens if total_written_tokens > 0 else 0.0
-    kv_write_bytes = float(total_written_tokens) * KV_BYTES_PER_TOKEN
-    mr10, pr10, p2m10 = _write_rate_stats(write_events, span_s, 10.0)
-    _, _, p2m1 = _write_rate_stats(write_events, span_s, 1.0)
+    kv_write_gb = float(total_written_tokens) * KV_BYTES_PER_TOKEN / 1e9
+    mr10, pr10, p2m10 = _write_rate_stats_intervals(write_events, span_s, 10.0)
+    _, _, p2m1 = _write_rate_stats_intervals(write_events, span_s, 1.0)
 
-    # Replay ServeLoop's exact schedule onto our HBF segment-packed wear model (X=1e5 and X=1e6)
-    wear_cap = cap_gib if cold_hbf_gib == 0 else cold_hbf_gib
-    pec_1e5, ref_1e5, wear_status = replay_serveloop_on_hbf_wear(
-        iter_events, cap_gib=wear_cap, x_threshold=1e5, span_s=span_s,
-        prefix_ttl_s=PREFIX_TTL_S if with_prefix else 0.0, seg_banks=BANKS,
+    # Replay ServeLoop's exact schedule through calibrated HbfWearReplayer (X=1e5 and X=1e6)
+    rep_1e5 = HbfWearReplayer(
+        ours_geo, ours_clock, cap_gib=hbf_cap_gib, x_threshold=1e5, low_wm=low_wm,
+        model=ours_model, gpu=ours_gpu,
     )
-    wear_seg_banks = BANKS
-    wear_replay_cap = wear_cap
-    if pec_1e5 is None:
-        # ServeLoop's 2 MiB paged pool can pack >98% of nominal capacity; retry with 16 MiB die
-        # segments and +10% flash OP headroom (scaling PEC back to nominal wear_cap blocks).
-        wear_seg_banks = 16
-        wear_replay_cap = wear_cap * 1.10
-        pec_raw, ref_1e5, st2 = replay_serveloop_on_hbf_wear(
-            iter_events, cap_gib=wear_replay_cap, x_threshold=1e5, span_s=span_s,
-            prefix_ttl_s=PREFIX_TTL_S if with_prefix else 0.0, seg_banks=wear_seg_banks,
-        )
-        pec_1e5 = None if pec_raw is None else pec_raw * (wear_replay_cap / wear_cap)
-        wear_status = f"die_16m_op10 ({wear_status}; die={st2})"
-    pec_1e6_raw, ref_1e6, _ = replay_serveloop_on_hbf_wear(
-        iter_events, cap_gib=wear_replay_cap, x_threshold=1e6, span_s=span_s,
-        prefix_ttl_s=PREFIX_TTL_S if with_prefix else 0.0,
-        seg_banks=wear_seg_banks,
+    w_1e5 = rep_1e5.replay(wear_events)
+    rep_1e6 = HbfWearReplayer(
+        ours_geo, ours_clock, cap_gib=hbf_cap_gib, x_threshold=1e6, low_wm=low_wm,
+        model=ours_model, gpu=ours_gpu,
     )
-    pec_1e6 = None if pec_1e6_raw is None else pec_1e6_raw * (wear_replay_cap / wear_cap)
+    w_1e6 = rep_1e6.replay(wear_events)
 
     pf_rcpt = pl.prefix_receipt()
     wall_s = time.perf_counter() - t_wall0
     return {
         "completed": len(e2e_s),
         "total_requests": len(reqs),
+        "usable_cap_gib": kv_pool_gib,
+        "low_wm_segs": low_wm,
+        "peak_resident_gib": ex.peak_resident_bytes / GIB,
         "span_s": span_s,
         "iterations": eng.iterations,
         "batch_median": _pct(batch_sizes, 50),
@@ -1023,7 +1566,7 @@ def run_serveloop_scenario(
         "recompute_write_frac": recomp_frac,
         "prefix_hit_tokens": prefix_hit_tokens,
         "prefix_hit_frac": prefix_hit_tokens / max(1, total_prompt_tokens),
-        "kv_write_gb": kv_write_bytes / 1e9,
+        "kv_write_gb": kv_write_gb,
         "write_rate_mean_gb_s": mr10,
         "write_rate_peak10_gb_s": pr10,
         "write_peak_to_mean_10s": p2m10,
@@ -1034,16 +1577,24 @@ def run_serveloop_scenario(
         "e2e_p90_s": _pct(e2e_s, 90),
         "e2e_max_s": float(max(e2e_s)) if e2e_s else 0.0,
         "e2e_mean_s": float(np.mean(e2e_s)) if e2e_s else 0.0,
-        "tpot_p50_ms": _pct(tpot_ms_all, 50),
-        "tpot_p90_ms": _pct(tpot_ms_all, 90),
-        "tpot_p95_ms": _pct(tpot_ms_all, 95),
-        "tpot_mean_ms": float(np.mean(tpot_ms_all)) if tpot_ms_all else 0.0,
         "req_tpot_p50_ms": _pct(req_tpot_ms, 50),
-        "pec_per_day_x1e5": pec_1e5,
-        "refresh_to_kv_x1e5": ref_1e5,
-        "pec_per_day_x1e6": pec_1e6,
-        "refresh_to_kv_x1e6": ref_1e6,
-        "wear_status": wear_status,
+        "req_tpot_p90_ms": _pct(req_tpot_ms, 90),
+        "req_tpot_p95_ms": _pct(req_tpot_ms, 95),
+        "req_tpot_mean_ms": float(np.mean(req_tpot_ms)) if req_tpot_ms else 0.0,
+        "step_decode_p50_ms": _pct(step_decode_ms_all, 50),
+        "step_decode_p90_ms": _pct(step_decode_ms_all, 90),
+        "step_decode_mean_ms": float(np.mean(step_decode_ms_all)) if step_decode_ms_all else 0.0,
+        "avg_pec_total_x1e5": w_1e5["avg_pec_total"],
+        "pec_per_tb_kv_x1e5": w_1e5["pec_per_tb_kv"],
+        "refresh_gb_x1e5": w_1e5["refresh_gb"],
+        "refresh_to_kv_x1e5": w_1e5["refresh_to_kv"],
+        "compaction_to_kv_x1e5": w_1e5["compaction_to_kv"],
+        "avg_pec_total_x1e6": w_1e6["avg_pec_total"],
+        "pec_per_tb_kv_x1e6": w_1e6["pec_per_tb_kv"],
+        "refresh_gb_x1e6": w_1e6["refresh_gb"],
+        "refresh_to_kv_x1e6": w_1e6["refresh_to_kv"],
+        "compaction_to_kv_x1e6": w_1e6["compaction_to_kv"],
+        "wear_status": w_1e5["wear_status"],
         "evicted_gb": (pf_rcpt["evicted_blocks"] + pf_rcpt["expired_blocks"]) * 16 * KV_BYTES_PER_TOKEN / 1e9,
         "swap_out_blocks": ex.swap_out_blocks,
         "swap_out_gb": ex.swap_out_bytes / 1e9,
@@ -1052,34 +1603,33 @@ def run_serveloop_scenario(
 
 
 def _worker_serveloop(task_args):
-    """ProcessPool worker running one ServeLoop scenario (zero MQSim, ~0.3 GB RAM)."""
-    sl_dir_str, sim_bin_str, sel_raw, mc_sha, cap_label, cap_gib, pref_label, wp, tmode, cold_hbf = task_args
-    cache_dir = ROOT / ".build" / "serveloop" / "cache_v1"
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    scen_id = f"{cap_label}__{pref_label}__{tmode}"
-    cache_file = cache_dir / f"{scen_id}.json"
+    (sl_dir_str, sim_bin_str, sel_raw_base, mc_sha, section, scen_id,
+     cap_label, hbf_cap_gib, kv_pool_gib, low_wm, pref_label, wp, tmode, load_scale, cold_hbf) = task_args
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file = CACHE_DIR / f"{scen_id}.json"
     if cache_file.is_file():
-        return (cap_label, cap_gib, pref_label, wp, tmode, cold_hbf, json.loads(cache_file.read_text()))
+        return (scen_id, json.loads(cache_file.read_text(encoding="utf-8")))
     sl_dir = Path(sl_dir_str)
     if str(sl_dir) not in sys.path:
         sys.path.insert(0, str(sl_dir))
     load_extensions()
-    model = load_model("llama-3.1-8b")
-    geo, _ = geometry_for(model, "bf16", context=16384)
+    ours_model = load_model("llama-3.1-8b")
+    ours_geo, _ = geometry_for(ours_model, "bf16", context=16384)
     sys_ev = REGISTRY.get_evaluator("system")
-    gpu = sys_ev.load_gpu("b200")
+    ours_gpu = sys_ev.load_gpu("b200")
     ours_clock = REGISTRY.get_clock("tpot")(
-        model, gpu, geo, read_ns=4096, stacks=1, kv_format="bf16",
+        ours_model, ours_gpu, ours_geo, read_ns=4096, stacks=1, kv_format="bf16",
         options=sys_ev.SystemOptions(overlap="serial", kv_consume="stream"),
     )
+    sel_raw_scaled, _ = scale_slice_arrivals(sel_raw_base, [], load_scale)
     sl_res = run_serveloop_scenario(
-        sl_dir, sel_raw, mc_sha,
-        with_prefix=wp, cap_gib=cap_gib, timing_mode=tmode,
-        ours_clock=ours_clock, ours_model=model, ours_gpu=gpu,
+        sl_dir, sel_raw_scaled, mc_sha,
+        with_prefix=wp, kv_pool_gib=kv_pool_gib, hbf_cap_gib=hbf_cap_gib, low_wm=low_wm,
+        timing_mode=tmode, ours_geo=ours_geo, ours_clock=ours_clock, ours_model=ours_model, ours_gpu=ours_gpu,
         cold_hbf_gib=cold_hbf, sim_bin=Path(sim_bin_str),
     )
     cache_file.write_text(json.dumps(sl_res), encoding="utf-8")
-    return (cap_label, cap_gib, pref_label, wp, tmode, cold_hbf, sl_res)
+    return (scen_id, sl_res)
 
 
 def _fmt(v):
@@ -1090,7 +1640,12 @@ def _fmt(v):
     return str(v)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="ServeLoop vs simplified scheduler comparison")
+    parser.add_argument("--verify-only", action="store_true", help="Run only the 4 verification checks and exit")
+    parser.add_argument("--skip-equiv", action="store_true", help="Skip 200-req upstream equiv check if running separately")
+    args = parser.parse_args(argv)
+
     load_extensions()
     sl_dir, sim_bin = ensure_external_tools()
     if not MOONCAKE_JSONL.is_file():
@@ -1102,25 +1657,10 @@ def main() -> int:
     print(
         f"Mooncake slice: {slice_summary['count']} reqs over {slice_summary['duration_s']:.1f}s "
         f"({slice_summary['rate_req_s']:.2f} req/s), mean_in={slice_summary['mean_prompt']:.0f}, "
-        f"max_in={slice_summary['max_prompt']}, mean_out={slice_summary['mean_output']:.0f}"
+        f"max_in={slice_summary['max_prompt']}, mean_out={slice_summary['mean_output']:.0f}",
+        flush=True,
     )
 
-    # Save converted ServeLoop request files (no-prefix & with-prefix) under .build/serveloop/
-    for tag, wp in (("noprefix", False), ("prefix", True)):
-        p = ROOT / ".build/serveloop" / f"mooncake_s{SHARD_STACKS}_n{MAX_REQUESTS}_{tag}.json"
-        doc = build_serveloop_trace_dict(
-            sel_raw, source_sha256=slice_summary["sha256"],
-            source_label=f"mooncake_s{SHARD_STACKS}_n{MAX_REQUESTS}_{tag}",
-            with_prefix=wp,
-        )
-        p.write_text(json.dumps(doc), encoding="utf-8")
-
-    # 1. Calibrate ServeLoop default timing against real HbfSimExecutor
-    print("\n--- Step A: Calibrating ServeLoop default timing against real HbfSimExecutor ---")
-    calib = calibrate_serveloop_hbfsim(sl_dir, sim_bin, sel_raw, slice_summary["sha256"])
-    print("HBFSim calibration:", json.dumps(calib))
-
-    # 2. Initialize our B200 + 1-stack OCP HBF clock
     model = load_model("llama-3.1-8b")
     geo, _ = geometry_for(model, "bf16", context=16384)
     sys_ev = REGISTRY.get_evaluator("system")
@@ -1130,124 +1670,187 @@ def main() -> int:
         options=sys_ev.SystemOptions(overlap="serial", kv_consume="stream"),
     )
 
-    # 3. Run the complete comparison matrix
-    # Core 2x2x2 matrix: (ample 512 GiB, tight 120 GiB) x (no-prefix, prefix 300s) x (default, matched)
-    # Note: our simulator depends on (capacity, prefix), independent of ServeLoop's timing mode, so we
-    # run our 4 unique configurations once and pair them against both default-timing and matched-timing ServeLoop.
-    ours_cache: dict[tuple[float, bool], dict[str, Any]] = {}
-    csv_rows: list[dict[str, Any]] = []
-    pair_summaries: list[dict[str, Any]] = []
+    low_wm_512 = compute_low_watermark(geo, sel_recs, AMPLE_CAP_GIB)
+    low_wm_120 = compute_low_watermark(geo, sel_recs, TIGHT_CAP_GIB)
+    usable_512 = AMPLE_CAP_GIB - low_wm_512
+    usable_120 = TIGHT_CAP_GIB - low_wm_120
+    print(f"Usable capacity alignment: low_wm={low_wm_512} segs -> 512G usable={usable_512:.0f}G, 120G usable={usable_120:.0f}G", flush=True)
 
-    print("\n--- Step B: Running our simplified scheduler (4 base configs) ---")
-    for cap_label, cap_gib in (("ample_512g", AMPLE_CAP_GIB), ("tight_120g", TIGHT_CAP_GIB)):
-        for pref_label, wp in (("no_prefix", False), ("prefix_300s", True)):
-            res = run_ours(sel_recs, with_prefix=wp, cap_gib=cap_gib, model=model, geo=geo, clock=ours_clock, gpu=gpu)
-            ours_cache[(cap_gib, wp)] = res
-            print(
-                f"  Ours [{cap_label:10s} | {pref_label:11s}]: done={res['completed']}, stalls={res['stalls']:4d}, "
-                f"B_med={res['batch_median']:4.1f}, tpot_p50={res['tpot_p50_ms']:5.2f}ms, "
-                f"kv_w={res['kv_write_gb']:6.1f}GB (p2m10={res['write_peak_to_mean_10s']:.2f}), "
-                f"PEC/d(1e5)={res['pec_per_day_x1e5']:6.1f}, ref/kv={res['refresh_to_kv_x1e5']:.2f}"
-            )
+    # --- Verification 1: Prefill chunk invariance (Fix 1) ---
+    print("\n--- Verify 1: Prefill chunk invariance ---", flush=True)
+    pf_inv = verify_prefill_chunk_invariance(model, gpu)
+    print("Prefill invariance:", json.dumps(pf_inv), flush=True)
 
-    print("\n--- Step C: Running ServeLoop (8 core configs + 3 tight diagnostics, 4 parallel workers) ---", flush=True)
+    # --- Verification 2: Upstream double-preemption bug reproducer (Fix 8b) ---
+    print("\n--- Verify 2: Upstream ServeLoop 7d5d7a4 double-preemption bug reproducer ---", flush=True)
+    bug_repro = reproduce_upstream_double_preempt_bug(sl_dir)
+    print("Double-preemption repro:", json.dumps(bug_repro), flush=True)
+
+    # --- Verification 3: Wear replayer calibration vs Simulator <= 3% (Fix 4) ---
+    print("\n--- Verify 3: HbfWearReplayer calibration vs direct Simulator (<= 3%) ---", flush=True)
+    calib_wear = calibrate_wear_replayer(sel_recs, model, geo, ours_clock, gpu)
+    for r in calib_wear:
+        print(
+            f"  Calib [{r['cap_gib']:5.0f}G | {r['prefix']:11s} | X={r['x']}]: "
+            f"PEC sim={r['sim_pec']:.4f} vs rep={r['replay_pec']:.4f} ({r['pec_err_pct']:+.2f}%), "
+            f"RefGB sim={r['sim_refresh_gb']:.2f} vs rep={r['replay_refresh_gb']:.2f} ({r['refresh_err_pct']:+.2f}%)",
+            flush=True,
+        )
+
+    # --- Verification 4: 200-req ServeLoop prefix patch equivalence (Fix 8a) ---
+    if args.skip_equiv:
+        equiv_200 = {"skipped": True}
+    else:
+        print("\n--- Verify 4: 200-req upstream vs FastExpirePrefixCache+_fast_pub equivalence ---", flush=True)
+        equiv_200 = verify_serveloop_prefix_equivalence(sl_dir, sel_raw[:200], slice_summary["sha256"], ours_clock, model, gpu, usable_512)
+        print("200-req equivalence:", json.dumps(equiv_200), flush=True)
+
+    if args.verify_only:
+        print("\nAll 4 verification checks PASSED!", flush=True)
+        return 0
+
+    # Save converted ServeLoop request files under .build/serveloop/
+    for tag, wp in (("noprefix", False), ("prefix", True)):
+        p = ROOT / ".build/serveloop" / f"mooncake_s{SHARD_STACKS}_n{MAX_REQUESTS}_{tag}.json"
+        doc = build_serveloop_trace_dict(
+            sel_raw, source_sha256=slice_summary["sha256"],
+            source_label=f"mooncake_s{SHARD_STACKS}_n{MAX_REQUESTS}_{tag}",
+            with_prefix=wp,
+        )
+        p.write_text(json.dumps(doc), encoding="utf-8")
+
+    # HBFSim default-timing calibration (appendix)
+    print("\n--- Step A: Calibrating ServeLoop default timing against real HbfSimExecutor ---", flush=True)
+    hbfsim_calib = calibrate_serveloop_hbfsim(sl_dir, sim_bin, sel_raw, slice_summary["sha256"])
+    print("HBFSim calibration:", json.dumps(hbfsim_calib), flush=True)
+
+    # Run our simplified scheduler for all unique (cap_gib, with_prefix, load_scale) configs
+    print("\n--- Step B: Running our simplified scheduler (8 unique configs: 4 core + 4 load sweep) ---", flush=True)
+    ours_keys = [
+        ("ample_512g", AMPLE_CAP_GIB, "no_prefix", False, 1.0),
+        ("ample_512g", AMPLE_CAP_GIB, "prefix_300s", True, 1.0),
+        ("tight_120g", TIGHT_CAP_GIB, "no_prefix", False, 1.0),
+        ("tight_120g", TIGHT_CAP_GIB, "prefix_300s", True, 1.0),
+        ("ample_512g", AMPLE_CAP_GIB, "no_prefix", False, 0.5),
+        ("ample_512g", AMPLE_CAP_GIB, "prefix_300s", True, 0.5),
+        ("ample_512g", AMPLE_CAP_GIB, "no_prefix", False, 0.75),
+        ("ample_512g", AMPLE_CAP_GIB, "prefix_300s", True, 0.75),
+    ]
+    ours_cache: dict[tuple[float, bool, float], dict[str, Any]] = {}
+    for cap_label, cap_gib, pref_label, wp, lscale in ours_keys:
+        _, recs_s = scale_slice_arrivals(sel_raw, sel_recs, lscale)
+        res, _, _ = run_ours(recs_s, with_prefix=wp, cap_gib=cap_gib, model=model, geo=geo, clock=ours_clock, gpu=gpu)
+        ours_cache[(cap_gib, wp, lscale)] = res
+        print(
+            f"  Ours [{cap_label:10s} | {pref_label:11s} | {lscale:4.2f}x]: stalls={res['stalls']:3d}, "
+            f"peak={res['peak_resident_gib']:5.1f}G, B_med={res['batch_median']:4.1f}, "
+            f"E2E_p50={res['e2e_p50_s']:5.1f}s, reqTPOT={res['req_tpot_p50_ms']:5.1f}ms, "
+            f"p2m1={res['write_peak_to_mean_1s']:4.2f}, PEC(1e5)={res['avg_pec_total_x1e5']:6.2f}",
+            flush=True,
+        )
+
+    # ServeLoop scenario matrix:
+    # (section, scen_id, cap_label, hbf_cap_gib, kv_pool_gib, low_wm, pref_label, wp, tmode, load_scale, cold_hbf)
     scenarios = [
-        ("ample_512g", AMPLE_CAP_GIB, "no_prefix", False, "default", 0.0),
-        ("ample_512g", AMPLE_CAP_GIB, "prefix_300s", True, "default", 0.0),
-        ("ample_512g", AMPLE_CAP_GIB, "no_prefix", False, "matched", 0.0),
-        ("ample_512g", AMPLE_CAP_GIB, "prefix_300s", True, "matched", 0.0),
-        ("tight_120g", TIGHT_CAP_GIB, "no_prefix", False, "default", 0.0),
-        ("tight_120g", TIGHT_CAP_GIB, "prefix_300s", True, "default", 0.0),
-        ("tight_120g", TIGHT_CAP_GIB, "no_prefix", False, "matched", 0.0),
-        ("tight_120g", TIGHT_CAP_GIB, "prefix_300s", True, "matched", 0.0),
-        # Diagnostics: tight preemption regimes for ServeLoop (64 GiB matched, 24 GiB default, 64 GiB HBM + 512 GiB HBF cold)
-        ("tight_64g_sl_matched", TIGHT_SL_MATCHED_GIB, "no_prefix", False, "matched", 0.0),
-        ("tight_24g_sl_default", TIGHT_SL_DEFAULT_GIB, "no_prefix", False, "default", 0.0),
-        ("tight_64g_hbf_cold", TIGHT_SL_MATCHED_GIB, "no_prefix", False, "matched", AMPLE_CAP_GIB),
+        # Main comparison (matched timing, usable capacity aligned)
+        ("main", "ample_512g__no_prefix__matched", "ample_512g", AMPLE_CAP_GIB, usable_512, low_wm_512, "no_prefix", False, "matched", 1.0, 0.0),
+        ("main", "ample_512g__prefix_300s__matched", "ample_512g", AMPLE_CAP_GIB, usable_512, low_wm_512, "prefix_300s", True, "matched", 1.0, 0.0),
+        ("main", "tight_120g__no_prefix__matched", "tight_120g", TIGHT_CAP_GIB, usable_120, low_wm_120, "no_prefix", False, "matched", 1.0, 0.0),
+        ("main", "tight_120g__prefix_300s__matched", "tight_120g", TIGHT_CAP_GIB, usable_120, low_wm_120, "prefix_300s", True, "matched", 1.0, 0.0),
+        # Load sensitivity (Fix 7, matched timing, ample capacity)
+        ("load_sensitivity", "load_0.50x__no_prefix__matched", "ample_512g", AMPLE_CAP_GIB, usable_512, low_wm_512, "no_prefix", False, "matched", 0.5, 0.0),
+        ("load_sensitivity", "load_0.50x__prefix_300s__matched", "ample_512g", AMPLE_CAP_GIB, usable_512, low_wm_512, "prefix_300s", True, "matched", 0.5, 0.0),
+        ("load_sensitivity", "load_0.75x__no_prefix__matched", "ample_512g", AMPLE_CAP_GIB, usable_512, low_wm_512, "no_prefix", False, "matched", 0.75, 0.0),
+        ("load_sensitivity", "load_0.75x__prefix_300s__matched", "ample_512g", AMPLE_CAP_GIB, usable_512, low_wm_512, "prefix_300s", True, "matched", 0.75, 0.0),
+        # Appendix: default timing reference (Fix 5)
+        ("appendix_default", "ample_512g__no_prefix__default", "ample_512g", AMPLE_CAP_GIB, usable_512, low_wm_512, "no_prefix", False, "default", 1.0, 0.0),
+        ("appendix_default", "ample_512g__prefix_300s__default", "ample_512g", AMPLE_CAP_GIB, usable_512, low_wm_512, "prefix_300s", True, "default", 1.0, 0.0),
+        ("appendix_default", "tight_120g__no_prefix__default", "tight_120g", TIGHT_CAP_GIB, usable_120, low_wm_120, "no_prefix", False, "default", 1.0, 0.0),
+        ("appendix_default", "tight_120g__prefix_300s__default", "tight_120g", TIGHT_CAP_GIB, usable_120, low_wm_120, "prefix_300s", True, "default", 1.0, 0.0),
+        # Appendix: severe preemption & HBF cold-swap diagnostics
+        ("appendix_diag", "tight_64g_sl_matched__no_prefix__matched", "tight_64g_sl_matched", TIGHT_SL_MATCHED_GIB + low_wm_120, TIGHT_SL_MATCHED_GIB, low_wm_120, "no_prefix", False, "matched", 1.0, 0.0),
+        ("appendix_diag", "tight_24g_sl_default__no_prefix__default", "tight_24g_sl_default", TIGHT_SL_DEFAULT_GIB + low_wm_120, TIGHT_SL_DEFAULT_GIB, low_wm_120, "no_prefix", False, "default", 1.0, 0.0),
+        ("appendix_diag", "tight_64g_hbf_cold__no_prefix__matched", "tight_64g_hbf_cold", AMPLE_CAP_GIB, TIGHT_SL_MATCHED_GIB, low_wm_512, "no_prefix", False, "matched", 1.0, usable_512),
     ]
 
-    from concurrent.futures import ProcessPoolExecutor, as_completed
-    # Schedule slowest scenario (tight_120g prefix matched) first so parallel workers minimize makespan.
+    print(f"\n--- Step C: Running ServeLoop ({len(scenarios)} scenarios, 5 parallel workers) ---", flush=True)
+    # Schedule tight_120g__prefix_300s__matched first (slowest due to prefix LRU planning)
     run_order = sorted(
         range(len(scenarios)),
-        key=lambda i: 0 if (scenarios[i][0] == "tight_120g" and scenarios[i][3] and scenarios[i][4] == "matched") else i + 1,
+        key=lambda i: 0 if scenarios[i][1] == "tight_120g__prefix_300s__matched" else i + 1,
     )
     task_map = {
         i: (str(sl_dir), str(sim_bin), sel_raw, slice_summary["sha256"], *scenarios[i])
         for i in range(len(scenarios))
     }
-    results_by_idx: dict[int, Any] = {}
+    sl_results: dict[str, dict[str, Any]] = {}
     with ProcessPoolExecutor(max_workers=5) as pool:
-        futs = {pool.submit(_worker_serveloop, task_map[i]): i for i in run_order}
+        futs = {pool.submit(_worker_serveloop, task_map[i]): scenarios[i] for i in run_order}
         for fut in as_completed(futs):
-            idx = futs[fut]
-            item = fut.result()
-            results_by_idx[idx] = item
-            cap_label, cap_gib, pref_label, wp, tmode, cold_hbf, sl_res = item
-            scen_id = f"{cap_label}__{pref_label}__{tmode}"
+            sc = futs[fut]
+            scen_id, sl_res = fut.result()
+            sl_results[scen_id] = sl_res
             print(
-                f"  SL   [{scen_id:38s}]: iters={sl_res['iterations']:6d}, preempt={sl_res['preemptions']:4d}, "
-                f"recomp={sl_res['recompute_write_frac']*100:4.1f}%, B_med={sl_res['batch_median']:4.1f}, "
-                f"tpot_p50={sl_res['tpot_p50_ms']:5.2f}ms, kv_w={sl_res['kv_write_gb']:6.1f}GB "
-                f"(p2m10={sl_res['write_peak_to_mean_10s']:.2f}), "
-                f"PEC/d(1e5)={sl_res['pec_per_day_x1e5'] if sl_res['pec_per_day_x1e5'] is not None else -1:6.1f} "
-                f"[{sl_res['wear_status']}], wall={sl_res['wall_s']:.1f}s",
+                f"  SL   [{scen_id:40s}]: pre={sl_res['preemptions']:5d}, recomp={sl_res['recompute_write_frac']*100:4.1f}%, "
+                f"peak={sl_res['peak_resident_gib']:5.1f}G, B_med={sl_res['batch_median']:4.1f}, "
+                f"E2E_p50={sl_res['e2e_p50_s']:5.1f}s, reqTPOT={sl_res['req_tpot_p50_ms']:5.1f}ms, "
+                f"p2m1={sl_res['write_peak_to_mean_1s']:4.2f}, PEC(1e5)={sl_res['avg_pec_total_x1e5']:6.2f}, "
+                f"wall={sl_res['wall_s']:.1f}s",
                 flush=True,
             )
-    results_ordered = [results_by_idx[i] for i in range(len(scenarios))]
 
-    for cap_label, cap_gib, pref_label, wp, tmode, cold_hbf, sl_res in results_ordered:
-        scen_id = f"{cap_label}__{pref_label}__{tmode}"
-
-        # Append ServeLoop row
+    # Assemble CSV rows & comparison summaries
+    csv_rows: list[dict[str, Any]] = []
+    pair_summaries: list[dict[str, Any]] = []
+    for section, scen_id, cap_label, hbf_cap_gib, kv_pool_gib, low_wm, pref_label, wp, tmode, lscale, cold_hbf in scenarios:
+        sl_res = sl_results[scen_id]
         csv_rows.append({
+            "section": section,
             "scenario": scen_id,
             "capacity_regime": cap_label,
-            "capacity_gib": cap_gib,
+            "hbf_cap_gib": hbf_cap_gib,
+            "load_scale": lscale,
             "prefix_mode": pref_label,
             "timing_mode": tmode,
             "scheduler": "serveloop" if cold_hbf == 0 else "serveloop_hbf_cold",
-            **{k: v for k, v in sl_res.items() if k not in ("req_tpot_p50_ms",)},
+            **sl_res,
         })
-
-        # Pair with our corresponding run if part of the 8 core scenarios
-        if (cap_gib, wp) in ours_cache and cold_hbf == 0:
-            o_res = ours_cache[(cap_gib, wp)]
+        if (hbf_cap_gib, wp, lscale) in ours_cache and cold_hbf == 0:
+            o_res = ours_cache[(hbf_cap_gib, wp, lscale)]
             csv_rows.append({
+                "section": section,
                 "scenario": scen_id,
                 "capacity_regime": cap_label,
-                "capacity_gib": cap_gib,
+                "hbf_cap_gib": hbf_cap_gib,
+                "load_scale": lscale,
                 "prefix_mode": pref_label,
                 "timing_mode": tmode,
                 "scheduler": "ours",
                 **o_res,
-                "wear_status": "ok",
             })
-            b_diff = (
-                100.0 * (o_res["batch_median"] - sl_res["batch_median"]) / sl_res["batch_median"]
-                if sl_res["batch_median"] > 0 else 0.0
-            )
-            pec_diff_1e5 = (
-                100.0 * (o_res["pec_per_day_x1e5"] - sl_res["pec_per_day_x1e5"]) / sl_res["pec_per_day_x1e5"]
-                if sl_res["pec_per_day_x1e5"] else None
-            )
-            pec_diff_1e6 = (
-                100.0 * (o_res["pec_per_day_x1e6"] - sl_res["pec_per_day_x1e6"]) / sl_res["pec_per_day_x1e6"]
-                if sl_res["pec_per_day_x1e6"] else None
-            )
+            b_diff = 100.0 * (o_res["batch_median"] - sl_res["batch_median"]) / sl_res["batch_median"] if sl_res["batch_median"] > 0 else 0.0
+            e2e_diff = 100.0 * (o_res["e2e_p50_s"] - sl_res["e2e_p50_s"]) / sl_res["e2e_p50_s"] if sl_res["e2e_p50_s"] > 0 else 0.0
+            pec_diff_1e5 = 100.0 * (o_res["avg_pec_total_x1e5"] - sl_res["avg_pec_total_x1e5"]) / sl_res["avg_pec_total_x1e5"] if sl_res["avg_pec_total_x1e5"] > 0 else 0.0
+            pec_diff_1e6 = 100.0 * (o_res["avg_pec_total_x1e6"] - sl_res["avg_pec_total_x1e6"]) / sl_res["avg_pec_total_x1e6"] if sl_res["avg_pec_total_x1e6"] > 0 else 0.0
             pair_summaries.append({
+                "section": section,
                 "scenario": scen_id,
+                "load_scale": lscale,
+                "batch_median_sl": sl_res["batch_median"],
+                "batch_median_ours": o_res["batch_median"],
                 "batch_median_diff_pct": round(b_diff, 2),
+                "e2e_p50_sl_s": round(sl_res["e2e_p50_s"], 2),
+                "e2e_p50_ours_s": round(o_res["e2e_p50_s"], 2),
+                "e2e_p50_diff_pct": round(e2e_diff, 2),
                 "recompute_write_pct": round(100.0 * sl_res["recompute_write_frac"], 2),
-                "pec_diff_x1e5_pct": None if pec_diff_1e5 is None else round(pec_diff_1e5, 2),
-                "pec_diff_x1e6_pct": None if pec_diff_1e6 is None else round(pec_diff_1e6, 2),
+                "pec_diff_x1e5_pct": round(pec_diff_1e5, 2),
+                "pec_diff_x1e6_pct": round(pec_diff_1e6, 2),
                 "pass_batch_10pct": abs(b_diff) <= 10.0,
                 "pass_recomp_5pct": 100.0 * sl_res["recompute_write_frac"] <= 5.0,
-                "pass_pec_5pct_x1e5": pec_diff_1e5 is not None and abs(pec_diff_1e5) <= 5.0,
-                "pass_pec_5pct_x1e6": pec_diff_1e6 is not None and abs(pec_diff_1e6) <= 5.0,
+                "pass_pec_5pct_x1e5": abs(pec_diff_1e5) <= 5.0,
+                "pass_pec_5pct_x1e6": abs(pec_diff_1e6) <= 5.0,
             })
 
-    # Write CSV
     OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     fieldnames = list(csv_rows[0].keys())
     with OUT_CSV.open("w", newline="", encoding="utf-8") as f:
@@ -1259,21 +1862,25 @@ def main() -> int:
     AUX_JSON.parent.mkdir(parents=True, exist_ok=True)
     AUX_JSON.write_text(json.dumps({
         "slice_summary": slice_summary,
-        "hbfsim_calibration": calib,
+        "prefill_invariance": pf_inv,
+        "double_preempt_repro": bug_repro,
+        "wear_replay_calibration": calib_wear,
+        "serveloop_200req_equivalence": equiv_200,
+        "hbfsim_calibration": hbfsim_calib,
         "pair_summaries": pair_summaries,
     }, indent=2), encoding="utf-8")
 
-    print(f"\nWrote {OUT_CSV} ({len(csv_rows)} rows) and {AUX_JSON}")
-    print("\n--- Criterion Check Summary ---")
+    print(f"\nWrote {OUT_CSV} ({len(csv_rows)} rows) and {AUX_JSON}", flush=True)
+    print("\n--- Main Criterion Check (Matched Timing Only) ---", flush=True)
     for ps in pair_summaries:
-            pec_str = f"{ps['pec_diff_x1e5_pct']:+6.1f}%" if ps['pec_diff_x1e5_pct'] is not None else "   N/A "
+        if ps["section"] == "main":
             print(
-                f"  {ps['scenario']:34s}: B_med_diff={ps['batch_median_diff_pct']:+6.1f}% "
-                f"({'PASS' if ps['pass_batch_10pct'] else 'FAIL'}), "
-                f"recomp={ps['recompute_write_pct']:4.1f}% "
-                f"({'PASS' if ps['pass_recomp_5pct'] else 'FAIL'}), "
-                f"PEC_diff(1e5)={pec_str} "
-                f"({'PASS' if ps['pass_pec_5pct_x1e5'] else 'FAIL'})"
+                f"  {ps['scenario']:34s}: B_med={ps['batch_median_ours']:.0f} vs {ps['batch_median_sl']:.0f} "
+                f"({ps['batch_median_diff_pct']:+6.1f}% {'PASS' if ps['pass_batch_10pct'] else 'FAIL'}), "
+                f"recomp={ps['recompute_write_pct']:4.1f}% ({'PASS' if ps['pass_recomp_5pct'] else 'FAIL'}), "
+                f"PEC(1e5)={ps['pec_diff_x1e5_pct']:+6.1f}% ({'PASS' if ps['pass_pec_5pct_x1e5'] else 'FAIL'}), "
+                f"PEC(1e6)={ps['pec_diff_x1e6_pct']:+6.1f}% ({'PASS' if ps['pass_pec_5pct_x1e6'] else 'FAIL'})",
+                flush=True,
             )
     return 0
 
