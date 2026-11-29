@@ -24,7 +24,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 
 from ...frontend.kv.layouts import Layout
-from ...frontend.kv.placement import _peak_live_owners, _striped_gap
+from ...frontend.kv.placement import _clamp_window, _peak_live_owners, _striped_gap
 from ...frontend.kv.tensors import TensorSpec
 from ...lifetime.geometry import shared_read_pages
 
@@ -312,13 +312,6 @@ def from_model(model, fmt="bf16", local_tier="hbm", *, tensors=None):
     raise ValueError(f"Unsupported layer_pattern {model.layer_pattern!r} on model {model.name}")
 
 
-def _absolute(window, context):
-    lo, hi = window or (None, None)
-    lo = 0 if lo is None else max(0, lo + context) if lo < 0 else min(lo, context)
-    hi = context if hi is None else max(0, hi + context) if hi < 0 else min(hi, context)
-    return lo, hi
-
-
 EMPTY = "empty"
 
 
@@ -327,9 +320,9 @@ def combine(own, group, context):
     if group is None:
         return own
     if own is None:
-        lo, hi = _absolute(group, context)
+        lo, hi = _clamp_window(group, context)
         return (lo, hi) if lo < hi else EMPTY
-    (a, b), (c, d) = _absolute(own, context), _absolute(group, context)
+    (a, b), (c, d) = _clamp_window(own, context), _clamp_window(group, context)
     lo, hi = max(a, c), min(b, d)
     return (lo, hi) if lo < hi else EMPTY
 

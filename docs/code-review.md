@@ -20,9 +20,11 @@
 | I | 报错信息、两处小精简 | `a80a8b9` |
 | K | lifetime 模拟的 `_written` 缓存（G5） | `561a17e` |
 | L | 测试代码的小整理 | `36a9bbd` |
+| I5 | `pipeline` 里的改名和重复判断 | `8e00da3` |
+| M | `attach_weights` 按层缓存权重 LPA（G6） | `344b341` |
 
-- **结果：** 共改 35 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
-- **代码量：** `hbf/` 净减少 177 行（+327、−504），`tests/` 净减少 4 行。
+- **结果：** 共改 36 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **代码量：** `hbf/` 净减少 171 行（+344、−515；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 
 ## 第一轮发现
@@ -49,6 +51,7 @@
 | B5 | `cli.py` 的 `pipeline` | 校验、收集地址轨迹的三个分支重复同样的 `TraceValidator`/`feed`/`write_trace`/`batches_from_trace`/`analyze_trace` | 合成一条路径，只在“流式不落盘”时不收集 chunk | 已改（B 批） |
 | B6 | `cli.py` 的 `_main_run` 与 `lifetime/cli.py` 的 `main` | 默认运行目录名（UTC 时间 + 8 位 uuid）的生成写了两份 | 放进 B2 的同一处 | 已改（B 批） |
 | B7 | `cli.py` 的 `configure` | 先把字典命名为 `given`，几行后又把函数命名为 `given`，前者被覆盖，读起来容易误会 | 字典改名 `device_flags` | 已改（B 批） |
+| B8 | `ext/kv_terms/kvspec.py` 的 `_absolute` 与 `frontend/kv/placement.py` 的 `_clamp_window` | 把窗口（可为负的相对位置）换算成 `[0, context)` 内绝对区间的函数，两份函数体逐字相同（第二轮发现） | 扩展从核心导入 `_clamp_window` | 已改（第二轮） |
 
 ### C. 接口面
 
