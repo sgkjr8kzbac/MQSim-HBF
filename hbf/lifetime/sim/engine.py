@@ -6,6 +6,7 @@ import time
 import numpy as np
 
 from ...frontend.trace.requests import Stream
+from ..clock import ReadPlacement
 from ..geometry import CAUSES, DAY, GIB, Device, region_pages, sci, threshold_steps
 from ..interference import hbf_gaps, interference
 from .ops import _OpsMixin
@@ -205,22 +206,69 @@ class Simulator(_StorageMixin, _OpsMixin):
         idle = self.e_state == IDLE
         return float(self.e_ttl[idle].min()) if idle.any() else math.inf
 
-    def _stack_imbalance(self, on):
+    def _global_prefix_placement(self, on):
+        if not (self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"):
+            return None
+        reads = []
+        for reader, slot in enumerate(on):
+            group = int(self.sl_prefix[slot])
+            if group >= 0:
+                reads.append((reader, group, 0, int(self.e_tokens[group])))
+            for i, entry in enumerate(self.sl_prefix_blocks[slot]):
+                end = (i + 1) * self.opt.prefix_block_tokens
+                reads.append((reader, entry, end - self.opt.prefix_block_tokens, end))
+        if not reads:
+            return None
+        reader, entry, first, end = np.array(reads, dtype=np.int64).T
+        parts = self.sl_part[on]
+        source = self.e_part[entry]
+        ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
+        prefix = self.geo.shared_prefix_read_pages(ctx[reader], first, end)
+        full = (self.geo.per_request_layer_row_pages(ctx) if hasattr(self.geo, "per_request_layer_row_pages")
+                else self.geo.per_request_row_pages(ctx)[None, :])
+        partition_pages = np.empty((len(full), self.parts))
+        remote_pages = np.empty(len(full))
+        destinations = parts[reader] // self.intra_parts
+        remote = destinations != source // self.intra_parts
+        coalesced = self.opt.prefix_reads != "per_request"
+        if coalesced:
+            _, local_idx, local_inv = np.unique(entry, return_index=True, return_inverse=True)
+            _, remote_inv = np.unique(entry[remote] * self.n_stacks + destinations[remote], return_inverse=True)
+        for layer, (total, pages) in enumerate(zip(full, prefix)):
+            private = np.maximum(0, total - np.bincount(reader, weights=pages, minlength=len(on)))
+            loads = np.bincount(parts, weights=private, minlength=self.parts)
+            if coalesced:
+                sensed = np.zeros(len(local_idx))
+                forwarded = np.zeros(int(remote_inv.max()) + 1 if remote_inv.size else 0)
+                np.maximum.at(sensed, local_inv, pages)
+                np.maximum.at(forwarded, remote_inv, pages[remote])
+                loads += np.bincount(source[local_idx], weights=sensed, minlength=self.parts)
+                remote_pages[layer] = forwarded.sum()
+            else:
+                loads += np.bincount(source, weights=pages, minlength=self.parts)
+                remote_pages[layer] = pages[remote].sum()
+            partition_pages[layer] = loads
+        return ReadPlacement(partition_pages, remote_pages)
+
+    def _stack_imbalance(self, on, read_placement=None):
         """Instantaneous max/mean HBF read-load ratio across all N stacks for the running set."""
         if not self.multi_stack or self.striped_stacks or not len(on):
             return 1.0
-        hbf_ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
-        if hasattr(self.geo, "per_request_layer_row_pages"):
-            per_req = self.geo.per_request_layer_row_pages(hbf_ctx).mean(axis=0)
+        if read_placement is not None:
+            loads = read_placement.stack_pages(self.n_stacks).mean(axis=0)
         else:
-            per_req = self.geo.per_request_row_pages(hbf_ctx)
-        st = self.sl_part[on] // self.intra_parts
-        loads = np.bincount(st, weights=per_req, minlength=self.n_stacks)
+            hbf_ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
+            per_req = (self.geo.per_request_layer_row_pages(hbf_ctx).mean(axis=0)
+                       if hasattr(self.geo, "per_request_layer_row_pages") else self.geo.per_request_row_pages(hbf_ctx))
+            st = self.sl_part[on] // self.intra_parts
+            loads = np.bincount(st, weights=per_req, minlength=self.n_stacks)
         mean_l = float(loads.mean())
         return float(loads.max() / mean_l) if mean_l > 0 else 1.0
 
-    def _clock_step(self):
-        on = np.flatnonzero(self.sl_on)
+    def _clock_step(self, on=None, read_placement=None):
+        if on is None:
+            on = np.flatnonzero(self.sl_on)
+            read_placement = self._global_prefix_placement(on)
         hbm = self.sl_gen[on] if self.hbm_out else None
         if not self.multi_stack:
             parts = self.sl_part[on] if self.parts > 1 else None
@@ -234,6 +282,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             hbm,
             req_stacks=req_stacks,
             stack_policy=self.opt.stack_policy,
+            **({"read_placement": read_placement} if read_placement is not None else {}),
         )
 
     def _limit(self, n, T, horizon, warm):
@@ -534,8 +583,9 @@ class Simulator(_StorageMixin, _OpsMixin):
                     raise RuntimeError(f"The simulation makes no progress at t = {self.t:.3f} s")
                 continue
             on_now = np.flatnonzero(self.sl_on)
-            imb_now = self._stack_imbalance(on_now)
-            step = self._clock_step()
+            placement = self._global_prefix_placement(on_now)
+            imb_now = self._stack_imbalance(on_now, placement)
+            step = self._clock_step(on_now, placement)
             T = (step.tpot_ns + self.m5_extra) / 1e9
             n = self._limit(max(1, int(o.quantum_s / T + 1e-9)), T, horizon, warm)
             stop = min(horizon, warm) if self.warm is None else horizon

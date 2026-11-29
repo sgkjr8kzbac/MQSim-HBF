@@ -113,7 +113,7 @@ def build_parser():
     wear.add_argument("--pe-limit", default="1e4,1e5,1e6", help="P/E limits N_PE, comma separated")
     wear.add_argument("--retention-h", type=float, default=24.0,
                       help="retention refresh interval in hours (spec section 9: 24 h; 0 turns it off)")
-    wear.add_argument("--prefix-reads", choices=("per_request", "once"), default="per_request",
+    wear.add_argument("--prefix-reads", choices=("per_request", "once", "coalesced"), default="per_request",
                       help="a shared prefix is read once per sharing request per step, or once per step")
     wear.add_argument("--prefix-mode", choices=("group", "block"), default="group",
                       help="prefix cache management: group (whole-group control, default) or block (hash-chain LRU)")

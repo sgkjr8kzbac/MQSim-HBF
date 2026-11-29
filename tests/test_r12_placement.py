@@ -419,3 +419,42 @@ def test_r12_5_transfers_share_link_and_stop_at_trace_horizon(prefill_geometry):
     m5 = interference_arrival_process(stats["prefill_events"], stats["duration_s"], 0.1,
                                       load_step, "gaps", 100_000, 1_000_000, dies=1, banks_per_die=4)
     assert m5["prefill_programs_total"] == pytest.approx(stats["programs_by_cause"]["prefill"])
+
+
+@pytest.mark.parametrize("prefix_mode", ("group", "block"))
+@pytest.mark.parametrize("prefix_reads,reads_at_source", (("per_request", 4), ("coalesced", 1)))
+def test_global_prefix_reads_use_source_stack_and_shared_link(prefix_mode, prefix_reads, reads_at_source):
+    from hbf.ext.system.clock import Clock
+    from hbf.ext.system.gpu import load_gpu
+    from hbf.lifetime.clock import ReadTimeClock
+    from hbf.lifetime.sim import Simulator
+
+    model = load_model("llama-3.1-8b")
+    geo, _ = geometry_for(model, "bf16")
+    device = Device(topology="ocp", capacity_gib=16)
+    workload = scripted([
+        {"arrival": 0, "input": 512, "output": 2, "prefix": 0, "prefix_tokens": 4096}
+        for _ in range(4)
+    ], prefix_groups=1, prefix_tokens=4096)
+    options = SimOptions(stacks=4, stack_policy="per_request", prefix_scope="global",
+                         prefix_mode=prefix_mode, prefix_reads=prefix_reads)
+    core_clock = ReadTimeClock(geo, model.layers, stacks=4)
+    sim = Simulator(geo, core_clock, workload, device, options)
+    sim._admit_pending()
+    slots = np.flatnonzero(sim.sl_on)
+    assert sorted(sim.sl_part[slots]) == [0, 1, 2, 3]
+    placement = sim._global_prefix_placement(slots)
+    private, prefix = geo.per_request_row_pages(np.array([512, 4096]))
+    expected_loads = np.array([private + reads_at_source * prefix, private, private, private])
+    assert placement.stack_pages(4)[0] == pytest.approx(expected_loads)
+    assert placement.remote_pages[0] == pytest.approx(3 * prefix)
+    rounds = math.ceil(expected_loads[0] / device.banks)
+    assert sim._clock_step().rounds == rounds
+
+    cap = 1.0  # GB/s makes the shared-link floor dominate the rounds model.
+    for clock in (ReadTimeClock(geo, model.layers, stacks=4, shared_link_gb_s=cap),
+                  Clock(model, load_gpu("b200"), geo, stacks=4, shared_link_gb_s=cap)):
+        sim.clock = clock
+        step = sim._clock_step()
+        assert step.rounds == rounds
+        assert step.h_ns == pytest.approx((expected_loads.sum() + 3 * prefix) * geo.page_bytes / cap)

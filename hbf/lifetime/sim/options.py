@@ -89,8 +89,8 @@ class SimOptions:
             raise ValueError(f"victim must be one of {', '.join(VICTIMS)}")
         if self.prefill not in ("disaggregated", "colocated"):
             raise ValueError("prefill must be disaggregated or colocated")
-        if self.prefix_reads not in ("per_request", "once") or self.align not in ("row", "none"):
-            raise ValueError("prefix_reads is per_request or once; align is row or none")
+        if self.prefix_reads not in ("per_request", "once", "coalesced") or self.align not in ("row", "none"):
+            raise ValueError("prefix_reads is per_request or coalesced (once); align is row or none")
         if self.prefix_mode not in PREFIX_CACHE_MODES:
             raise ValueError(f"prefix_mode must be one of {PREFIX_CACHE_MODES}")
         if type(self.prefix_block_tokens) is not int or not (16 <= self.prefix_block_tokens <= 512):

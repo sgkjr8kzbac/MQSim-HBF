@@ -28,6 +28,7 @@ from ...frontend.kv.layouts import Layout
 from ...frontend.kv.tensors import TensorSpec
 from ...frontend.trace.synthetic import share
 from ...frontend.trace.tokens import Access
+from ...lifetime.geometry import shared_read_pages
 
 PRESETS = ("hybrid", "ssm", "cla", "yoco", "duo", "pyramid")
 DEFAULTS = {
@@ -968,6 +969,18 @@ class KVGeometry:
     def layer_row_pages(self, ctx, role_share=None):
         """HBF pages sensed per layer in one step (ceil), summed over requests, shape ``(layers,)``."""
         return self.per_request_layer_row_pages(ctx, role_share).sum(axis=1)
+
+    def shared_prefix_read_pages(self, ctx, first, end):
+        """Return sensed pages for each shared prefix extent and consumer layer."""
+        np = __import__("numpy")
+        pages = np.zeros((self.layers, len(ctx)), dtype=float)
+        for entry in self._hbf_entries:
+            lo, hi = _combined_bounds(entry.spec.window, entry.group_window, ctx)
+            stored_lo, stored_hi = _combined_bounds(entry.spec.window, entry.group_window, end)
+            sensed = entry.heads * shared_read_pages(lo, hi, stored_lo, stored_hi, first, entry.tpp)
+            for layer in entry.layers if entry.reuse == "hbf" else entry.stored_layers:
+                pages[layer] += sensed
+        return pages
 
     def per_request_row_pages(self, ctx, role_share=None):
         """Mean HBF pages sensed per layer for each request in ``ctx``."""

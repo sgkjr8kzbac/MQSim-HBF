@@ -26,6 +26,24 @@ class StepTime:
     layer_rounds: tuple = ()
 
 
+@dataclass(frozen=True)
+class ReadPlacement:
+    """Per-layer page load at the source partitions and additional shared-link page traffic."""
+
+    partition_pages: np.ndarray
+    remote_pages: np.ndarray
+
+    def stack_pages(self, stacks):
+        return self.partition_pages.reshape(len(self.partition_pages), stacks, -1).sum(axis=2)
+
+    def rounds(self, banks, stacks, balance, share):
+        loads = self.partition_pages
+        banks_per_part = banks // (loads.shape[1] // stacks)
+        rounds = np.ceil(balance * share * loads.max(axis=1) / banks_per_part - 1e-9).astype(int)
+        maximum = self.stack_pages(stacks).max(axis=1) * share
+        return list(zip(rounds.tolist(), maximum.tolist(), (loads.sum(axis=1) * share).tolist()))
+
+
 class StepClock(ABC):
     """Core clock interface for lifetime models: maps active request contexts to ``StepTime``."""
 
@@ -37,7 +55,7 @@ class StepClock(ABC):
 
     @abstractmethod
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
-             *, req_stacks=None, stack_policy=None):
+             *, req_stacks=None, stack_policy=None, read_placement=None):
         """Return ``StepTime`` of one decode step, or ``None`` when ``contexts`` is empty."""
 
 
@@ -122,9 +140,16 @@ class ReadTimeClock(StepClock):
         rounds = math.ceil(self.balance * total_pages / self.banks - 1e-9)
         return rounds, total_pages, total_pages
 
-    def _rounds_for(self, ctx, hbf_ctx, partitions, partition_banks, req_stacks=None, stack_policy=None):
+    def _rounds_for(self, ctx, hbf_ctx, partitions, partition_banks, req_stacks=None, stack_policy=None,
+                    read_placement=None):
         geo = self.geometry
         share = self.ratios.get("pages", 1.0)
+        if read_placement is not None:
+            res = read_placement.rounds(self.banks, self.stacks, self.balance, share)
+            if len(res) == 1:
+                res *= self.layers
+            layer_rounds, max_stack_l, total_l = map(tuple, zip(*res))
+            return layer_rounds, max_stack_l, total_l, sum(total_l) / self.layers
         if hasattr(geo, "layer_row_pages"):
             per_req_layers = geo.per_request_layer_row_pages(hbf_ctx) * share
             res = [self._per_stack_loads(per_req_layers[l], partitions, partition_banks, req_stacks, stack_policy)
@@ -144,7 +169,7 @@ class ReadTimeClock(StepClock):
         return (rounds,) * self.layers, (max_stack,) * self.layers, (pages,) * self.layers, pages
 
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
-             *, req_stacks=None, stack_policy=None):
+             *, req_stacks=None, stack_policy=None, read_placement=None):
         """StepTime of one decode step, or None when nothing runs."""
         ctx = np.asarray(contexts, dtype=np.int64)
         b = len(ctx)
@@ -153,24 +178,29 @@ class ReadTimeClock(StepClock):
         hbf_ctx = ctx if hbm_tokens is None else ctx - np.asarray(hbm_tokens, dtype=np.int64)
         layer_rounds, max_stack_l, total_l, mean_pages = self._rounds_for(
             ctx, hbf_ctx, partitions, partition_banks, req_stacks=req_stacks, stack_policy=stack_policy,
+            read_placement=read_placement,
         )
         hetero = hasattr(self.geometry, "layer_row_pages")
         has_link = self.ucie_grade is not None or self.shared_link_gb_s is not None
         link_sig = (round(max(max_stack_l), 3), round(max(total_l), 3)) if has_link else ()
+        remote = (0.0,) * self.layers
+        if read_placement is not None and has_link:
+            remote = np.broadcast_to(read_placement.remote_pages, (self.layers,)) * self.ratios.get("pages", 1.0)
+            link_sig = tuple(zip(max_stack_l, total_l, remote.tolist()))
         key = (b, layer_rounds, round(mean_pages, 6), link_sig)
         hit = self.cache.get(key)
         if hit is not None:
             return hit
         page_bytes = getattr(self.geometry, "page_bytes", 4096)
         h = []
-        for r_l, ms_l, tot_l in zip(layer_rounds, max_stack_l, total_l):
+        for r_l, ms_l, tot_l, remote_l in zip(layer_rounds, max_stack_l, total_l, remote):
             if not r_l:
                 h.append(0.0)
                 continue
             est = self.layer_ns + self.round_ns * r_l
             if has_link:
                 est = max(est, stack_link_floor_ns(
-                    ms_l * page_bytes, tot_l * page_bytes,
+                    ms_l * page_bytes, (tot_l + remote_l) * page_bytes,
                     ucie_grade=self.ucie_grade, host_channels=self.host_channels,
                     shared_link_gb_s=self.shared_link_gb_s,
                 ))
@@ -201,7 +231,7 @@ class ConstantClock(StepClock):
         return {"constant_tpot_ns": self.tpot_ns}
 
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
-             *, req_stacks=None, stack_policy=None):
+             *, req_stacks=None, stack_policy=None, read_placement=None):
         if not len(contexts):
             return None
         gap = self.tpot_ns * self.idle_share / self.layers

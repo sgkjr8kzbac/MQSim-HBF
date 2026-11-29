@@ -13,6 +13,13 @@ F1 = {"layer_ns": 4000.0, "round_ns": 4406.0}  # design-B F1 fit: ocp, HBF comma
 HBF_FLAGS = ["--topology", "ocp", "--read-plane-ns", "0", "--coalesce-ns", "1", "--cache-read"]
 
 
+def shared_read_pages(lo, hi, stored_lo, stored_hi, first, tpp):
+    """Count complete stored prefix pages touched by the current attention window."""
+    first_page = np.maximum(stored_lo // tpp, first // tpp)
+    last_page = stored_hi // tpp
+    return np.maximum(0, np.minimum(last_page, -(-hi // tpp)) - np.maximum(first_page, lo // tpp))
+
+
 class Geometry:
     """Stored KV of one request: pages per context length, per-layer read demand.
 
@@ -128,6 +135,15 @@ class Geometry:
     def row_pages(self, ctx, role_share=None):
         """Pages one layer senses per step (ceil), summed over requests, scaled per role."""
         return float(self.per_request_row_pages(ctx, role_share).sum())
+
+    def shared_prefix_read_pages(self, ctx, first, end):
+        """Return pages sensed for each shared prefix extent, with one uniform layer row."""
+        pages = np.zeros(len(ctx), dtype=float)
+        for spec, tpp in zip(self.hbf, self.tpp):
+            lo, hi = self.window(spec, ctx)
+            stored_lo, stored_hi = self.window(spec, end)
+            pages += self.heads * shared_read_pages(lo, hi, stored_lo, stored_hi, first, tpp)
+        return pages[None, :]
 
     def hbm_bytes(self, ctx):
         """HBM-tier KV bytes of one request with ``ctx`` tokens (e.g. KIVI's full-precision residual)."""
