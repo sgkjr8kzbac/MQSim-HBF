@@ -402,7 +402,8 @@ def test_cli_packaging_flags_and_strict_fit(tmp_path):
     assert res.context["hbm_stacks"] == 4
     assert res.context["hbf_fits_hbm"] is False
     saved = json.loads((out_rep / "meta.json").read_text())
-    assert saved["system"]["attach"] == "replace" and saved["system"]["hbm_stacks"] == 4
+    assert saved["system"]["attach"] == "replace" and saved["system"]["effective_hbm_stacks"] == 4
+    assert saved["system"]["hbm_stacks"] is None  # the option as given; replace derives 8 - 4 again on a rerun
     assert saved["system"]["hbf_fits_hbm"] is False
     assert "容量警告" in (out_rep / "system_report.md").read_text()
 

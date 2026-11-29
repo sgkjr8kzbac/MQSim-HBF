@@ -782,3 +782,30 @@ def test_shared_link_floor_with_weights_in_trace_scales_kv_by_batch_share():
     for layer, row in enumerate(result.layers):
         expected = (kv_bytes * scale + split.layer_hbf_bytes[layer]) / link_gb_s
         assert row["hbf_bound_ns"] == pytest.approx(expected)
+
+
+def test_system_cli_rerun_in_place_reads_back_its_own_meta(tmp_path):
+    """F5: hbf system writes meta.json back into the run directory; a later hbf system on that
+    directory must read the same options back (no derived values under option names)."""
+    import json
+    from hbf.ext.system.evaluate import main as sys_main
+    from hbf.util import write_table
+
+    m = load_model("llama-3.1-8b")
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    rows = [{"group": 1, "step": 0, "layer": l, "est_ns": 20000.0, "bound_ns": 16000.0,
+             "burst_bytes": 1_000_000, "hbm_bytes": 0, "attended_tokens": 2048, "dequant_ops": 0.0}
+            for l in range(m.layers)]
+    write_table(run_dir / "analysis_layers.csv", rows)
+    (run_dir / "meta.json").write_text(json.dumps({
+        "system": {"model": "llama-3.1-8b", "gpu": "b200", "batch": 4, "stacks": 4,
+                   "analysis_batch": 1, "selection": "static", "kv_format": "bf16"},
+    }))
+    first = sys_main([str(run_dir), "--weights", "hbf"])
+    again = sys_main([str(run_dir)])  # used to fail: weight_hbf_frac 1.0 read back as an option
+    assert again.steps == first.steps
+    sys_main([str(run_dir), "--gpu", "h200"])  # used to fail too
+    sram = sys_main([str(run_dir), "--attach", "hbf_only", "--base-die-sram-mib", "32"])
+    sram_again = sys_main([str(run_dir)])
+    assert sram_again.context["base_die_sram_mib"] == sram.context["base_die_sram_mib"] == 32 * 4

@@ -1263,14 +1263,17 @@ def main(argv=None):
             if result.context.get("aic_fallbacks"):
                 sys_meta["aic_fallbacks"] = result.context["aic_fallbacks"]
         if non_default_pkg:
+            # Option names hold the options (a later hbf system reads them back); derived values have their own.
             sys_meta.update({
-                "attach": result.context["attach"],
-                "hbm_stacks": result.context["hbm_stacks"],
+                "attach": options.attach,
+                "hbm_stacks": options.hbm_stacks,
+                "base_die_sram_mib": options.base_die_sram_mib,
+                "shared_link_gb_s": options.shared_link_gb_s,
                 "hbf_stacks": result.context["hbf_stacks"],
+                "effective_hbm_stacks": result.context["hbm_stacks"],
                 "effective_hbm_gb": result.context["effective_hbm_gb"],
                 "effective_hbm_gb_s": result.context["effective_hbm_gb_s"],
-                "base_die_sram_mib": result.context["base_die_sram_mib"],
-                "shared_link_gb_s": result.context["shared_link_gb_s"],
+                "base_die_sram_total_mib": result.context["base_die_sram_mib"],
                 "hbf_fits_hbm": result.context["hbf_fits_hbm"],
             })
             if options.weights != "hbm":
@@ -1278,8 +1281,13 @@ def main(argv=None):
                     "weights": options.weights,
                     "weight_hbf_gb": result.context["weight_hbf_gb"],
                     "weight_hbm_gb": result.context["weight_hbm_gb"],
-                    "weight_hbf_frac": result.context["weight_hbf_frac"],
+                    "weight_hbf_share": result.context["weight_hbf_frac"],
                 })
+                for key in ("weight_hbf_frac", "weight_hbf_layers"):
+                    if getattr(options, key) is None:
+                        sys_meta.pop(key, None)
+                    else:
+                        sys_meta[key] = getattr(options, key)
         updated["system"] = sys_meta
         (Path(out_dir) / "meta.json").write_text(json.dumps(updated, indent=2) + "\n")
     return result
