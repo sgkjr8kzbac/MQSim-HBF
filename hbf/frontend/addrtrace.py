@@ -425,13 +425,8 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
                 parts_r.append(lp.runs)
                 parts_cls.append(np.full(m, "kv", dtype="U8"))
             if parts_lpa:
-                sb = parts_sb[0] if len(parts_sb) == 1 else np.concatenate(parts_sb)
-                op = parts_op[0] if len(parts_op) == 1 else np.concatenate(parts_op)
-                lpa = parts_lpa[0] if len(parts_lpa) == 1 else np.concatenate(parts_lpa)
-                u = parts_u[0] if len(parts_u) == 1 else np.concatenate(parts_u)
-                b = parts_b[0] if len(parts_b) == 1 else np.concatenate(parts_b)
-                r = parts_r[0] if len(parts_r) == 1 else np.concatenate(parts_r)
-                cls = parts_cls[0] if len(parts_cls) == 1 else np.concatenate(parts_cls)
+                sb, op, lpa, u, b, r, cls = (parts[0] if len(parts) == 1 else np.concatenate(parts) for parts in (
+                    parts_sb, parts_op, parts_lpa, parts_u, parts_b, parts_r, parts_cls))
                 req_ids = np.zeros(len(lpa), dtype=np.int64)
             else:
                 sb = req_ids = lpa = u = b = r = EMPTY_I64
