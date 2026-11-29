@@ -80,15 +80,16 @@ def _count(value, name, optional=False, positive=False):
 
 
 def system_meta(meta):
-    """Validate the run metadata: batch B, stacks N, analysis batch b = ceil(B / N), selection, KV sizes."""
+    """Validate the run metadata: batch B, stacks N, analysis batch b = ceil(B / N) (or B when all_stacks=True)."""
     batch = _count(meta.get("batch"), "batch", positive=True)
     stacks = _count(1 if meta.get("stacks") is None else meta["stacks"], "stacks", positive=True)
-    expected = -(-batch // stacks)
+    all_stacks = bool(meta.get("all_stacks", False))
+    expected = batch if all_stacks else -(-batch // stacks)
     analysis_batch = meta.get("analysis_batch")
     analysis_batch = _count(expected if analysis_batch is None else analysis_batch, "analysis_batch", positive=True)
     if analysis_batch != expected:
         raise ValueError(f"The HBF rows cover analysis_batch = {analysis_batch} requests per stack, but "
-                         f"ceil(batch / stacks) = ceil({batch} / {stacks}) = {expected}; choose batch and "
+                         f"expected {expected} for batch={batch}, stacks={stacks}; choose batch and "
                          "stacks that match the analysis")
     selection = meta.get("selection")
     if selection not in (None,) + SELECTIONS:
@@ -97,8 +98,8 @@ def system_meta(meta):
     if kv_format is not None and not isinstance(kv_format, str):
         raise ValueError("kv_format must be a string")
     return {
-        "batch": batch, "stacks": stacks, "analysis_batch": analysis_batch, "selection": selection,
-        "kv_format": kv_format,
+        "batch": batch, "stacks": stacks, "analysis_batch": analysis_batch, "all_stacks": all_stacks,
+        "selection": selection, "kv_format": kv_format,
         "kv_bytes_per_request": _count(meta.get("kv_bytes_per_request"), "kv_bytes_per_request", optional=True),
         "hbm_tier_bytes_per_request": _count(meta.get("hbm_tier_bytes_per_request") or 0,
                                              "hbm_tier_bytes_per_request"),

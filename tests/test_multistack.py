@@ -321,3 +321,65 @@ def test_rounds_timing_slowest_stack_and_link_caps():
     assert sp[0]["est_ns"] > s4[0]["est_ns"] * 2.0
 
 
+def test_clocks_actual_per_stack_load_and_striped_equivalence(tmp_path):
+    """R11.4: ReadTimeClock and ext/system Clock compute per-stack actual load (slowest stack) + link caps."""
+    from hbf.ext.system.clock import Clock
+    from hbf.ext.system.gpu import load_gpu
+    from hbf.lifetime.cli import build_parser, configure, run as run_lifetime
+    from hbf.lifetime.clock import ReadTimeClock
+    from hbf.lifetime.geometry import geometry_for
+    from hbf.models import load_model
+
+    model = load_model("llama-3.1-8b")
+    gpu = load_gpu("b200")
+    geo, _ = geometry_for(model, "bf16")
+
+    # 1. Balanced striped across N=4 stacks equals a single stack with 4*1024 = 4096 banks.
+    ctxs = [8192, 16384, 8192, 16384]
+    rt_striped = ReadTimeClock(geo, model.layers, banks=1024, stacks=4)
+    rt_wide1 = ReadTimeClock(geo, model.layers, banks=4096, stacks=1)
+    st_rt_striped = rt_striped.step(ctxs, stack_policy="striped")
+    st_rt_wide1 = rt_wide1.step(ctxs)
+    assert st_rt_striped.rounds == st_rt_wide1.rounds
+    assert st_rt_striped.tpot_ns == pytest.approx(st_rt_wide1.tpot_ns, rel=1e-9)
+
+    clk_striped = Clock(model, gpu, geo, banks=1024, stacks=4)
+    clk_wide1 = Clock(model, gpu, geo, banks=4096, stacks=1)
+    st_clk_striped = clk_striped.step(ctxs, stack_policy="striped")
+    st_clk_wide1 = clk_wide1.step(ctxs)
+    assert st_clk_striped.rounds == st_clk_wide1.rounds
+    assert st_clk_striped.tpot_ns == pytest.approx(st_clk_wide1.tpot_ns, rel=1e-9)
+    assert st_clk_striped.gpu_ns == pytest.approx(st_clk_wide1.gpu_ns, rel=1e-9)
+
+    # 2. Unbalanced per_request: [32768, 2048, 2048, 2048] on stacks [0, 1, 2, 3] -> slowest stack is stack 0.
+    unbal_ctxs = [32768, 2048, 2048, 2048]
+    req_stacks = [0, 1, 2, 3]
+    st_unbal = clk_striped.step(unbal_ctxs, req_stacks=req_stacks, stack_policy="per_request")
+    st_s0_only = Clock(model, gpu, geo, banks=1024, stacks=1).step([32768])
+    st_bal_same = clk_striped.step(unbal_ctxs, stack_policy="striped")
+    assert st_unbal.rounds == st_s0_only.rounds
+    assert st_unbal.rounds > st_bal_same.rounds * 2
+    assert st_unbal.tpot_ns > st_bal_same.tpot_ns
+
+    # 3. Shared link cap throttles step time when tighter than aggregate stack bandwidth.
+    clk_capped = Clock(model, gpu, geo, banks=1024, stacks=4, ucie_grade=2, shared_link_gb_s=200.0)
+    st_capped = clk_capped.step(ctxs, stack_policy="striped")
+    assert st_capped.tpot_ns > st_clk_striped.tpot_ns * 2.0
+
+    # 4. Lifetime CLI end-to-end with --stacks 2 --stack-policy striped / per_request.
+    for pol in ("striped", "per_request"):
+        out = tmp_path / f"life-{pol}"
+        args = build_parser().parse_args([
+            "--no-calibrate", "--hours", "0.005", "--warmup-h", "0",
+            "--workload", "chat", "--concurrency", "4", "--stacks", "2",
+            "--stack-policy", pol, "--stack-assign", "hash",
+            "--rd-threshold", "1e6", "--output", str(out),
+        ])
+        rows = run_lifetime(out, **configure(args))
+        assert len(rows) == 1
+        assert rows[0]["stack_policy"] == pol
+        assert rows[0]["stacks"] == 2
+        assert rows[0]["tpot_p50_ms"] > 0
+
+
+

@@ -123,6 +123,14 @@ def build_parser():
                              "at 4 KiB; SPLASH and FlashAccel use 192)")
     device.add_argument("--capacity-gib", type=float, default=512.0, help="KV capacity per stack (default 512)")
     device.add_argument("--stacks", type=int, default=1, help="HBF stacks sharing the GPU's requests")
+    device.add_argument("--stack-policy", choices=("none", "per_request", "striped"), default="none",
+                        help="multi-stack placement: none (single-stack share, default), per_request, or striped")
+    device.add_argument("--stack-assign", choices=("least_loaded", "hash"), default="least_loaded",
+                        help="stack assignment for --stack-policy per_request: least_loaded or hash")
+    device.add_argument("--ucie-grade", type=int, choices=(1, 2, 3),
+                        help="optional per-stack UCIe speed grade (1/2/3) link cap")
+    device.add_argument("--shared-link-gb-s", type=float,
+                        help="optional aggregate HBF link cap (GB/s) shared across all stacks")
     device.add_argument("--read-ns", type=int, help="tR for the Clock and calibration (default 4096)")
     device.add_argument("--aggregate-gb-s", type=int, help="core-die channel bandwidth for calibration")
     device.add_argument("--program-ns", type=float, help="tPROG (default 100000, SPLASH)")
@@ -302,6 +310,9 @@ def configure(args):
             "hot": args.rd_hot, "read_share": args.read_share,
             "retention_s": args.retention_h * 3600 if args.retention_h else 0.0,
             "prefix_reads": args.prefix_reads, "capacity_gib": args.capacity_gib, "stacks": args.stacks,
+            "stack_policy": None if args.stack_policy == "none" else args.stack_policy,
+            "stack_assign": args.stack_assign,
+            "ucie_grade": args.ucie_grade, "shared_link_gb_s": args.shared_link_gb_s,
             "read_ns": args.read_ns or params["read_ns"], "device_flags": device_flags,
             "t_prog": args.program_ns or params["program_ns"], "t_bers": args.erase_ns or params["erase_ns"],
             "options": sys_opts, "m5": args.m5,
@@ -342,7 +353,10 @@ def make_clock(config, model, kv_format, workload, directory):
     use_tpot = config.get("gpu") is not None
     selection = "static" if config["mode"] in ("dense", "sink_recent") else "dynamic"
     banks = config.get("banks", 1024)
+    host_channels = config.get("host_channels", 16)
     topology = config.get("topology", "ocp")
+    link_kw = dict(ucie_grade=config.get("ucie_grade"), host_channels=host_channels,
+                   shared_link_gb_s=config.get("shared_link_gb_s"))
     if not config["calibrate"]:
         rounds_fn = (layout_rounds(model, kv_format, topology=topology)
                      if config["policy"] == "layer_major" and not hasattr(geometry, "spec") else None)
@@ -350,10 +364,10 @@ def make_clock(config, model, kv_format, workload, directory):
             tpot_cls = REGISTRY.get_clock("tpot")
             return tpot_cls(model, config["gpu"], geometry, rounds_fn=rounds_fn,
                             read_ns=config["read_ns"], banks=banks, stacks=config["stacks"], selection=selection,
-                            kv_format=fmt.name, options=config["options"]), geometry, None
+                            kv_format=fmt.name, options=config["options"], **link_kw), geometry, None
         rt_cls = REGISTRY.get_clock("read_time")
         return rt_cls(geometry, model.layers, rounds_fn=rounds_fn,
-                      read_ns=config["read_ns"], banks=banks, stacks=config["stacks"]), geometry, None
+                      read_ns=config["read_ns"], banks=banks, stacks=config["stacks"], **link_kw), geometry, None
     cache = config["calibration_dir"] or Path(directory) / "calibration"
     calib = calibrate(cache, model.name, config["gpu_name"], kv_format, mode=config["mode"],
                       generation=config["generation"], context=ctx,
@@ -364,12 +378,12 @@ def make_clock(config, model, kv_format, workload, directory):
         clock = tpot_cls(model, config["gpu"], geometry, layer_ns=calib["layer_ns"], round_ns=calib["round_ns"],
                          balance=calib["balance"], ratios=calib["ratios"],
                          read_ns=config["read_ns"], banks=banks, stacks=config["stacks"], selection=selection,
-                         kv_format=fmt.name, options=config["options"])
+                         kv_format=fmt.name, options=config["options"], **link_kw)
     else:
         rt_cls = REGISTRY.get_clock("read_time")
         clock = rt_cls(geometry, model.layers, layer_ns=calib["layer_ns"], round_ns=calib["round_ns"],
                        balance=calib["balance"], ratios=calib["ratios"],
-                       read_ns=config["read_ns"], banks=banks, stacks=config["stacks"])
+                       read_ns=config["read_ns"], banks=banks, stacks=config["stacks"], **link_kw)
     return clock, geometry, calib
 
 
@@ -440,7 +454,8 @@ def _simulation_run(directory, config):
         if calib is not None:
             calibrations.append({"model": model.name, "format": kv_format, "workload": workload.name} | calib)
         share = _read_share(config, clock, calib)
-        share_of_stack = per_stack(workload, config["stacks"])
+        stack_policy = config.get("stack_policy")
+        sim_workload = workload if (stack_policy is not None and config["stacks"] > 1) else per_stack(workload, config["stacks"])
         for ppb, x in itertools.product(config["pages_per_block"], config["x_values"]):
             device = _device_for(config, ppb)
             options = SimOptions(
@@ -454,10 +469,12 @@ def _simulation_run(directory, config):
                 block_tokens=config.get("block_tokens"), free_order=config.get("free_order", "fresh"),
                 vllm_reuse=config.get("vllm_reuse", "fifo"),
                 low_watermark=config["low_watermark"], align=config["align"],
-                slots=config["slots"], stagger=config["stagger"], stacks=config["stacks"], m5=config["m5"],
+                slots=config["slots"], stagger=config["stagger"], stacks=config["stacks"],
+                stack_policy=stack_policy, stack_assign=config.get("stack_assign", "least_loaded"),
+                m5=config["m5"],
                 t_prog=config["t_prog"], t_bers=config["t_bers"], suspend_ns=config["suspend_ns"],
                 block_unit=config["block_unit"], pe_limits=tuple(config["pe_limits"]))
-            sim = simulate(geometry, clock, share_of_stack, device, options, model=model, gpu=config["gpu"])
+            sim = simulate(geometry, clock, sim_workload, device, options, model=model, gpu=config["gpu"])
             try:  # the closed form at the same settings, for comparison
                 ref = analytic(geometry, clock, workload, device, policy=config["policy"], x_values=(x,),
                                pe_limits=config["pe_limits"], share=share, hot=config["hot"],
