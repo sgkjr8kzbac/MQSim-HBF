@@ -147,7 +147,7 @@ LPA（主机地址）
 | ② 布局 | `layer_contiguous`（按层、张量、头分区连续存放）、`vllm_interleaved`（vLLM 式块表）、`striped_contiguous`（分区间留间隔，起点错开 bank）、`striped_staggered`（间隔取奇数，错开 host 通道） | 【借鉴】条带化来自 SPLASH，块表来自 vLLM；其余【本项目】 | `frontend/kv/layouts.py` |
 | ③ 放置 | `packed`（默认，单一写入前沿，所有写入顺序追加）、`dedicated`（每个请求独占整段）、`layer_major`（第 1 阶段的批量写法）、`hbm_decode`（decode 生成的 KV 留在 HBM）、`vllm_pool`（vLLM 式固定块池） | 只能顺序追加写来自【规范】§5.4.1；日志式追加写【借鉴】SSD 和日志结构文件系统；`vllm_pool`【借鉴】vLLM PagedAttention，按规范它不合法，用于研究问题 5 | `frontend/kv/placement.py`、`frontend/timeline.py` |
 | ③ 细节 | decode 新 token 先暂存在 HBM，凑满一页再写；共享前缀只写一次；可按寿命长短分开写入前沿（`--separate-prefix`、`frontiers="class"`） | 【本项目】，暂存是因为闪存一页只能编程一次 | 同上 |
-| ④ 静态映射 | 连续的 LPA 依次轮转到 host 通道、bank、die，高位决定块内偏移。规范 §11.4 规定器件不做垃圾回收、不搬移有效数据，只允许为磨损均衡以 zone 为单位重映射（且 zone 内数据须已失效）；本项目不模拟 zone 重映射，磨损均衡由主机选段（`wear=dynamic`）承担 | 【规范】§4.6、图 4、§11.4 | `device/address.py` |
+| ④ 静态映射 | 连续的 LPA 依次轮转到 host 通道、bank、die，高位决定块内偏移。规范 §11.4 规定器件不做垃圾回收、不搬移有效数据；磨损均衡只能重映射地址，可以由 base die 自己做（厂商自定），也可以由主机按 zone 做（zone 内数据须已失效），两种都只改变后续写入的物理位置。本项目不模拟这两种重映射，磨损均衡由主机选段（`wear=dynamic`）承担 | 【规范】§4.6、图 4、§11.4 | `device/address.py` |
 
 布局为什么重要：由于第 ④ 层的轮转规则，一次 decode 要读的页在逻辑上越连续、越错开，越能分散到 1,024 个 bank 上并行读；挤在同一个 plane 上就要排好几轮。
 
@@ -182,10 +182,10 @@ LPA（主机地址）
 |---|---|---|
 | 段 | 擦除的物理单位是每个 bank 里的一个 block（256 页 × 4 KiB = 1 MiB）。由于 ④ 的轮转规则，各 bank 上同块号的 block 会被一起写满，所以寿命模型把它们当作一个段统一管理：默认 1,024 bank，即 1 GiB；`--partition channel` 为 64 bank（64 MiB）、`die` 为 16 bank（16 MiB）。段越小回收越细，但单个请求的读并行度越低 | 【借鉴】SSD 的 superblock；按通道划分对应【规范】§13.2.2 专用通道模型 |
 | 擦除计数 | 打开一个段等于写它每个 block 的 page 0，每个 block 的 P/E 加 1 | 【规范】§5.4.1 |
-| 回收 | 空闲段低于水位（默认 2 + 一个最大请求所需的段数）时回收：选有效页最少的段（`greedy`）或用 cost-benefit 公式；空闲前缀直接丢弃（`evict`），其余有效页搬到写入前沿 | 【借鉴】日志结构文件系统与 SSD 垃圾回收（LFS 的 cost-benefit） |
+| 回收 | 空闲段低于水位（默认 2 + 一个最大请求所需的段数）时回收：选有效页最少的段（`greedy`）或用 cost-benefit 公式；空闲前缀直接丢弃（`evict`），其余有效页搬到写入前沿。这是主机侧回收（主机读出再写回）：规范 §11.4 只规定器件不做回收，没有禁止主机做，代价是占用读写带宽和 P/E | 【借鉴】日志结构文件系统与 SSD 垃圾回收（LFS 的 cost-benefit） |
 | 读干扰刷新 | 一个块被读满 X 次就把它的有效页搬走；X 由产品决定，默认扫描 1e5、1e6、1e7 | 计数与刷新责任来自【规范】§4.4、§11.5；X 是【假设】 |
-| 保持期刷新 | 数据存放超过保持时间（默认 24 h）就重写 | 【假设】，见 params.md |
-| 写读干扰 | 解析模型：主机把编程和擦除放进读的空闲间隙（`gaps`，默认），另有 `fifo`、`suspend` 等对照模式；**同时报告按 die 阻塞（保守端，§11.5）与按 bank/plane 阻塞（乐观端）的均值及单步最大尾延迟 `max_step_extra_ns`**；MQSim（`ocp` vs chip 当 plane）与 HBFSim（补丁开/关）均实测对照 | `gaps` 与按 die 阻塞来自【规范】§11.5；按 plane 阻塞对齐论文；`suspend` 是产品特性，不在规范内 |
+| 保持期刷新 | 数据存放超过保持时间（默认 24 h）就重写 | 【规范】§9 表 33 保证上电保存 24 h（85 °C），§11.5 说一般每 24–48 h 刷新；实际产品可能更长，可扫描或关闭，见 params.md |
+| 写读干扰 | 解析模型：主机把编程和擦除放进读的空闲间隙（`gaps`，默认），另有 `fifo`、`suspend` 等对照模式；**同时报告按 die 阻塞（保守端，§11.5）与按 bank/plane 阻塞（乐观端）的均值及单步最大尾延迟 `max_step_extra_ns`**；MQSim（`ocp` vs chip 当 plane）与 HBFSim（补丁开/关）均实测对照 【规范】§11.5 只要求刷新命令和读命令不同时发到同一个 die；把按 die 阻塞推广到所有编程和擦除，是【本项目】的保守推断（§11.2.2 要求同 die 各 bank 同页号写，写入本来就以 die 为单位）。按 plane 阻塞对齐论文；规范没有编程/擦除挂起，`suspend` 是产品特性 |
 | 校准与外推 | R6：时间线逐页展开 → 缩小规模的 MQSim 核对（每块计数逐块一致，P/E 误差 ≤ 4.04%）→ Python 全规模外推 | 【本项目】 |
 
 ### 3.7 扩展（默认关闭）
@@ -207,7 +207,8 @@ LPA（主机地址）
 | prefill 写入时间 | 时间线把整段 prompt 在一步内写完（偏突发）；解析干扰模型按平均速率摊开（偏平滑） | 写读干扰（问题 5） | R12 改进：按 KV 实际到达过程建模 |
 | 前缀粒度 | 按整组命中和驱逐；vLLM 按 16 token 块 | 前缀命中率、读干扰集中程度 | R12 改进：改为按块管理（16–512 token） |
 | 段大小 | 默认 1 GiB；紧容量下回收写放大高 | 紧容量寿命 | R12 改进：准入水位、寿命分组前沿与 `dedicated` 对照 |
-| 多 stack | 单 stack 已支持可配置几何（`ocp`、`ocp-16x64`、`ocp-16x32`）；HBFSim 几何补丁与部分页读取已在 R10 完成 | 多 stack 放置与不均待建模 | R11 推进：轮数与寿命模型加 stack 维度，HBFSim 交叉核对 |
+| 多 stack | R11 已加 stack 维度：`--stack-policy per_request | striped`，每个 stack 单独计时、取最慢的 stack，可选每 stack UCIe 档位与共享链路上限；N = 1 时输出不变 | `per_request` 下共享前缀在每个 stack 各存一份（寿命路径）；快照路径与分区组合有待修正（见 REPORT R11） | R11 审查后修正 |
+| 规范解读 | §5.4.1 第 4 条“通道分配的地址范围内不能跳写”按“每个 NAND 块内顺序写”理解（[phase2b-decisions.md](docs/design/phase2b-decisions.md) 第 1 条） | 若按字面理解为整个通道范围顺序写，每个通道只能有一个写入前沿，`dedicated` 和分前沿都不合法 | 报告中两种读法都列出 |
 | token 级真实轨迹 | 需 GPU 采集 | 基于打分的稀疏方法（Quest、H2O 等） | 等 GPU 环境 |
 | 器件参数 | tR、tPROG、tBERS、每块页数、P/E 上限、X 由产品决定 | 所有绝对数值 | 结论按参数扫描范围给出 |
 
