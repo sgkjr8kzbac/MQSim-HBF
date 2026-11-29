@@ -28,7 +28,7 @@
 | J | 文档里的过时分支和状态 | `7d60224`、`c342171` |
 | 第三轮 | G2：`build_timeline` 改写成类；G12、G13：lifetime 模拟器的初始化和准入；E5：`evaluate()` 的线性层时间；I6：`cli.configure` | `d2fa7ed`、`d5720db`、`f798a76`、`0e6d7eb`、`eaba56f` |
 
-- **结果：** 共改 57 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2、F3 三项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 58 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2、F3 三项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 151 行（+1129、−1280）。G2 把闭包改写成类，多了很多 `self.`，所以净减少的行数比前两轮之后少；但最长的函数从 786 行降到 318 行（`evaluate()`），超过 100 行的函数从 20 个降到 18 个，`build_timeline`、`Simulator.__init__`、`_admit`、`evaluate()`、`cli.configure` 都明显变短。`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -142,6 +142,7 @@
 | I9 | `frontend/trace/requests.py` 的 `read_requests_csv`（`--requests-csv`，第四轮） | 表头校验时把列名去掉首尾空格，但读每一行时用的是原始列名。表头写成 `arrival_s, prompt_tokens, output_tokens` 时校验能过，每一行却都以 “Invalid request trace CSV row” 被拒绝，报错让人摸不着头脑 | 读行时也按去空格的列名取值。只让原来报错的输入能用，原来能读的文件结果不变；加回归测试 `test_request_csv_header_with_spaces`（在旧代码上失败） | 已改（第四轮） |
 | I10 | `models.py` 的 `_load`（`--model`、`--gpu` 的 JSON）和 `frontend/kv/tensors.py` 的 `parse_tensors`（`--tensors`，第四轮） | 检查了多余字段，却不检查缺少的必填字段，直接 `cls(**value)`：缺字段时抛出 Python 的 `TypeError`（“`__init__() missing ...`”）。`hbf run` 会捕获它，`hbf lifetime` 不捕获，于是 `--model '{"name":"m"}'` 直接打出异常堆栈；`--tensors` 写错字段名也是 `TypeError` | 在 `util.py` 加 `check_fields`，三处共用：多余和缺少的字段都报 `ValueError` 并列出字段名。合法输入不受影响 | 已改（第四轮） |
 | I11 | `lifetime/sim/options.py` 的 `SimOptions` 校验（第四轮） | `--hours`、`--rd-threshold`、`--rd-hot`、`--quantum-s`、`--report-s` 非正或 `share` 越界时，都只报同一句 “x, hot, hours, quantum and report interval must be positive and share in (0, 1]”，不说是哪个 | 保留这句作前缀，后面列出不合法的参数、对应的命令行选项和取值，如 “hours (--hours) = -1.0” | 已改（第四轮） |
+| I12 | `lifetime/cli.py` 的 `configure`（121 行，第四轮） | 开头“由 `--requests-csv` 轨迹或 `--workload` 预设构造负载”的约 25 行自成一体 | 抽成 `_workloads` | 已改（第四轮） |
 
 ### L. 测试代码
 
@@ -201,6 +202,7 @@
 - **I8：** 两份合成 Mooncake 轨迹（3000 个请求，带共享根块、逐轮变长并分叉的会话；一份有 10% 请求没有 `hash_ids`）× 3 种前缀模式 × 7 组参数（`min_prefix_count`、`block_tokens`、`max_requests`、时间窗口、`shift_start`）导出的记录与改前完全相同；`test_r7_requests`、`test_multistack` 中的导入测试通过。
 - **G15：** G12、G13 的 13 组运行和 6 组 TPOT 时钟运行逐字节相同；另加一组 `--attach replace --hbm-stacks 7`（走非默认封装的 HBM 容量检查）与改前逐字节相同。
 - **G16：** 8 组稳态公式运行（三种负载 × 两种格式 × 两个读干扰阈值；会话加 dedicated 和两种块大小；hbm_decode 加保留期；前缀加合并前缀读；Poisson 加 4 stack；hybrid 加 TPOT 时钟；CLA 加 fifo 干扰；不对齐加 die 分区加 suspend）改前、改后逐字节相同；21 组运行逐字节相同；`test_endurance` 通过。
+- **I12：** 4 组 lifetime 运行（统一 CSV 请求轨迹的稳态公式和事件模拟、带长度分布覆盖的 chat、带会话参数和 Poisson 到达的 agentic）改前、改后逐字节相同。用合成 Mooncake 轨迹的两组在改前、改后都因 F4 内存爆掉，没能对照。
 - **README 里的命令：** 能在本地跑的 5 条（`hbf run` 三条、带 `--set` 的一条、`hbf lifetime --analytic` 一条）都正常；`hbf check` 需要 MQSim、另一条需要外部 Mooncake 轨迹，没有跑。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
