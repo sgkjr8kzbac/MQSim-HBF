@@ -147,7 +147,7 @@ LPA（主机地址）
 | ② 布局 | `layer_contiguous`（按层、张量、头分区连续存放）、`vllm_interleaved`（vLLM 式块表）、`striped_contiguous`（分区间留间隔，起点错开 bank）、`striped_staggered`（间隔取奇数，错开 host 通道） | 【借鉴】条带化来自 SPLASH，块表来自 vLLM；其余【本项目】 | `frontend/kv/layouts.py` |
 | ③ 放置 | `packed`（默认，单一写入前沿，所有写入顺序追加）、`dedicated`（每个请求独占整段）、`layer_major`（第 1 阶段的批量写法）、`hbm_decode`（decode 生成的 KV 留在 HBM）、`vllm_pool`（vLLM 式固定块池） | 只能顺序追加写来自【规范】§5.4.1；日志式追加写【借鉴】SSD 和日志结构文件系统；`vllm_pool`【借鉴】vLLM PagedAttention，按规范它不合法，用于研究问题 5 | `frontend/kv/placement.py`、`frontend/timeline.py` |
 | ③ 细节 | decode 新 token 先暂存在 HBM，凑满一页再写；共享前缀只写一次；可按寿命长短分开写入前沿（`--separate-prefix`、`frontiers="class"`） | 【本项目】，暂存是因为闪存一页只能编程一次 | 同上 |
-| ④ 静态映射 | 连续的 LPA 依次轮转到 host 通道、bank、die，高位决定块内偏移 | 【规范】§4.6、图 4 | `device/address.py` |
+| ④ 静态映射 | 连续的 LPA 依次轮转到 host 通道、bank、die，高位决定块内偏移。规范 §11.4 规定器件不做垃圾回收、不搬移有效数据，只允许为磨损均衡以 zone 为单位重映射（且 zone 内数据须已失效）；本项目不模拟 zone 重映射，磨损均衡由主机选段（`wear=dynamic`）承担 | 【规范】§4.6、图 4、§11.4 | `device/address.py` |
 
 布局为什么重要：由于第 ④ 层的轮转规则，一次 decode 要读的页在逻辑上越连续、越错开，越能分散到 1,024 个 bank 上并行读；挤在同一个 plane 上就要排好几轮。
 
