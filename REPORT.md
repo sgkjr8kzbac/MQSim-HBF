@@ -1043,6 +1043,49 @@ R9 将 [HBFSim](https://github.com/FlashLabAE/HBFSim)（MIT 许可，锁定提�
 | 写入与阻塞 | `T-HBFW1`–`T-HBFW4`，支持 `fifo` / `read_first`，天然按 die 阻塞 | 原生 `raw-physical`（`0x6`/`0x7`/页 0 擦除/无 GC），仅 FIFO；默认按 plane 阻塞，可用 `hbf-die-blocking=true` 切至按 die |
 | 读干扰/刷新/协议 | `T-HBFW4` 导出每块 `(R, W, E)` 计数；MOCS 与发射序在轮数模型 | 无每块读计数、无读干扰/刷新、无每通道 MOCS/发射序 |
 
+---
+
+## R11 多 stack 核对与小实验（`per_request` vs `striped`）
+
+R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交错，stack 内保持 §4.6）、地址轨迹（`addrtrace.py` 扩展 N× LPA 范围并按 `(stack, unit, block)` 校验）、前端放置（`placement.py`）、rounds 后端（`timing.py`、`analysis.py`，每 stack 独立计时取最慢 + 每 stack UCIe 与可选共享链路上限）、HBFSim 转换器、以及寿命模型与时钟（`lifetime/sim/`、`lifetime/clock.py`、`ext/system/clock.py`）中打通了多 stack 维度。
+
+### R11.5 多后端核对（[tests/test_multistack.py](tests/test_multistack.py)）
+
+- **`N = 1` 不变性**：全部现有单 stack 黄金文件、MQSim 结果及寿命输出逐字节不变。
+- **`N` stack 均衡条带 ≈ `N × 1,024` bank 单 stack**：`N = 4` `striped`（4 × 1,024 bank、4 × 64 GiB）与单 stack 4,096 bank（256 GiB）在 `ReadTimeClock`、`ext/system` B200 时钟及寿命仿真器上 TPOT 误差 `< 1e-6`，日均 P/E 与 KV 写入率误差 `< 1%`。
+- **MQSim `N = 2` 串行核对**：通过 `trace_for_stack` 拆出 stack 0 / 1 逐个单进程跑 MQSim（`ocp`，`blocks_per_plane=32`），`max(mqsim_s0, mqsim_s1)` 与 rounds `est_batches_ns` 在均衡 `striped` 和不均 `per_request`（4096 vs 1024）下误差均 `< 8%`，总读页数逐页一致。
+- **HBFSim `N = 1 / 2 / 4` 直接多 stack 核对**：在 `0002-relax-geometry-limits.patch` 基础上直接驱动 `hbf-stacks = 1, 2, 4`，读页计数 100% 一致，均衡 `striped` 时延随 `N` 缩放，`N = 4` 不均 `per_request` 与 rounds `est_batches_ns` 一致。
+
+### R11.6 Mooncake 多 stack 小实验（[scripts/r11_multistack_eval.py](scripts/r11_multistack_eval.py)、[evidence/r11-multistack-eval.csv](evidence/r11-multistack-eval.csv)）
+
+取 Mooncake `conversation_trace.jsonl` 前 **3,600 条**请求（原到达率 3.05 req/s，前缀保留 300 s，Llama-3.1-8B BF16，B200 + `ocp` 512 GiB/stack，`m5=gaps`、`quantum_s=0.05 s`），主对比在 **`0.5×` 到达率（1.52 req/s，保证 `N = 2 / 4 / 8` 均处于饱和拐点以下）**进行（对话哈希对仅共享通用 512-token 系统提示的 `prefix_id=0` 单轮请求独立分配对话键；另附朴素前缀根哈希与共享 1,536 GB/s 菊花链诊断）：
+
+| 场景（0.5× 拐点以下，`X=1e6` / `1e5`） | `N` | 放置策略 | 均值批 `B` | TPOT P50 / P90 / P99 (ms) | stack 负载不均 均值 / P90 | 写干扰波及请求比例（有写量子 / 全时段） | 日均 P/E (`max/min`) |
+|---|---:|---|---:|---:|---:|---:|---:|
+| `X=1e6` | 2 | `striped` | 5.9 | **6.8 / 14.6 / 28.1** | **1.00 / 1.00** | **99%** / 49% | **172.6** (1.00) |
+| `X=1e6` | 2 | `per_request (least)` | 11.2 | 11.6 / 28.0 / 54.3 | 1.57 / 2.00 | 75% / 45% | 186.5 (1.12) |
+| `X=1e6` | 2 | `per_request (conv_hash)` | 11.1 | 10.9 / 28.7 / 52.5 | 1.53 / 2.00 | **70%** / 41% | 175.0 (1.04) |
+| `X=1e6` | 4 | `striped` | 3.1 | **4.3 / 7.8 / 13.0** | **1.00 / 1.00** | **98%** / 41% | **86.6** (1.00) |
+| `X=1e6` | 4 | `per_request (least)` | 6.7 | 8.7 / 18.4 / 27.3 | 2.88 / 4.00 | 65% / 40% | 99.8 (1.15) |
+| `X=1e6` | 4 | `per_request (conv_hash)` | 6.8 | 7.8 / 18.4 / 31.7 | 2.70 / 4.00 | **53%** / 31% | 87.9 (1.11) |
+| `X=1e6` | 8 | `striped` | 2.2 | **3.5 / 5.0 / 7.5** | **1.00 / 1.00** | **97%** / 32% | **43.5** (1.00) |
+| `X=1e6` | 8 | `per_request (least)` | 5.7 | 7.5 / 15.9 / 23.3 | 5.46 / 8.00 | 58% / 36% | 51.1 (1.48) |
+| `X=1e6` | 8 | `per_request (conv_hash)` | 5.5 | 7.0 / 16.3 / 26.4 | 5.06 / 8.00 | **44%** / 26% | 44.0 (1.41) |
+| `X=1e5` | 4 | `striped` | 3.2 | **4.4 / 7.8 / 13.5** | **1.00 / 1.00** | **98%** / 42% | **132.5** (1.00) |
+| `X=1e5` | 4 | `per_request (least)` | 6.8 | 8.8 / 18.0 / 36.2 | 2.84 / 4.00 | 65% / 40% | 152.4 (1.19) |
+| `X=1e5` | 4 | `per_request (conv_hash)` | 7.1 | 8.0 / 19.4 / 34.9 | 2.68 / 4.00 | **52%** / 32% | 143.4 (1.26) |
+| `X=1e5` | 8 | `striped` | 2.2 | **3.5 / 5.1 / 7.7** | **1.00 / 1.00** | **97%** / 33% | **62.9** (1.00) |
+| `X=1e5` | 8 | `per_request (least)` | 5.9 | 7.7 / 16.4 / 28.6 | 5.44 / 8.00 | 57% / 36% | 76.5 (1.59) |
+| `X=1e5` | 8 | `per_request (conv_hash)` | 5.7 | 7.0 / 16.3 / 30.4 | 5.04 / 8.00 | **44%** / 27% | 71.6 (1.69) |
+| 诊断：`X=1e6` | 4 | `naive_prefix0_hash` | 10.4 | 9.1 / 24.2 / 59.4 | 2.88 / 4.00 | 61% / 37% | 85.5 (**5.37**) |
+| 诊断：`X=1e6` | 8 | `striped (shared=1536G)` | 8.3 | 8.1 / 20.6 / 39.2 | 1.00 / 1.00 | 99% / 16% | 43.4 (1.00) |
+
+- **核心结论**：
+  1. **读带宽扩展与尾延迟**：`striped` 消除 stack 间负载不均（`1.00`），TPOT P90 随 `N = 2 → 8` 从 `14.6 → 5.0 ms` 持续下降；`per_request` 下长 prompt 单请求落在单个 stack 成为同步 decode 步的木桶短板（`N = 8` 负载不均均值 `5.06–5.46`、P90 `8.00`），TPOT P90 停滞在 `15.9–16.3 ms`（慢 `3.2×`）。
+  2. **写读干扰波及面**：有写/擦除活动的 50 ms 量子内，`striped` 波及 `97%–99%` 在跑请求，而 `per_request` 随 `N` 增至 8 降至 `44%–58%`（隔离了未发生写入的 stack 上的请求）。
+  3. **前缀复用与磨损均衡**：`striped` 天然实现跨 stack 前缀共享与 `1.00` 完美磨损均衡；`per_request (least_loaded)` 破坏前缀共享导致 P/E 升高 `+8%～+22%`；`per_request (conv_hash)` 保留了多轮对话前缀复用（`X=1e6` 仅高 `+1%`），但若直接按通用系统提示 `prefix_id=0` 哈希，48.7% 单轮流量将涌入同一 stack 使磨损不均飙升至 `5.37×`。
+  4. **共享链路上限**：`N = 8` 若共用单条 `1,536 GB/s` 菊花链链路，即便 `0.5×` 负载下 TPOT P90 也会从 `5.0 ms` 恶化至 `20.6 ms`（`1.0×` 负载下直接饱和），验证了多 stack 必须配备独立高带宽链路才能兑现读吞吐扩展。
+
 ## 规范一致性审查（OCP HBF v0.7.0）
 
 第 1 阶段之后，由两个子代理先后对照 OCP HBF 规范 v0.7.0 审查并互相核实，关键数字另行复算。页码取自规范 PDF 页脚。结论：独立 plane 的结果都有效；页在 plane 内的偏移不符合规范，影响所有 lockstep 和条带布局的结论；另有两项配置能力缺失和若干文档措辞问题。
