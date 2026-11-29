@@ -28,7 +28,7 @@
 | J | 文档里的过时分支和状态 | `7d60224`、`c342171` |
 | 第三轮 | G2：`build_timeline` 改写成类；G12、G13：lifetime 模拟器的初始化和准入；E5：`evaluate()` 的线性层时间；I6：`cli.configure` | `d2fa7ed`、`d5720db`、`f798a76`、`0e6d7eb`、`eaba56f` |
 
-- **结果：** 共改 54 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2、F3 三项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 55 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2、F3 三项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 151 行（+1129、−1280）。G2 把闭包改写成类，多了很多 `self.`，所以净减少的行数比前两轮之后少；但最长的函数从 786 行降到 318 行（`evaluate()`），超过 100 行的函数从 20 个降到 18 个，`build_timeline`、`Simulator.__init__`、`_admit`、`evaluate()`、`cli.configure` 都明显变短。`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -125,7 +125,7 @@
 
 ### I. 报错信息及其他
 
-用 51 组边界参数（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3–I7 是顺手做的小精简。
+用 51 组边界参数，第四轮又加了约 40 组（配置文件、`--set`、sweep 网格、各种 JSON 和长度分布写法）（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3–I7 是顺手做的小精简。
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
@@ -139,6 +139,7 @@
 | I8 | `frontend/trace/requests.py` 的 `import_mooncake_jsonl`（139 行，第四轮） | 按 `hash_ids` 给请求分前缀组和会话的约 35 行夹在读文件和组装记录之间 | 原样抽成纯函数 `_mooncake_prefix_keys`（输入每个请求的 `hash_ids`，输出前缀组键和会话键） | 已改（第四轮） |
 | I9 | `frontend/trace/requests.py` 的 `read_requests_csv`（`--requests-csv`，第四轮） | 表头校验时把列名去掉首尾空格，但读每一行时用的是原始列名。表头写成 `arrival_s, prompt_tokens, output_tokens` 时校验能过，每一行却都以 “Invalid request trace CSV row” 被拒绝，报错让人摸不着头脑 | 读行时也按去空格的列名取值。只让原来报错的输入能用，原来能读的文件结果不变；加回归测试 `test_request_csv_header_with_spaces`（在旧代码上失败） | 已改（第四轮） |
 | I10 | `models.py` 的 `_load`（`--model`、`--gpu` 的 JSON）和 `frontend/kv/tensors.py` 的 `parse_tensors`（`--tensors`，第四轮） | 检查了多余字段，却不检查缺少的必填字段，直接 `cls(**value)`：缺字段时抛出 Python 的 `TypeError`（“`__init__() missing ...`”）。`hbf run` 会捕获它，`hbf lifetime` 不捕获，于是 `--model '{"name":"m"}'` 直接打出异常堆栈；`--tensors` 写错字段名也是 `TypeError` | 在 `util.py` 加 `check_fields`，三处共用：多余和缺少的字段都报 `ValueError` 并列出字段名。合法输入不受影响 | 已改（第四轮） |
+| I11 | `lifetime/sim/options.py` 的 `SimOptions` 校验（第四轮） | `--hours`、`--rd-threshold`、`--rd-hot`、`--quantum-s`、`--report-s` 非正或 `share` 越界时，都只报同一句 “x, hot, hours, quantum and report interval must be positive and share in (0, 1]”，不说是哪个 | 保留这句作前缀，后面列出不合法的参数、对应的命令行选项和取值，如 “hours (--hours) = -1.0” | 已改（第四轮） |
 
 ### L. 测试代码
 

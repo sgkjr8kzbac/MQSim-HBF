@@ -133,8 +133,14 @@ class SimOptions:
             raise ValueError("prefix_block_tokens must be an integer in [16, 512]")
         if self.m5 == "suspend" and self.suspend_ns is None:
             raise ValueError("m5 suspend needs suspend_ns")
-        if min(self.x, self.hot, self.hours, self.quantum_s, self.report_s) <= 0 or not 0 < self.share <= 1:
-            raise ValueError("x, hot, hours, quantum and report interval must be positive and share in (0, 1]")
+        bad = [f"{name} = {value}" for name, value in (
+            ("x (--rd-threshold)", self.x), ("hot (--rd-hot)", self.hot), ("hours (--hours)", self.hours),
+            ("quantum_s (--quantum-s)", self.quantum_s), ("report_s (--report-s)", self.report_s)) if value <= 0]
+        if not 0 < self.share <= 1:
+            bad.append(f"share (--read-share) = {self.share}")
+        if bad:
+            raise ValueError("x, hot, hours, quantum and report interval must be positive and share in (0, 1]: "
+                             + ", ".join(bad))
         if self.warmup_h < 0 or self.warmup_h >= self.hours:
             raise ValueError("warmup_h (--warmup-h) must be non-negative and shorter than the simulated time")
         if self.retention_s < 0 or not 0 <= self.rd_slack < 1:
