@@ -54,7 +54,7 @@ def timing_report(cfg, step_rows, plane_groups=(1,), protocol=None):
     if cfg.dies != cfg.planes or cfg.planes > 1:
         per_die = cfg.planes
         if any(1 < group < per_die for group in plane_groups):
-            report.append("联动组小于一个 die 时的估算没有 MQSim 对照（MQSim 的 lockstep 规则对应整个 die）。")
+            report.append("联动组小于一个 die 时的估算仅提供分析结果。")
         if protocol is not None:
             report.append("协议约束（额度、链路）只按轮数拉长估算，没有 MQSim 对照（MQSim 没有 MOCS），"
                           "轮数只与 HBF-EventLab 的波次核对过。")
@@ -411,7 +411,7 @@ def build_run_parser(prog="python -m hbf run"):
     parser.add_argument("--prefill", action="store_true",
                         help="write every address of the layout (padding included) in order before the "
                              "reads, as the OCP spec requires (automatic for single-request multi-plane MQSim runs)")
-    parser.add_argument("--plane-rule", choices=("independent", "lockstep"),
+    parser.add_argument("--plane-rule", choices=("independent",),
                         help="T-PLANE multi-plane rule; without it MQSim keeps its upstream same-page rule")
     parser.add_argument("--planes", type=int,
                         help="planes per MQSim die (with --topology Cx1 this gives the real die/plane hierarchy)")

@@ -256,6 +256,8 @@ T8 原先只在默认的 64×16 上运行。现在对三种拓扑各跑三档，
 
 ### T-PLANE：真实 die/plane 层级
 
+> R12.0 已从 Python 配置移除 `lockstep` 读规则。涉及该规则的 MQSim 对照是历史结果，C++ 补丁与分析用的联动组估算仍保留。
+
 第 0 阶段用"一个 MQSim chip 当一个 plane"规避了 MQSim multi-plane 的问题。源码核对发现原版 multi-plane 有三处限制：
 
 | 问题 | 位置 | 后果 |

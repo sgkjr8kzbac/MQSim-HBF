@@ -48,12 +48,12 @@ def test_plane_rule_is_noop_without_multiplane(binary, evidence):
     batches = [Batch(0, 0, 0, 0, tuple(Request(p) for p in (0, 4, 8, 1, 2))),
                Batch(1, 0, 0, 1_000_000, tuple(Request(p) for p in (3, 5)))]
     runs = []
-    for rule in (None, "independent", "lockstep"):
+    for rule in (None, "independent"):
         cfg = load("16x64", channels=1, chips=4, aggregate_gb_s=64, plane_rule=rule)
         path = evidence / f"t-plane-noop-{rule}"
         simulate(cfg, batches, path, binary)
         runs.append(sorted(completions(path / "completions.csv"), key=lambda c: (c.arrival_ns, c.start_lba)))
-    assert runs[0] == runs[1] == runs[2]
+    assert runs[0] == runs[1]
 
 
 @pytest.fixture(scope="module")
@@ -61,7 +61,7 @@ def hierarchy_runs(binary, evidence):
     """16 dies x 64 planes, 5% of the pages of 8 heads, after a full prefill."""
     shape = Shape(1, 8, 128, 8192)
     runs = {}
-    for rule in ("independent", "lockstep", None):
+    for rule in ("independent", None):
         cfg = load("16x64", chips=1, planes=64, blocks_per_plane=64, plane_rule=rule)
         path = evidence / f"t-plane-hierarchy-{rule}"
         _, layers, _, stats = pipeline(cfg, shape, "layer_contiguous", path, binary, mode="uniform_pages",
@@ -73,7 +73,7 @@ def hierarchy_runs(binary, evidence):
 
 
 def test_hierarchy_commands_follow_rounds(hierarchy_runs):
-    for rule, group in (("independent", 1), ("lockstep", 64)):
+    for rule, group in (("independent", 1), (None, 64)):
         cfg, path, layers, stats, analysis = hierarchy_runs[rule]
         layout = LAYOUTS["layer_contiguous"](cfg, Shape(1, 8, 128, 8192))
         batches = schedule_run(cfg, layout, read_access(path / "access.csv"), prefill=True)
@@ -84,19 +84,17 @@ def test_hierarchy_commands_follow_rounds(hierarchy_runs):
         assert rounds <= commands <= rounds + dies, (rule, rounds, commands, dies)
         # Prefill programs one multi-plane command per die and offset.
         assert stats["Issued_Flash_Multiplane_Program_CMD"] > 0
-    independent, lockstep = hierarchy_runs["independent"], hierarchy_runs["lockstep"]
+    independent = hierarchy_runs["independent"]
     assert int(independent[4][0]["rounds"]) < int(independent[4][1]["rounds"])
     read_ns = {rule: next(row["mqsim_ns"] for row in run[2] if row["step"] == 0)
                for rule, run in hierarchy_runs.items()}
-    assert read_ns["independent"] < read_ns["lockstep"]
-    # Upstream compares page indices only; after a prefill each plane fills block 0 first,
-    # so it behaves like lockstep here.
-    assert read_ns[None] == read_ns["lockstep"]
+    assert read_ns["independent"] < read_ns[None]
 
 
 @pytest.mark.parametrize("overrides, message", [
     ({"planes": 65}, "at most 64"),
     ({"plane_rule": "free"}, "plane_rule"),
+    ({"plane_rule": "lockstep"}, "plane_rule"),
     ({"dbsy_ns": 0}, "t_DBSY"),
     ({"read_plane_ns": 10}, "per-plane read command step"),
     ({"coalesce_ns": 0}, "coalescing window"),
@@ -116,17 +114,16 @@ READ_COMMANDS = {"48", "50"}  # CMD_READ_PAGE, CMD_READ_PAGE_MULTIPLANE
     ("vllm_interleaved", Shape(3, 5, 128, 1000), "uniform_pages"),
     ("striped_contiguous", Shape(2, 3, 128, 1000), "sink_recent"),
 ])
-@pytest.mark.parametrize("rule, group", [("independent", 1), ("lockstep", 8)])
 @pytest.mark.parametrize("coalesce", [None, 1000])
-def test_mqsim_follows_static_placement(binary, evidence, layout_name, shape, mode, rule, group, coalesce):
+def test_mqsim_follows_static_placement(binary, evidence, layout_name, shape, mode, coalesce):
     """After the whole-span prefill MQSim places pages where the OCP spec puts them.
 
     Per layer and die, MQSim then issues the rounds of the static analysis plus at most one lone
     first page; with the T-CMD coalescing window the counts are equal.
     """
-    cfg = load("2x1", planes=8, blocks_per_plane=16, plane_rule=rule, aggregate_gb_s=128,
+    cfg = load("2x1", planes=8, blocks_per_plane=16, plane_rule="independent", aggregate_gb_s=128,
                coalesce_ns=coalesce)
-    path = evidence / f"t-plane-align-{layout_name}-{shape.context}-{rule}-{coalesce}"
+    path = evidence / f"t-plane-align-{layout_name}-{shape.context}-{coalesce}"
     pipeline(cfg, shape, layout_name, path, binary, mode=mode, physical=True, prefill_layout=True,
              generation={"fraction": .3, "seed": 5, "count": 4})
     layout = LAYOUTS[layout_name](cfg, shape)
@@ -148,7 +145,7 @@ def test_mqsim_follows_static_placement(binary, evidence, layout_name, shape, mo
         for req in batch.requests:
             if req.op == "R":
                 die, plane, offset = locate(cfg, req.lpa)
-                needed[die, plane // group].add(offset)
+                needed[die, plane].add(offset)
         rounds = defaultdict(int)
         for (die, _), values in needed.items():
             rounds[die] = max(rounds[die], len(values))
@@ -213,14 +210,14 @@ def test_cache_read_keeps_rounds(binary, evidence):
     shape = Shape(2, 8, 128, 8192)
     counts = {}
     for cache in (False, True):
-        cfg = load("16x1", planes=64, blocks_per_plane=64, plane_rule="lockstep", read_plane_ns=10,
+        cfg = load("16x1", planes=64, blocks_per_plane=64, plane_rule="independent", read_plane_ns=10,
                    coalesce_ns=1000, cache_read=cache)
         path = evidence / f"t-cache-rounds-{cache}"
         _, layers, _, stats = pipeline(cfg, shape, "layer_contiguous", path, binary, mode="uniform_pages",
                                        generation={"fraction": .1, "seed": 3}, prefill_layout=True)
         batches = schedule_run(cfg, LAYOUTS["layer_contiguous"](cfg, shape), read_access(path / "access.csv"),
                                prefill=True)
-        rounds = sum(die_rounds(cfg, [r for r in b.requests if r.op == "R"], 64)[0]
+        rounds = sum(die_rounds(cfg, [r for r in b.requests if r.op == "R"], 1)[0]
                      for b in batches if any(r.op == "R" for r in b.requests))
         counts[cache] = (stats["Issued_Flash_Read_CMD"] + stats["Issued_Flash_Multiplane_Read_CMD"], rounds,
                          sum(row["mqsim_ns"] for row in layers if row["step"] == 0))
@@ -274,7 +271,7 @@ def test_cache_read_random_mixed_workloads(binary, evidence, seed):
     import random
     rng = random.Random(seed)
     topology, extra = [("1x4", {}), ("1x2", {"dies": 2, "planes": 4, "plane_rule": "independent"}),
-                       ("2x2", {"planes": 16, "plane_rule": "lockstep", "read_plane_ns": 10, "coalesce_ns": 300}),
+                       ("2x2", {"planes": 16, "plane_rule": "independent", "read_plane_ns": 10, "coalesce_ns": 300}),
                        ("1x4", {"dies": 2, "planes": 8, "plane_rule": "independent", "coalesce_ns": 200}),
                        ("1x1", {"dies": 4, "planes": 2, "plane_rule": "independent"})][seed % 5]
     batches, time = [], 0

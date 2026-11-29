@@ -79,8 +79,8 @@ def test_chip_as_plane_has_no_estimate():
     assert row["est_ns"] is None and step["est_ns"] is None and row["bound_ns"] == 8 * 4096
 
 
-def test_lockstep_group_estimate_counts_offsets():
-    cfg = load("4x1", planes=16, plane_rule="lockstep", **HBF_COMMANDS)
+def test_plane_group_estimate_counts_offsets():
+    cfg = load("4x1", planes=16, plane_rule="independent", **HBF_COMMANDS)
     (one, wide), _ = rows(cfg, Shape(1, 1, 128, 8192), "distinct_units", groups=(1, 16), count=4)
     # CWDP puts units 0-3 on the four channels: one page and one round per channel either way.
     assert one["rounds"] == wide["rounds"] == 1 and one["est_ns"] == wide["est_ns"] == 1 + 4406 + 16 + 1
