@@ -25,9 +25,11 @@
 | 第二轮补充 | B8、B9：kvspec 与核心重复的窗口换算和区间反查 | `3c47034`、`06051d3` |
 | N | G7、G8、G9：`--prefill` 不再白建批次、整页 chunk 辅助函数、`_emit_key` 拼接 | `9cff4ae`、`4521897`、`8a63e9a` |
 | 第二轮补充 | B10、B11：重复的 UCIe 带宽表和 `BURST_BYTES` | `1bce82a`、`3a5a3e6` |
+| J | 文档里的过时分支和状态 | `7d60224`、`c342171` |
+| 第三轮 | G2：`build_timeline` 改写成类；G12、G13：lifetime 模拟器的初始化和准入；E5：`evaluate()` 的线性层时间；I6：`cli.configure` | `d2fa7ed`、`d5720db`、`f798a76`、`0e6d7eb`、`eaba56f` |
 
 - **结果：** 共改 49 项（含 J1、J2 两处文档）；G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
-- **代码量：** `hbf/` 净减少 227 行（+408、−635；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
+- **代码量：** `hbf/` 净减少 151 行（+1129、−1280）。G2 把闭包改写成类，多了很多 `self.`，所以净减少的行数比前两轮之后少；但最长的函数从 786 行降到 318 行（`evaluate()`），超过 100 行的函数从 20 个降到 18 个，`build_timeline`、`Simulator.__init__`、`_admit`、`evaluate()`、`cli.configure` 都明显变短。`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
 
@@ -189,6 +191,7 @@
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。
 - **到 G9 为止（`8a63e9a`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
-- **最终提交（`3a5a3e6`，含全部代码改动）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。
+- **G2（`d2fa7ed`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
+- **第二轮结束时（`3a5a3e6`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。
 - **B11：** 21 组运行（含 `--read-burst` 等协议参数）、6 组 TPOT 时钟运行逐字节相同。
 - **不涉及 MQSim 的 13 个测试文件**（system、sweep、batch、kvspec、selection、formats、imports、core_without_ext、packaging、engine、endurance、timing、interference）：387 passed。
