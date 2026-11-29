@@ -268,3 +268,12 @@ def test_lifetime_cli_requests_csv_dense_sparse_and_toml(tmp_path):
     out_toml = tmp_path / "run_toml"
     lifetime_main([str(toml_path), "--output", str(out_toml)])
     assert (out_toml / "endurance_summary.csv").is_file()
+
+
+def test_request_csv_header_with_spaces(tmp_path):
+    """The header check strips column names, so rows must be read by stripped names too."""
+    plain = tmp_path / "plain.csv"
+    spaced = tmp_path / "spaced.csv"
+    plain.write_text("arrival_s,prompt_tokens,output_tokens,prefix_id\n0.0,100,10,3\n0.5,200,20,\n")
+    spaced.write_text("arrival_s, prompt_tokens, output_tokens, prefix_id\n0.0, 100, 10, 3\n0.5, 200, 20, \n")
+    assert read_requests_csv(spaced) == read_requests_csv(plain)
