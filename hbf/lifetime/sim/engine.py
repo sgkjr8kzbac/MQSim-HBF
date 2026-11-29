@@ -141,23 +141,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.vllm_stranded = 0.0
         self.vllm_dirty = False
         if o.policy == "vllm_pool":
-            if hasattr(self.geo, "is_uniform") and not self.geo.is_uniform:
-                raise ValueError("vllm_pool requires uniform layers (not heterogeneous --kv-spec)")
-            bt = o.block_tokens or math.lcm(*self.geo.tpp)
-            if any(bt % tpp for tpp in self.geo.tpp):
-                raise ValueError("vllm_pool block_tokens must be a multiple of every HBF tensor's tokens per page")
-            self.block_tokens = bt
-            windows = {spec.window for spec in self.geo.hbf}
-            if len(windows) == 1:
-                win = next(iter(windows))
-                if win is not None and win[0] in (None, 0) and win[1] is not None and win[1] < 0:
-                    self._vllm_residual = -win[1]
-            per_id = self.geo.heads * sum(bt // tpp for tpp in self.geo.tpp)
-            pool_pages = self.S * self.P // self.geo.layers
-            n_ids = pool_pages // per_id
-            if n_ids < 1:
-                raise ValueError("vllm_pool capacity too small for even one block id")
-            self.vllm = VllmTracker(n_ids, per_id, d.pages_per_block, d.banks, o.free_order, o.vllm_reuse)
+            self._init_vllm_pool()
         # clocks and counters
         self.t = 0.0
         self.page_cache = {}
@@ -197,51 +181,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         part_segs = S // self.parts
         self.part_segs = part_segs
         if o.weights != "hbm":
-            if self.model is None:
-                raise ValueError(
-                    f"weights={o.weights!r} requires a model (pass model=... or a Clock with .model)"
-                )
-            self.weight_split = resolve_weight_split(
-                self.model, o.weights,
-                weight_hbf_frac=o.weight_hbf_frac,
-                weight_hbf_layers=o.weight_hbf_layers,
-            )
-            sim_w_bytes = self.weight_split.total_hbf_bytes * (self.n_stacks / o.stacks)
-            sim_w_pages = float(math.ceil(sim_w_bytes / d.page_bytes)) if sim_w_bytes > 0 else 0.0
-            part_w_pages = sim_w_pages / self.parts if self.parts else 0.0
-            w_segs_per_part = math.ceil(part_w_pages / self.P - 1e-9) if part_w_pages > EPS else 0
-            if part_segs - w_segs_per_part < 2:
-                raise CapacityError(
-                    f"Resident HBF weights ({sim_w_bytes / 1e9:.2f} GB, {w_segs_per_part} segments/partition) "
-                    f"leave only {part_segs - w_segs_per_part} KV segments per partition (need >= 2); "
-                    f"raise --capacity-gib or --stacks"
-                )
-            entries = []
-            for p in range(self.parts):
-                we = self._new_entry(WEIGHT, p, 0)
-                self.e_state[we] = ACTIVE
-                self.e_readers[we] = 1.0
-                rem = part_w_pages
-                while rem > EPS:
-                    s = self._take(p)
-                    if s < 0:
-                        raise CapacityError(f"Insufficient segments in partition {p} for resident weights")
-                    k = min(rem, float(self.P))
-                    self.is_weight_seg[s] = True
-                    self.state[s] = FULL
-                    self.fill[s] = k
-                    self.live[s] = k
-                    self.part_live[p] += k
-                    self.e_pages[we] += k
-                    self._row(we, s, k)
-                    rem -= k
-                entries.append(we)
-            self.weight_entries = tuple(entries)
-            self.weight_entry_idx = np.array(entries, dtype=np.int64)
-            self.weight_segs_count = w_segs_per_part * self.parts
-            self.weight_pages_total = sim_w_pages
-            self.free_min = int(self.free_count.sum())
-            self.peak_live_pages = float(self.live.sum())
+            self._place_resident_weights(part_segs)
         kv_part_segs = part_segs - (self.weight_segs_count // self.parts if self.weight_segs_count else 0)
         self.low_wm = o.low_watermark or min(2 + math.ceil(max_req_p / self.P - 1e-9),
                                              max(1, kv_part_segs // 2))
@@ -253,7 +193,76 @@ class Simulator(_StorageMixin, _OpsMixin):
             self.peak_live_pages = 0.0
         self.wall_s = 0.0
 
-    # ---- helpers ---------------------------------------------------------------------------
+    # ---- setup -----------------------------------------------------------------------------
+    def _init_vllm_pool(self):
+        """vLLM free-list tracker for ``policy="vllm_pool"``: block size, residual window and block ids."""
+        o, d = self.opt, self.dev
+        if hasattr(self.geo, "is_uniform") and not self.geo.is_uniform:
+            raise ValueError("vllm_pool requires uniform layers (not heterogeneous --kv-spec)")
+        bt = o.block_tokens or math.lcm(*self.geo.tpp)
+        if any(bt % tpp for tpp in self.geo.tpp):
+            raise ValueError("vllm_pool block_tokens must be a multiple of every HBF tensor's tokens per page")
+        self.block_tokens = bt
+        windows = {spec.window for spec in self.geo.hbf}
+        if len(windows) == 1:
+            win = next(iter(windows))
+            if win is not None and win[0] in (None, 0) and win[1] is not None and win[1] < 0:
+                self._vllm_residual = -win[1]
+        per_id = self.geo.heads * sum(bt // tpp for tpp in self.geo.tpp)
+        pool_pages = self.S * self.P // self.geo.layers
+        n_ids = pool_pages // per_id
+        if n_ids < 1:
+            raise ValueError("vllm_pool capacity too small for even one block id")
+        self.vllm = VllmTracker(n_ids, per_id, d.pages_per_block, d.banks, o.free_order, o.vllm_reuse)
+
+    def _place_resident_weights(self, part_segs):
+        """Resolve the HBF weight split and fill each partition's first segments with resident weights."""
+        o, d = self.opt, self.dev
+        if self.model is None:
+            raise ValueError(
+                f"weights={o.weights!r} requires a model (pass model=... or a Clock with .model)"
+            )
+        self.weight_split = resolve_weight_split(
+            self.model, o.weights,
+            weight_hbf_frac=o.weight_hbf_frac,
+            weight_hbf_layers=o.weight_hbf_layers,
+        )
+        sim_w_bytes = self.weight_split.total_hbf_bytes * (self.n_stacks / o.stacks)
+        sim_w_pages = float(math.ceil(sim_w_bytes / d.page_bytes)) if sim_w_bytes > 0 else 0.0
+        part_w_pages = sim_w_pages / self.parts if self.parts else 0.0
+        w_segs_per_part = math.ceil(part_w_pages / self.P - 1e-9) if part_w_pages > EPS else 0
+        if part_segs - w_segs_per_part < 2:
+            raise CapacityError(
+                f"Resident HBF weights ({sim_w_bytes / 1e9:.2f} GB, {w_segs_per_part} segments/partition) "
+                f"leave only {part_segs - w_segs_per_part} KV segments per partition (need >= 2); "
+                f"raise --capacity-gib or --stacks"
+            )
+        entries = []
+        for p in range(self.parts):
+            we = self._new_entry(WEIGHT, p, 0)
+            self.e_state[we] = ACTIVE
+            self.e_readers[we] = 1.0
+            rem = part_w_pages
+            while rem > EPS:
+                s = self._take(p)
+                if s < 0:
+                    raise CapacityError(f"Insufficient segments in partition {p} for resident weights")
+                k = min(rem, float(self.P))
+                self.is_weight_seg[s] = True
+                self.state[s] = FULL
+                self.fill[s] = k
+                self.live[s] = k
+                self.part_live[p] += k
+                self.e_pages[we] += k
+                self._row(we, s, k)
+                rem -= k
+            entries.append(we)
+        self.weight_entries = tuple(entries)
+        self.weight_entry_idx = np.array(entries, dtype=np.int64)
+        self.weight_segs_count = w_segs_per_part * self.parts
+        self.weight_pages_total = sim_w_pages
+        self.free_min = int(self.free_count.sum())
+        self.peak_live_pages = float(self.live.sum())
 
     # ---- one quantum ---------------------------------------------------------------------------
     def _next_retention(self):

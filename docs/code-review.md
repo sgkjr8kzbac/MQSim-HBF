@@ -25,9 +25,11 @@
 | 第二轮补充 | B8、B9：kvspec 与核心重复的窗口换算和区间反查 | `3c47034`、`06051d3` |
 | N | G7、G8、G9：`--prefill` 不再白建批次、整页 chunk 辅助函数、`_emit_key` 拼接 | `9cff4ae`、`4521897`、`8a63e9a` |
 | 第二轮补充 | B10、B11：重复的 UCIe 带宽表和 `BURST_BYTES` | `1bce82a`、`3a5a3e6` |
+| J | 文档里的过时分支和状态 | `7d60224`、`c342171` |
+| 第三轮 | G2：`build_timeline` 改写成类；G12、G13：lifetime 模拟器的初始化和准入；E5：`evaluate()` 的线性层时间；I6：`cli.configure` | `d2fa7ed`、`d5720db`、`f798a76`、`0e6d7eb`、`eaba56f` |
 
-- **结果：** 共改 44 项（含 J1、J2 两处文档）；G2、G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
-- **代码量：** `hbf/` 净减少 227 行（+408、−635；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
+- **结果：** 共改 49 项（含 J1、J2 两处文档）；G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **代码量：** `hbf/` 净减少 151 行（+1129、−1280）。G2 把闭包改写成类，多了很多 `self.`，所以净减少的行数比前两轮之后少；但最长的函数从 786 行降到 318 行（`evaluate()`），超过 100 行的函数从 20 个降到 18 个，`build_timeline`、`Simulator.__init__`、`_admit`、`evaluate()`、`cli.configure` 都明显变短。`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
 
@@ -86,17 +88,20 @@
 | E2 | 每层权重读时间、LM head 权重读时间两处 | `_weight_hbf_time_ns` 的 9 个参数逐个重复写了两遍，另有 7 个只为这两处调用准备的局部变量 | 用一个 `functools.partial` 绑定公共参数 | 已改（E 批） |
 | E3 | 每层权重读时间 | 没有 HBF 权重时连写四个 `append(0.0)`，有时再写四个 `append` | 先把读时间和前半占比设为 0，只写一次 `append` | 已改（E 批） |
 | E4 | LM head 权重读时间 | 两个分支末尾重复给 `w_lm_by_kind` 赋同样两项 | 分支只算 `lm_est`、`lm_bound`，之后统一赋值 | 已改（E 批） |
+| E5 | `evaluate()` 里线性层时间的两段（第三轮） | 全 HBM 时各层线性层和 LM head 的时间（AIC 查表或 roofline，约 30 行），以及部分权重放 HBF 时只按 HBM 字节算的线性层时间（约 35 行），夹在 372 行的 `evaluate()` 中间 | 原样搬成 `_hbm_linear_ns`、`_hbf_split_linear_ns` 两个函数，回退记录通过回调传入；`evaluate()` 缩短到约 300 行 | 已改（第三轮） |
 
 ### G. 其他模块
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
 | G1 | `ext/system/aic.py` 的 `query_context_attention_ms`、`query_generation_attention_ms` | “按 lane 顺序找第一个有该键的网格”的循环写了两遍 | 抽成 `_first_lane_grid` | 已改（E 批） |
-| G2 | `verify/timeline.py` 的 `build_timeline` | 一个函数 786 行，靠几十个嵌套闭包共享状态，相当于一个页级模拟器，难读、难测 | 建议改写成类（像 `lifetime/sim` 的 `Simulator` 那样拆成方法）。改动近 800 行，只有 R6、R7、R12 的校验测试用它，本分支不改 | 未改，记录 |
+| G2 | `verify/timeline.py` 的 `build_timeline` | 一个函数 786 行，靠几十个嵌套闭包共享状态（含 8 个 `nonlocal` 计数器），相当于一个页级模拟器，难读、难测 | 改写成 `_Timeline` 类：共享状态成为属性，21 个嵌套函数成为方法，主循环拆成 `_step` 和 `run`；`build_timeline` 保留原签名，只构造对象并调用 `run()`。最长的方法现在是 99 行的 `__init__`（主要是参数检查和状态初始化），其余都在 75 行以内 | 已改（第三轮） |
 | G6 | `frontend/weights.py` 的 `attach_weights` | 性能：每个 (step, 层) 都重新生成该层权重的 LPA 数组，多 stack 时还要再切出 stack 0 的部分；每个 step 读的是同样的页。70B、`--weights hbf --stacks 4`、4 个 step 的运行里这部分约占 18%（剖析值） | 按层缓存。这组运行从 17.5 s 降到 16.3 s，step 越多省得越多。空 chunk 时多个 step 会共用同一个数组，现有代码里 LM head 的数组本来就这样共用，且查过没有原地修改 `lpa` 的代码 | 已改（M 批） |
 | G7 | `frontend/addrtrace.py` 的 `iter_trace`（`--prefill`） | 调用 `prefill_batches` 只为了它开头的基址对齐检查，却为布局的每一页建一个 `Request` 对象，随即 `del` 掉 | 把对齐检查抽成 `pages.check_prefill_base`，`iter_trace` 只调它。8B、32K、`--prefill` 的运行从 7.6 s 降到 6.7 s，所有输出逐字节相同；布局越大省得越多 | 已改（N 批） |
 | G8 | `frontend/addrtrace.py`（2 处）、`frontend/weights.py`（3 处）、`verify/timeline.py`（1 处） | “整页记录”的 `LayerChunk`（有效字节和突发字节都是一页、每条一个突发段）手写了 6 遍，每遍 9 个数组字段 | 加 `addrtrace.page_chunk`，6 处共用 | 已改（N 批） |
 | G9 | `frontend/addrtrace.py` 的 `_emit_key` | “只有一段就直接用，否则拼接”的同一行写了 7 遍（七个数组字段） | 合成一个生成式 | 已改（N 批） |
+| G12 | `lifetime/sim/engine.py` 的 `Simulator.__init__`（214 行） | 大部分是逐个初始化状态数组，长但直白；其中 vLLM 空闲链表的初始化（约 18 行）和常驻权重放进各分区首段（约 50 行）两块自成一体，夹在中间不好读 | 抽成 `_init_vllm_pool`、`_place_resident_weights` 两个方法，调用位置不变 | 已改（第三轮） |
+| G13 | `lifetime/sim/ops.py` 的 `_admit`（166 行） | “按块前缀”和普通两条准入路径各写一遍：预留空间（加保护、`_space`、`_vllm_ensure`、try/finally）约 7 行，占用请求槽并计时 prefill 约 10 行 | 抽成 `_reserve`、`_occupy_slot` 两个方法，两条路径共用 | 已改（第三轮） |
 | G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 | G10 | `lifetime/interference.py` 的 `hbf_gaps`（prefetch 分支）与 `ext/system/evaluate.py` 的 `timeline`（prefetch 分支） | 同一个读/算重叠的递推（`r_end`、`c_end`）写了两遍，一个输出各层 HBF 空闲间隙，一个输出等待时间 | 两边初值类型不同（`0` 与 `0.0`），合并时稍不注意就会改变 CSV 里数字的写法，收益只有十来行，不改 | 不改 |
 | G11 | `lifetime/interference.py` 的 `_infer_geometry` | 由 MQSim 参数推算 die 数和每 die bank 数的规则与 `backends/rounds/analysis.py` 的 `plane_geometry` 相同 | 这里的输入是运行目录里 `parameters.json` 的字典而不是 `Config`，共用要多一层转换，不改 | 不改 |
@@ -118,7 +123,7 @@
 
 ### I. 报错信息及其他
 
-用 51 组边界参数（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3–I5 是顺手做的小精简。
+用 51 组边界参数（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3–I6 是顺手做的小精简。
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
@@ -127,6 +132,7 @@
 | I3 | `lifetime/cli.py` 的 `configure` | 设备参数的命令行标记列表和 `load_device_cfg` 的覆盖字典，从同一对参数（`--read-ns`、`--aggregate-gb-s`）各建了一遍 | 先建覆盖字典，标记列表由它生成；`config.json` 的 `device_flags` 不变 | 已改（I 批） |
 | I4 | `run.py` 的 `resolved_run_config` | `isinstance(requests, BatchSpec)` 的三元表达式写了 10 次，`(generation or {})` 写了 4 次，`heads`、`batch` 是两层嵌套的三元表达式 | 先判定一次是请求放置还是 `--batch` 模拟，heads、batch 用一个 if 链求出，放置字段用一个小函数取默认值 | 已改（I 批） |
 | I5 | `cli.py` 的 `pipeline` | `fmt = kv_format` 只是改名，`weights != "hbm"` 判断写了两次（另一次存成 `has_weights`） | 直接用 `kv_format`；`has_weights` 提前定义、两处共用 | 已改（I 批之后） |
+| I6 | `cli.py` 的 `configure`（168 行，第三轮） | KV 格式解析（含 MLA 必须走扩展、没有扩展时按 GQA 比例解析）和 `--query-groups` 解析两段自成一体，夹在中间 | 抽成 `_resolve_kv_format`、`_resolve_query_groups`；报错信息不变 | 已改（第三轮） |
 
 ### L. 测试代码
 
@@ -178,10 +184,16 @@
 - **M 批（G6）：** 上面那组 70B 运行改前、改后所有输出文件逐字节相同（`addr.npz` 3.9 GB，用 `cmp` 比较）；21 组运行逐字节相同。
 - **N 批（G7、G8）：** 21 组运行逐字节相同；8B、32K 和 8B、8K 加 `--weights split` 的两组 `--prefill` 运行，所有输出与改前逐字节相同；直接调用 `build_timeline` 的 4 组配置（chat 工作负载 × packed、dedicated、replay 刷新、不对齐），生成的全部数组连同 dtype 与改前相同。
 - **B10：** 6 组 TPOT 时钟运行（其中一组 `--ucie-grade 1`）逐字节相同；576 组权重对照（含 `ucie_grade` 元数据）与改前相同。
+- **G2：** 52 组 `build_timeline` 配置改前、改后完全一致，比较的是元数据、chunk 数、全部数组（连同 dtype 和形状）的哈希，以及统计结果的完整 repr。配置是 4 种负载（closed chat、短会话 agentic、带前缀和保留期的 chat、Poisson chat）× 13 种选项：dedicated、replay 刷新、读干扰刷新、不对齐且不做磨损均衡、保留期刷新、colocated 和 disaggregated 两种 prefill 计时、前缀单独写入前沿、两种寿命分组、relocate 回收加 evict 刷新、全局前缀作用域加合并前缀读；`test_r6_lifetime`、`test_r7_requests`、`test_r12_placement` 全部通过。
+- **G12：** 6 组 lifetime 运行（`vllm_pool` 三组，其中一组走报错路径；`--weights split` 加 die 分区；`--weights hbf` 加两个 stack；`--weights hbf` 加 dedicated）和 6 组 TPOT 时钟运行，改前、改后逐字节相同；`test_endurance`、`test_engine`、`test_r14_weights` 通过。
+- **G13：** 7 组覆盖两条准入路径的 lifetime 运行（按块前缀：packed、vllm_pool、前缀单独写入前沿加权重拆分；普通路径：组前缀、agentic 会话、组前缀加 vllm_pool、两个 stack 加全局前缀）改前、改后逐字节相同，G12 的 6 组也仍然相同。
+- **E5：** 默认选项 144 组、权重 576 组、AIC 432 组（3 种 GPU × 8B/70B/Qwen3-32B × 8K/64K × 两组 batch/stacks × 全 HBM/权重全放 HBF/拆分一半 × cascade/replace × 两种 overlap，其中 288 组带回退记录）共 1152 组 `evaluate()` 结果与改前相同；21 组运行逐字节相同。
+- **I6：** 21 组运行逐字节相同；DeepSeek-V2-Lite（MLA）和 8B 加 `--format mla` 两组运行与改前逐字节相同；`--query-groups` 的三种非法输入报错信息不变。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。
 - **到 G9 为止（`8a63e9a`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
-- **最终提交（`3a5a3e6`，含全部代码改动）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。
+- **G2（`d2fa7ed`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
+- **第二轮结束时（`3a5a3e6`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。
 - **B11：** 21 组运行（含 `--read-burst` 等协议参数）、6 组 TPOT 时钟运行逐字节相同。
 - **不涉及 MQSim 的 13 个测试文件**（system、sweep、batch、kvspec、selection、formats、imports、core_without_ext、packaging、engine、endurance、timing、interference）：387 passed。

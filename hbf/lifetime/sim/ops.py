@@ -91,14 +91,9 @@ class _OpsMixin:
                 v_hi = self._vllm_tokens(end if self.writes_decode else start)
                 vllm_need += max(0, v_hi // bt - self._vllm_tokens(hit_tokens) // bt)
                 vllm_need += self._vllm_outstanding()
-            keep = list(hit_entries)
-            self.protected.update(keep)
-            try:
-                if not self._space(part, need, pre_need, bucket=req_bucket,
-                                   req_epoch=req_epoch, pre_bucket=pre_bucket) or not self._vllm_ensure(vllm_need):
-                    return False
-            finally:
-                self.protected.difference_update(keep)
+            if not self._reserve(part, need, pre_need, list(hit_entries), vllm_need,
+                                 bucket=req_bucket, req_epoch=req_epoch, pre_bucket=pre_bucket):
+                return False
             for be in hit_entries:
                 self._read_once(be)
                 self.e_state[be], self.e_ttl[be], self.e_last_used[be] = ACTIVE, math.inf, self.t
@@ -129,17 +124,8 @@ class _OpsMixin:
             self._vllm_write(e, have, start)
             if self.weight_entries and (start - hit_tokens) > 0:
                 self._read_weights_once()
-            slot = self.free_slots.pop()
-            self._time_prefill(slot, start - hit_tokens, hit_tokens + start, written_before)
-            self.sl_on[slot], self.sl_req[slot] = True, req
-            self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, -1, part
-            self.sl_prefix_blocks[slot] = hit_entries + new_entries
-            self.sl_prompt_pages[slot] = own
-            self.sl_ctx[slot], self.sl_end[slot], self.sl_gen[slot], self.sl_staged[slot] = start, end, 0, 0.0
-            self.sl_dead[slot] = 0.0
-            self.n_running += 1
-            self.n["admitted"] += 1
-            return True
+            return self._occupy_slot(req, e, -1, part, hit_entries + new_entries, own, start, end,
+                                     start - hit_tokens, hit_tokens + start, written_before)
 
         pre_key = prefix_key(req.prefix, st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
         pre = self.prefix_entry.get(pre_key, -1) if req.prefix >= 0 else -1
@@ -161,14 +147,9 @@ class _OpsMixin:
             v_hi = self._vllm_tokens(end if self.writes_decode else start)
             vllm_need += max(0, v_hi // bt - self._vllm_tokens(have) // bt)
             vllm_need += self._vllm_outstanding()
-        keep = [e for e in (sess, pre) if e >= 0]
-        self.protected.update(keep)  # a forced reclaim must not evict what this request reuses
-        try:
-            if not self._space(part, need, pre_need, bucket=req_bucket,
-                               req_epoch=req_epoch, pre_bucket=pre_bucket) or not self._vllm_ensure(vllm_need):
-                return False
-        finally:
-            self.protected.difference_update(keep)
+        if not self._reserve(part, need, pre_need, [e for e in (sess, pre) if e >= 0], vllm_need,
+                             bucket=req_bucket, req_epoch=req_epoch, pre_bucket=pre_bucket):
+            return False
         if req.prefix >= 0:
             if pre >= 0:
                 self._read_once(pre)
@@ -203,11 +184,28 @@ class _OpsMixin:
         uncached = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
         if self.weight_entries and uncached > 0:
             self._read_weights_once()
+        return self._occupy_slot(req, e, pre, part, [], own, start, end, uncached, 2 * start - uncached,
+                                 written_before)
+
+    def _reserve(self, part, need, pre_need, keep, vllm_need, *, bucket, req_epoch, pre_bucket):
+        """Make room for a request's pages (and vLLM block ids); False when space is short.
+
+        A forced reclaim must not evict the entries in ``keep``, which this request reuses.
+        """
+        self.protected.update(keep)
+        try:
+            return (self._space(part, need, pre_need, bucket=bucket, req_epoch=req_epoch, pre_bucket=pre_bucket)
+                    and self._vllm_ensure(vllm_need))
+        finally:
+            self.protected.difference_update(keep)
+
+    def _occupy_slot(self, req, e, pre, part, prefix_blocks, own, start, end, uncached, context, written_before):
+        """Put an admitted request into a free slot (entry ``e``, prefix ``pre``) and time its prefill."""
         slot = self.free_slots.pop()
-        self._time_prefill(slot, uncached, 2 * start - uncached, written_before)
+        self._time_prefill(slot, uncached, context, written_before)
         self.sl_on[slot], self.sl_req[slot] = True, req
         self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, pre, part
-        self.sl_prefix_blocks[slot] = []
+        self.sl_prefix_blocks[slot] = prefix_blocks
         self.sl_prompt_pages[slot] = own
         self.sl_ctx[slot], self.sl_end[slot], self.sl_gen[slot], self.sl_staged[slot] = start, end, 0, 0.0
         self.sl_dead[slot] = 0.0

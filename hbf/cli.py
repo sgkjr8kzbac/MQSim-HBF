@@ -545,6 +545,35 @@ def batch_spec(args, per_stack, *, default_alloc=None):
     return spec, max(prompts)
 
 
+def _resolve_kv_format(args, model, head_dim):
+    """The ``--format`` KV storage format, or None for plain BF16 K/V (MLA models always get one)."""
+    from .frontend.kv.formats import parse_format
+    from .registry import REGISTRY
+    if model is not None and args.tensors is None and (args.kv_format is not None or model.attention == "mla"):
+        kvspec_hook = REGISTRY.get_hook("kvspec", required=(model.attention == "mla"))
+        if kvspec_hook is not None:
+            return kvspec_hook.resolve_format(model, args.kv_format)
+        return parse_format(args.kv_format, head_dim, model.q_heads // model.kv_heads)
+    if args.kv_format is not None:
+        return parse_format(args.kv_format, head_dim)
+    return None
+
+
+def _resolve_query_groups(args, model):
+    """``--query-groups``: a positive integer, or ``auto`` (the model's query heads per KV head)."""
+    if str(args.query_groups) == "auto":
+        if model is None:
+            raise ValueError("--query-groups auto needs --model")
+        return model.q_heads // model.kv_heads
+    try:
+        query_groups = int(args.query_groups)
+    except ValueError:
+        raise ValueError("--query-groups must be a positive integer or 'auto'") from None
+    if query_groups < 1:
+        raise ValueError("--query-groups must be a positive integer or 'auto'")
+    return query_groups
+
+
 def configure(args):
     """Pipeline arguments from parsed command-line arguments (raises ValueError on bad input)."""
     device_flags = {"aggregate_gb_s": args.aggregate_gb_s, "planes": args.planes, "plane_rule": args.plane_rule,
@@ -570,17 +599,7 @@ def configure(args):
     ensure_loaded()
     if args.mode not in REGISTRY.modes:
         raise REGISTRY.missing_error("mode", args.mode)
-    kv_format = None
-    if model is not None and args.tensors is None and (args.kv_format is not None or model.attention == "mla"):
-        kvspec_hook = REGISTRY.get_hook("kvspec", required=(model.attention == "mla"))
-        if kvspec_hook is not None:
-            kv_format = kvspec_hook.resolve_format(model, args.kv_format)
-        else:
-            from .frontend.kv.formats import parse_format
-            kv_format = parse_format(args.kv_format, head_dim, model.q_heads // model.kv_heads)
-    elif args.kv_format is not None:
-        from .frontend.kv.formats import parse_format
-        kv_format = parse_format(args.kv_format, head_dim)
+    kv_format = _resolve_kv_format(args, model, head_dim)
     tensors = kv_format.tensors if kv_format else parse_tensors(args.tensors)
     density = parse_density(args.density)
     if density != 1:
@@ -589,17 +608,7 @@ def configure(args):
         tensors = tuple(replace(spec, density=density) if spec.tier == "hbf" else spec for spec in base_tensors)
     if not 0 <= args.reuse <= 1:
         raise ValueError("--reuse must be in [0, 1]")
-    if str(args.query_groups) == "auto":
-        if model is None:
-            raise ValueError("--query-groups auto needs --model")
-        query_groups = model.q_heads // model.kv_heads
-    else:
-        try:
-            query_groups = int(args.query_groups)
-        except ValueError:
-            raise ValueError("--query-groups must be a positive integer or 'auto'") from None
-        if query_groups < 1:
-            raise ValueError("--query-groups must be a positive integer or 'auto'")
+    query_groups = _resolve_query_groups(args, model)
     if (args.access_csv is None and (args.select_static or args.reuse or query_groups != 1)
             and args.mode not in ("uniform_tokens", "uniform_pages", "channel_select")):
         raise ValueError("--select-static, --reuse and --query-groups apply to uniform_tokens, uniform_pages and channel_select only")
