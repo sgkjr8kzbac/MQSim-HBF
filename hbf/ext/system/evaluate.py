@@ -589,6 +589,81 @@ def _timeline_with_weights(h_kv, h_w_pre, h_w_post, pre, attn, post, overlap="se
     return timeline(h_tot, pre, attn, post, overlap, staged)
 
 
+def _hbm_linear_ns(model, eff_gpu, batch, aic_tables, bw_scale, record_fallback):
+    """Pre- and post-attention linear time of every layer and the LM head time with all weights in HBM (ns).
+
+    Uses the AIConfigurator GEMM tables when they are loaded (roofline for any point they lack), else roofline.
+    """
+    if aic_tables is not None:
+        hbm_pre, hbm_post = [], []
+        for layer in range(model.layers):
+            p_val, p_err = model_layer_pre_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
+            if p_val is None:
+                record_fallback(p_err)
+                p_val = linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu)
+            hbm_pre.append(p_val)
+
+            q_val, q_err = model_layer_post_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
+            if q_val is None:
+                record_fallback(q_err)
+                q_val = linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
+                                  model.layer_post_touched_params(layer, batch))
+            hbm_post.append(q_val)
+
+        hbm_head, h_err = model_lm_head_ns(aic_tables, model, batch, hbm_bw_scale=bw_scale)
+        if hbm_head is None:
+            record_fallback(h_err)
+            hbm_head = lm_head_ns(model, eff_gpu, batch)
+    else:
+        hbm_pre = [linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu) for layer in range(model.layers)]
+        hbm_post = [linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
+                              model.layer_post_touched_params(layer, batch)) for layer in range(model.layers)]
+        hbm_head = lm_head_ns(model, eff_gpu, batch)
+    return hbm_pre, hbm_post, hbm_head
+
+
+def _hbf_split_linear_ns(model, eff_gpu, batch, weight_split, hbm_pre, hbm_post, hbm_head, *, use_aic,
+                         weights_mode, record_fallback):
+    """Linear times when part of the weights sit on HBF: roofline over the HBM-resident bytes only (ns).
+
+    The AIC GEMM tables assume every weight is in HBM, so layers with HBF weights fall back to roofline.
+    """
+    pre, post = [], []
+    used_hbf_w_fallback = False
+    for layer in range(model.layers):
+        f = weight_split.layer_hbf_frac[layer]
+        if f <= 0.0:
+            pre.append(hbm_pre[layer])
+            post.append(hbm_post[layer])
+        else:
+            if use_aic:
+                used_hbf_w_fallback = True
+            hbm_frac_l = 1.0 - f
+            pre.append(linear_ns(
+                model.layer_pre_params(layer), batch, model, eff_gpu,
+                byte_params=model.layer_pre_params(layer) * hbm_frac_l,
+            ))
+            post.append(linear_ns(
+                model.layer_post_active_params(layer), batch, model, eff_gpu,
+                byte_params=model.layer_post_touched_params(layer, batch) * hbm_frac_l,
+            ))
+    if weight_split.lm_head_hbf_frac <= 0.0:
+        head = hbm_head
+    else:
+        if use_aic:
+            used_hbf_w_fallback = True
+        head = linear_ns(
+            model.vocab * model.hidden, batch, model, eff_gpu,
+            byte_params=model.vocab * model.hidden * (1.0 - weight_split.lm_head_hbf_frac),
+        )
+    if used_hbf_w_fallback:
+        record_fallback(
+            f"weights={weights_mode}: HBF-resident linear layers use roofline compute/HBM split "
+            "(AIC GEMM tables assume all weights reside in HBM)"
+        )
+    return pre, post, head
+
+
 def evaluate(layer_rows, model, gpu, options, meta):
     """Per-layer and per-step decode times for compute batch B (see SystemResult).
 
@@ -682,68 +757,14 @@ def evaluate(layer_rows, model, gpu, options, meta):
                 ver = options.aic_version or DEFAULT_VERSION
                 _record_fallback(f"tables unavailable for ({gpu.name}, {fw}, {ver}); fell back to roofline")
 
-    if aic_tables is not None:
-        hbm_pre, hbm_post = [], []
-        for layer in range(model.layers):
-            p_val, p_err = model_layer_pre_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
-            if p_val is None:
-                _record_fallback(p_err)
-                p_val = linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu)
-            hbm_pre.append(p_val)
-
-            q_val, q_err = model_layer_post_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
-            if q_val is None:
-                _record_fallback(q_err)
-                q_val = linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
-                                  model.layer_post_touched_params(layer, batch))
-            hbm_post.append(q_val)
-
-        hbm_head, h_err = model_lm_head_ns(aic_tables, model, batch, hbm_bw_scale=bw_scale)
-        if hbm_head is None:
-            _record_fallback(h_err)
-            hbm_head = lm_head_ns(model, eff_gpu, batch)
-    else:
-        hbm_pre = [linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu) for layer in range(model.layers)]
-        hbm_post = [linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
-                              model.layer_post_touched_params(layer, batch)) for layer in range(model.layers)]
-        hbm_head = lm_head_ns(model, eff_gpu, batch)
+    hbm_pre, hbm_post, hbm_head = _hbm_linear_ns(model, eff_gpu, batch, aic_tables, bw_scale, _record_fallback)
 
     if not has_hbf_weights:
         pre, post, head = hbm_pre, hbm_post, hbm_head
     else:
-        pre, post = [], []
-        used_hbf_w_fallback = False
-        for layer in range(model.layers):
-            f = weight_split.layer_hbf_frac[layer]
-            if f <= 0.0:
-                pre.append(hbm_pre[layer])
-                post.append(hbm_post[layer])
-            else:
-                if use_aic:
-                    used_hbf_w_fallback = True
-                hbm_frac_l = 1.0 - f
-                pre.append(linear_ns(
-                    model.layer_pre_params(layer), batch, model, eff_gpu,
-                    byte_params=model.layer_pre_params(layer) * hbm_frac_l,
-                ))
-                post.append(linear_ns(
-                    model.layer_post_active_params(layer), batch, model, eff_gpu,
-                    byte_params=model.layer_post_touched_params(layer, batch) * hbm_frac_l,
-                ))
-        if weight_split.lm_head_hbf_frac <= 0.0:
-            head = hbm_head
-        else:
-            if use_aic:
-                used_hbf_w_fallback = True
-            head = linear_ns(
-                model.vocab * model.hidden, batch, model, eff_gpu,
-                byte_params=model.vocab * model.hidden * (1.0 - weight_split.lm_head_hbf_frac),
-            )
-        if used_hbf_w_fallback:
-            _record_fallback(
-                f"weights={options.weights}: HBF-resident linear layers use roofline compute/HBM split "
-                "(AIC GEMM tables assume all weights reside in HBM)"
-            )
+        pre, post, head = _hbf_split_linear_ns(model, eff_gpu, batch, weight_split, hbm_pre, hbm_post, hbm_head,
+                                               use_aic=use_aic, weights_mode=options.weights,
+                                               record_fallback=_record_fallback)
 
     # Analytical HBF read time of resident weights that are not in the trace (has_hbf_weights only).
     weight_hbf_time_ns = functools.partial(

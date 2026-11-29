@@ -26,7 +26,7 @@
 | N | G7、G8、G9：`--prefill` 不再白建批次、整页 chunk 辅助函数、`_emit_key` 拼接 | `9cff4ae`、`4521897`、`8a63e9a` |
 | 第二轮补充 | B10、B11：重复的 UCIe 带宽表和 `BURST_BYTES` | `1bce82a`、`3a5a3e6` |
 
-- **结果：** 共改 47 项（含 J1、J2 两处文档）；G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 48 项（含 J1、J2 两处文档）；G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 227 行（+408、−635；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -86,6 +86,7 @@
 | E2 | 每层权重读时间、LM head 权重读时间两处 | `_weight_hbf_time_ns` 的 9 个参数逐个重复写了两遍，另有 7 个只为这两处调用准备的局部变量 | 用一个 `functools.partial` 绑定公共参数 | 已改（E 批） |
 | E3 | 每层权重读时间 | 没有 HBF 权重时连写四个 `append(0.0)`，有时再写四个 `append` | 先把读时间和前半占比设为 0，只写一次 `append` | 已改（E 批） |
 | E4 | LM head 权重读时间 | 两个分支末尾重复给 `w_lm_by_kind` 赋同样两项 | 分支只算 `lm_est`、`lm_bound`，之后统一赋值 | 已改（E 批） |
+| E5 | `evaluate()` 里线性层时间的两段（第三轮） | 全 HBM 时各层线性层和 LM head 的时间（AIC 查表或 roofline，约 30 行），以及部分权重放 HBF 时只按 HBM 字节算的线性层时间（约 35 行），夹在 372 行的 `evaluate()` 中间 | 原样搬成 `_hbm_linear_ns`、`_hbf_split_linear_ns` 两个函数，回退记录通过回调传入；`evaluate()` 缩短到约 300 行 | 已改（第三轮） |
 
 ### G. 其他模块
 
@@ -181,6 +182,7 @@
 - **G2：** 52 组 `build_timeline` 配置改前、改后完全一致，比较的是元数据、chunk 数、全部数组（连同 dtype 和形状）的哈希，以及统计结果的完整 repr。配置是 4 种负载（closed chat、短会话 agentic、带前缀和保留期的 chat、Poisson chat）× 13 种选项：dedicated、replay 刷新、读干扰刷新、不对齐且不做磨损均衡、保留期刷新、colocated 和 disaggregated 两种 prefill 计时、前缀单独写入前沿、两种寿命分组、relocate 回收加 evict 刷新、全局前缀作用域加合并前缀读；`test_r6_lifetime`、`test_r7_requests`、`test_r12_placement` 全部通过。
 - **G12：** 6 组 lifetime 运行（`vllm_pool` 三组，其中一组走报错路径；`--weights split` 加 die 分区；`--weights hbf` 加两个 stack；`--weights hbf` 加 dedicated）和 6 组 TPOT 时钟运行，改前、改后逐字节相同；`test_endurance`、`test_engine`、`test_r14_weights` 通过。
 - **G13：** 7 组覆盖两条准入路径的 lifetime 运行（按块前缀：packed、vllm_pool、前缀单独写入前沿加权重拆分；普通路径：组前缀、agentic 会话、组前缀加 vllm_pool、两个 stack 加全局前缀）改前、改后逐字节相同，G12 的 6 组也仍然相同。
+- **E5：** 默认选项 144 组、权重 576 组、AIC 432 组（3 种 GPU × 8B/70B/Qwen3-32B × 8K/64K × 两组 batch/stacks × 全 HBM/权重全放 HBF/拆分一半 × cascade/replace × 两种 overlap，其中 288 组带回退记录）共 1152 组 `evaluate()` 结果与改前相同；21 组运行逐字节相同。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。
