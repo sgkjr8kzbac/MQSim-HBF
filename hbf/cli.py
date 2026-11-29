@@ -359,7 +359,7 @@ def build_run_parser(prog="python -m hbf run"):
                         help="override a config key, e.g. --set kv.format=kivi2 (repeatable)")
     parser.add_argument("--topology", default="ocp",
                         help="ocp (16 host channels, Figure 4; default), ocp-8ch (8 host channels, grade 1), "
-                             "16x64, 64x16, 256x4 or any <channels>x<chips per channel>")
+                             "16x64, 64x16 or any <channels>x<chips per channel>")
     parser.add_argument("--layout", choices=LAYOUTS, default="layer_contiguous")
     parser.add_argument("--mode", default="dense")
     parser.add_argument("--layers", type=int, help="default 1, or the --model's layers")
