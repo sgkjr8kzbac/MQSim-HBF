@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .config_options import config_keys, tuple_flags
 from .frontend.kv.placement import BatchSpec
+from .frontend.weights import WeightOptions
 from .lifetime.sim.options import SimOptions
 
 SECTIONS = ("device", "trace", "kv", "placement", "backend", "lifetime", "ext")
@@ -69,8 +70,6 @@ RUN_KEY_MAP = {
     "backend.write_order": "write_order",
     # [ext.system]
     "ext.system.gpu": "gpu",
-    "ext.system.overlap": "overlap",
-    "ext.system.kv_consume": "kv_consume",
     "ext.system.selection": "selection",
     # [ext.kv_terms]
     "ext.kv_terms.kv_spec": "kv_spec",
@@ -79,6 +78,7 @@ RUN_KEY_MAP = {
     "ext.kv_terms.query_groups": "query_groups",
     "ext.kv_terms.full_tensors": "full_tensors",
     **config_keys(BatchSpec, "placement"),
+    **config_keys(WeightOptions, "ext.system"),
 }
 
 # Mapping from dotted config key -> hbf lifetime option key.
@@ -129,12 +129,25 @@ LIFETIME_KEY_MAP = {
     "lifetime.calib_context": "calib_context",
     # [ext.system]
     "ext.system.gpu": "gpu",
-    "ext.system.overlap": "overlap",
-    "ext.system.kv_consume": "kv_consume",
     # [ext.kv_terms]
     "ext.kv_terms.kv_spec": "kv_spec",
     **config_keys(SimOptions, "lifetime"),
+    **config_keys(WeightOptions, "ext.system"),
 }
+
+
+def _system_option_keys():
+    from .registry import REGISTRY
+    ev = REGISTRY.get_evaluator("system")
+    return config_keys(ev.SystemOptions, "ext.system") if ev is not None else {}
+
+
+def _run_key_map():
+    return RUN_KEY_MAP | _system_option_keys()
+
+
+def _lifetime_key_map():
+    return LIFETIME_KEY_MAP | _system_option_keys()
 
 
 def load_config(source):
@@ -229,7 +242,7 @@ def resolve_grid_key(key, tool_name="analysis"):
     """Map a dotted config key (or flat option name) to the tool's CLI option key."""
     if "." not in key:
         return key
-    table = RUN_KEY_MAP if tool_name == "analysis" else LIFETIME_KEY_MAP
+    table = _run_key_map() if tool_name == "analysis" else _lifetime_key_map()
     if key not in table:
         raise ValueError(f"Unknown config key {key!r} for {tool_name}")
     return table[key]
@@ -238,6 +251,7 @@ def resolve_grid_key(key, tool_name="analysis"):
 def config_to_run_argv(config):
     """Translate a structured config dict into CLI argv tokens for ``hbf run``."""
     argv = []
+    key_map = _run_key_map()
     for dotted, value in flatten_config(config).items():
         if dotted == "backend.name":
             if value == "rounds":
@@ -247,9 +261,9 @@ def config_to_run_argv(config):
             continue
         if dotted.startswith("lifetime."):
             continue
-        if dotted not in RUN_KEY_MAP:
+        if dotted not in key_map:
             raise ValueError(f"Unknown config key {dotted!r} for run")
-        opt = RUN_KEY_MAP[dotted]
+        opt = key_map[dotted]
         if isinstance(value, list) and opt in tuple_flags(BatchSpec):
             value = ",".join(str(item) for item in value)
         argv += _option_argv(opt, value)
@@ -259,17 +273,53 @@ def config_to_run_argv(config):
 def config_to_lifetime_argv(config):
     """Translate a structured config dict into CLI argv tokens for ``hbf lifetime``."""
     argv = []
+    key_map = _lifetime_key_map()
     for dotted, value in flatten_config(config).items():
         if dotted.startswith("backend."):
             continue
-        if dotted not in LIFETIME_KEY_MAP:
+        if dotted not in key_map:
             raise ValueError(f"Unknown config key {dotted!r} for lifetime")
-        opt = LIFETIME_KEY_MAP[dotted]
+        opt = key_map[dotted]
         if isinstance(value, list):
             argv += ["--" + opt.replace("_", "-"), ",".join(str(v) for v in value)]
         else:
             argv += _option_argv(opt, value)
     return argv
+
+
+def _resolved_system_ext(gpu_name, options, *, selection=None):
+    """Serialize ``ext.system`` options; keep default dicts byte-identical to pre-R13."""
+    if options is None:
+        return None
+    out = {"gpu": gpu_name, "overlap": options.overlap, "kv_consume": options.kv_consume}
+    if selection is not None:
+        out["selection"] = selection
+    if options.weights != "hbm":
+        out["weights"] = options.weights
+        if options.weight_hbf_frac is not None:
+            out["weight_hbf_frac"] = options.weight_hbf_frac
+        if options.weight_hbf_layers is not None:
+            out["weight_hbf_layers"] = options.weight_hbf_layers
+    if options.timing != "roofline":
+        out["timing"] = options.timing
+        if options.aic_framework is not None:
+            out["aic_framework"] = options.aic_framework
+        if options.aic_version is not None:
+            out["aic_version"] = options.aic_version
+        if options.aic_tables_dir is not None:
+            out["aic_tables_dir"] = str(options.aic_tables_dir)
+    if (options.attach != "cascade" or options.hbm_stacks is not None
+            or options.base_die_sram_mib != 64.0 or options.shared_link_gb_s is not None or options.strict_hbm_fit):
+        out["attach"] = options.attach
+        if options.hbm_stacks is not None:
+            out["hbm_stacks"] = options.hbm_stacks
+        if options.base_die_sram_mib != 64.0:
+            out["base_die_sram_mib"] = options.base_die_sram_mib
+        if options.shared_link_gb_s is not None:
+            out["shared_link_gb_s"] = options.shared_link_gb_s
+        if options.strict_hbm_fit:
+            out["strict_hbm_fit"] = True
+    return out
 
 
 def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, physical, tensors,
@@ -342,12 +392,9 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
             "name": backend_name,
         },
         "ext": {
-            "system": None if system is None else {
-                "gpu": system["gpu"].name,
-                "overlap": system["options"].overlap,
-                "kv_consume": system["options"].kv_consume,
-                "selection": system["selection"],
-            },
+            "system": None if system is None else _resolved_system_ext(
+                system["gpu"].name, system["options"], selection=system["selection"],
+            ),
             "kv_terms": {
                 "kv_spec": kv_spec.name if kv_spec is not None else None,
                 "select_static": bool((generation or {}).get("select_static", False)),
@@ -424,11 +471,7 @@ def resolved_lifetime_config(config):
             "stagger": config["stagger"],
         },
         "ext": {
-            "system": None if config.get("options") is None else {
-                "gpu": config["gpu_name"],
-                "overlap": config["options"].overlap,
-                "kv_consume": config["options"].kv_consume,
-            },
+            "system": _resolved_system_ext(config["gpu_name"], config.get("options")),
             "kv_terms": {
                 "kv_spec": config["kv_spec"],
             },

@@ -553,6 +553,209 @@ class TestWeightLifetimeAndRefresh:
         assert "权重放置为 `hbf`" in report_txt
 
 
+class TestMainCommandOptionWiring:
+    """Verify shared cli_option wiring across system, lifetime, run, and sweep."""
+
+    def test_shared_cli_options_registered_across_entries(self):
+        from hbf.cli import build_run_parser
+        from hbf.ext.system.evaluate import SystemOptions
+        from hbf.frontend.weights import WeightOptions
+        from hbf.lifetime.cli import build_parser as build_lifetime_parser
+        from hbf.run import _lifetime_key_map, _run_key_map
+
+        run_flags = {opt for a in build_run_parser()._actions for opt in a.option_strings}
+        lt_flags = {opt for a in build_lifetime_parser()._actions for opt in a.option_strings}
+        expected = {
+            "--weights", "--weight-hbf-frac", "--weight-hbf-layers",
+            "--overlap", "--kv-consume", "--timing",
+            "--aic-framework", "--aic-version", "--aic-tables-dir",
+            "--attach", "--hbm-stacks", "--base-die-sram-mib",
+            "--shared-link-gb-s", "--strict-hbm-fit",
+        }
+        assert expected <= run_flags
+        assert expected <= lt_flags
+        run_km = _run_key_map()
+        lt_km = _lifetime_key_map()
+        for key in ("ext.system.weights", "ext.system.attach", "ext.system.hbm_stacks",
+                    "ext.system.base_die_sram_mib", "ext.system.timing",
+                    "ext.system.aic_framework", "ext.system.aic_version",
+                    "ext.system.aic_tables_dir", "ext.system.strict_hbm_fit"):
+            assert key in run_km and key in lt_km
+        # WeightOptions and SystemOptions carry the single cli_option definitions.
+        from hbf.config_options import _definitions
+        assert {f.name for f, _, _ in _definitions(WeightOptions)} == {
+            "weights", "weight_hbf_frac", "weight_hbf_layers",
+        }
+        assert {"attach", "hbm_stacks", "base_die_sram_mib", "timing",
+                "aic_framework", "aic_version", "aic_tables_dir", "strict_hbm_fit"} <= {
+            f.name for f, _, _ in _definitions(SystemOptions)
+        }
+
+    def test_lifetime_cli_packaging_and_aic_prefill(self, tmp_path, monkeypatch):
+        import csv
+        import json
+        from hbf.lifetime.cli import main as lifetime_main
+        from hbf.registry import REGISTRY
+
+        # 1. replace + hbf_only + --set ext.system.* via lifetime CLI
+        out_rep = tmp_path / "lt_replace"
+        lifetime_main([
+            "--set", "ext.system.attach=replace",
+            "--set", "ext.system.hbm_stacks=4",
+            "--set", "ext.system.weights=hbf",
+            "--model", "llama-3.1-8b", "--workload", "chat",
+            "--stacks", "4", "--hours", "0.02", "--warmup-h", "0",
+            "--rd-threshold", "1e6", "--no-calibrate", "--output", str(out_rep),
+        ])
+        meta_rep = json.loads((out_rep / "meta.json").read_text())
+        assert meta_rep["options"]["attach"] == "replace"
+        assert meta_rep["options"]["hbm_stacks"] == 4
+        assert meta_rep["options"]["weights"] == "hbf"
+        cfg_rep = json.loads((out_rep / "config.json").read_text())
+        assert cfg_rep["ext"]["system"]["attach"] == "replace"
+
+        out_only = tmp_path / "lt_hbf_only"
+        lifetime_main([
+            "--model", "llama-3.1-8b", "--workload", "chat",
+            "--attach", "hbf_only", "--base-die-sram-mib", "128",
+            "--weights", "hbf", "--stacks", "2", "--hours", "0.02", "--warmup-h", "0",
+            "--rd-threshold", "1e6", "--no-calibrate", "--output", str(out_only),
+        ])
+        rows_only = list(csv.DictReader((out_only / "endurance_summary.csv").open()))
+        assert rows_only[0]["hbm_fits"] == "True"
+
+        # 2. timing=aic invokes registered gpu_aic prefill rate on colocated prefill
+        calls = []
+        orig_aic = REGISTRY.prefill_rates["gpu_aic"]
+
+        def spy_aic(model, gpu, tokens, **kwargs):
+            calls.append((model.name, gpu.name, int(tokens), kwargs))
+            return orig_aic(model, gpu, tokens, **kwargs)
+
+        monkeypatch.setitem(REGISTRY.prefill_rates, "gpu_aic", spy_aic)
+        out_aic = tmp_path / "lt_aic"
+        lifetime_main([
+            "--model", "llama-3.1-8b", "--workload", "chat",
+            "--prefill", "colocated", "--timing", "aic",
+            "--hours", "0.02", "--warmup-h", "0", "--rd-threshold", "1e6",
+            "--no-calibrate", "--output", str(out_aic),
+        ])
+        assert len(calls) > 0, "Expected timing=aic colocated prefill to call registered gpu_aic"
+        meta_aic = json.loads((out_aic / "meta.json").read_text())
+        assert meta_aic["options"]["timing"] == "aic"
+
+    def test_run_cli_weights_rounds_and_system_no_double_count(self, tmp_path):
+        import csv
+        import json
+        from dataclasses import asdict
+        from hbf.cli import main as hbf_main
+        from hbf.ext.system.evaluate import main as sys_main
+
+        tiny = _small_dense_model(layers=4, hidden=1024, q_heads=8, kv_heads=4,
+                                  head_dim=128, intermediate=2048, vocab=4096)
+        model_json = tmp_path / "tiny.json"
+        model_json.write_text(json.dumps(asdict(tiny)))
+
+        out_hbm = tmp_path / "run_hbm"
+        hbf_main([
+            "run", "--analysis-only", "--topology", "ocp-8ch",
+            "--model", str(model_json), "--gpu", "b200",
+            "--context", "256", "--batch", "1", "--stacks", "2",
+            "--output", str(out_hbm),
+        ])
+        out_hbf = tmp_path / "run_hbf"
+        hbf_main([
+            "run", "--analysis-only", "--topology", "ocp-8ch",
+            "--model", str(model_json), "--gpu", "b200",
+            "--context", "256", "--batch", "1", "--stacks", "2",
+            "--weights", "hbf", "--output", str(out_hbf),
+        ])
+
+        addr = json.loads((out_hbf / "addr.json").read_text())
+        assert "weights" in addr and addr["weights"]["mode"] == "hbf"
+        assert len(addr["resident"]) >= 2  # KV resident + disjoint weight resident
+
+        meta_hbf = json.loads((out_hbf / "meta.json").read_text())
+        assert meta_hbf["system"]["weights_in_trace"] is True
+        assert meta_hbf["weights"]["mode"] == "hbf"
+
+        steps_hbm = list(csv.DictReader((out_hbm / "analysis_steps.csv").open()))
+        steps_hbf = list(csv.DictReader((out_hbf / "analysis_steps.csv").open()))
+        assert int(steps_hbf[0]["pages"]) > int(steps_hbm[0]["pages"])
+        assert float(steps_hbf[0]["bound_ns"]) > float(steps_hbm[0]["bound_ns"])
+
+        # Re-evaluating with `hbf system` preserves weights_in_trace (no double counting)
+        # and keeps HBM baseline TPOT invariant.
+        sys_hbm_orig = list(csv.DictReader((out_hbm / "system_steps.csv").open()))[0]
+        sys_hbf_orig = list(csv.DictReader((out_hbf / "system_steps.csv").open()))[0]
+        assert float(sys_hbf_orig["tpot_hbm_ns"]) == pytest.approx(float(sys_hbm_orig["tpot_hbm_ns"]), rel=1e-9)
+
+        re_out = tmp_path / "re_sys"
+        sys_main([str(out_hbf), "--model", str(model_json), "--output", str(re_out)])
+        sys_hbf_re = list(csv.DictReader((re_out / "system_steps.csv").open()))[0]
+        assert float(sys_hbf_re["tpot_hbf_bound_ns"]) == pytest.approx(float(sys_hbf_orig["tpot_hbf_bound_ns"]), rel=1e-9)
+
+        # Analytical weights=hbf on KV-only trace should closely match traced weights=hbf.
+        an_out = tmp_path / "an_sys"
+        sys_main([str(out_hbm), "--model", str(model_json), "--weights", "hbf", "--output", str(an_out)])
+        sys_an = list(csv.DictReader((an_out / "system_steps.csv").open()))[0]
+        assert float(sys_hbf_orig["hbf_read_bound_ns"]) > float(sys_hbm_orig["hbf_read_bound_ns"])
+        assert float(sys_an["hbf_read_bound_ns"]) > float(sys_hbm_orig["hbf_read_bound_ns"])
+
+        # Built-in preset with weights=split works end-to-end with `hbf system RUN_DIR` (no extra flags).
+        out_split = tmp_path / "run_split"
+        hbf_main([
+            "run", "--analysis-only", "--topology", "ocp",
+            "--model", "llama-3.1-8b", "--gpu", "b200",
+            "--context", "256", "--batch", "1",
+            "--weights", "split", "--weight-hbf-layers", "2",
+            "--output", str(out_split),
+        ])
+        re_split = tmp_path / "re_split"
+        sys_main([str(out_split), "--output", str(re_split)])
+        s1 = list(csv.DictReader((out_split / "system_steps.csv").open()))[0]
+        s2 = list(csv.DictReader((re_split / "system_steps.csv").open()))[0]
+        assert float(s1["tpot_hbf_bound_ns"]) == pytest.approx(float(s2["tpot_hbf_bound_ns"]), rel=1e-9)
+
+    def test_run_cli_weights_mqsim_and_sweep(self, tmp_path, binary):
+        import csv
+        import json
+        from dataclasses import asdict
+        from hbf.cli import main as hbf_main
+        from hbf.sweep import main as sweep_main
+
+        tiny = _small_dense_model(layers=2, hidden=128, q_heads=4, kv_heads=2,
+                                  head_dim=32, intermediate=256, vocab=256)
+        model_json = tmp_path / "tiny_mq.json"
+        model_json.write_text(json.dumps(asdict(tiny)))
+
+        out_mq = tmp_path / "run_mq"
+        hbf_main([
+            "run", "--topology", "ocp-8ch", "--blocks-per-plane", "16", "--pages-per-block", "16",
+            "--model", str(model_json), "--gpu", "b200",
+            "--context", "64", "--weights", "hbf", "--output", str(out_mq),
+        ])
+        mq_steps = list(csv.DictReader((out_mq / "steps.csv").open()))
+        rd_steps = list(csv.DictReader((out_mq / "analysis_steps.csv").open()))
+        step0_mq = next(r for r in mq_steps if int(r["step"]) == 0)
+        assert int(step0_mq["read_pages"]) == int(rd_steps[0]["pages"])
+
+        # Sweep config with weights & ext.system.attach
+        grid = tmp_path / "grid.json"
+        grid.write_text(json.dumps({
+            "tool": "analysis",
+            "base": {"topology": "ocp-8ch", "model": str(model_json), "gpu": "b200", "context": 64},
+            "vary": {"ext.system.weights": ["hbm", "hbf"]},
+        }))
+        out_sw = tmp_path / "sweep_out"
+        sweep_main([str(grid), "--output", str(out_sw), "--jobs", "1"])
+        sw_rows = list(csv.DictReader((out_sw / "summary.csv").open()))
+        assert len(sw_rows) == 2
+        pages_by_w = {r["ext.system.weights"]: int(r["pages"]) for r in sw_rows}
+        assert pages_by_w["hbf"] > pages_by_w["hbm"]
+
+
+
 
 
 

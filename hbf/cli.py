@@ -11,13 +11,14 @@ from .backends.mqsim.run import simulate
 from .backends.mqsim.schedule import batches_from_trace, unwritten_reads
 from .backends.rounds.analysis import (GROUP_SENSES, HOST_ORDERS, READ_UNITS, Protocol, analyze_trace, check_group,
                                        check_protocol, plane_geometry)
-from .config_options import add_options, option_values
+from .config_options import add_options, has_non_default, option_values
 from .device.config import MAX_BATCH_PAGES, load, topology_name as _topology_name
-from .frontend.addrtrace import TraceValidator, iter_trace, write_trace
+from .frontend.addrtrace import AddressTrace, TraceValidator, iter_trace, write_trace
 from .frontend.kv.layouts import LAYOUTS
 from .frontend.kv.tensors import Shape, default_tensors, parse_density, parse_tensors, tensors_meta
 from .frontend.trace.synthetic import MODES, generate
 from .frontend.trace.tokens import read_access, write_access
+from .frontend.weights import WeightOptions, attach_weights, validate_weight_options
 from .util import dump, write_table
 
 
@@ -146,7 +147,8 @@ def subbatch_count(layer_rows, plane_groups):
 def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", generation=None,
              input_csv=None, physical=False, tensors=None, plane_groups=(1,), prefill_layout=None,
              protocol=None, system=None, kv_format=None, requests=None, check_writes=False, kv_spec=None,
-             skip_trace_files=False, hbf_write=False, write_order=None):
+             skip_trace_files=False, hbf_write=False, write_order=None,
+             weights="hbm", weight_hbf_frac=None, weight_hbf_layers=None, model=None, stacks=1):
     """Schedule the accesses, write the mechanism analysis (with read-time estimates), and run
     MQSim unless binary is None.
 
@@ -217,6 +219,10 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         if len(seen) < requests[0]:
             raise ValueError(f"The access trace reads {len(seen)} of the {requests[0]} requests that --batch puts on "
                              f"a stack (KV heads r x {requests[1]} + h); a batched trace must cover them all")
+    validate_weight_options(weights, weight_hbf_frac=weight_hbf_frac, weight_hbf_layers=weight_hbf_layers)
+    weight_model = model if model is not None else (system["model"] if system is not None else None)
+    if weights != "hbm" and weight_model is None:
+        raise ValueError(f"--weights {weights} requires --model")
     directory.mkdir(parents=True, exist_ok=False)  # after the inputs are known to be valid
     access_path = directory / "access.csv"
     write_access(access_path, accesses)
@@ -225,42 +231,44 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         contexts = [r.context for r in requests.requests] if isinstance(requests, BatchSpec) else None
         stored = layout.request_bytes(cfg) if kv_spec is not None else request_bytes(cfg, layout, system["heads"],
                                                                                          contexts)
+        so = system["options"]
         system_meta = stored | {
             "model": system["model"].name, "gpu": system["gpu"].name, "batch": system["batch"],
             "stacks": system["stacks"], "analysis_batch": system["analysis_batch"], "selection": system["selection"],
             "kv_format": kv_format.name if kv_format else "tensors" if tensors else "bf16",
-            "overlap": system["options"].overlap, "kv_consume": system["options"].kv_consume}
+            "overlap": so.overlap, "kv_consume": so.kv_consume}
+        if weights != "hbm":
+            system_meta["weights"] = weights
+            system_meta["weights_in_trace"] = True
+            if weight_hbf_frac is not None:
+                system_meta["weight_hbf_frac"] = weight_hbf_frac
+            if weight_hbf_layers is not None:
+                system_meta["weight_hbf_layers"] = weight_hbf_layers
+        if so.timing != "roofline":
+            system_meta["timing"] = so.timing
+            if so.aic_framework is not None:
+                system_meta["aic_framework"] = so.aic_framework
+            if so.aic_version is not None:
+                system_meta["aic_version"] = so.aic_version
+            if so.aic_tables_dir is not None:
+                system_meta["aic_tables_dir"] = str(so.aic_tables_dir)
+        if (so.attach != "cascade" or so.hbm_stacks is not None
+                or so.base_die_sram_mib != 64.0 or so.shared_link_gb_s is not None or so.strict_hbm_fit):
+            system_meta["attach"] = so.attach
+            if so.hbm_stacks is not None:
+                system_meta["hbm_stacks"] = so.hbm_stacks
+            if so.base_die_sram_mib != 64.0:
+                system_meta["base_die_sram_mib"] = so.base_die_sram_mib
+            if so.shared_link_gb_s is not None:
+                system_meta["shared_link_gb_s"] = so.shared_link_gb_s
+            if so.strict_hbm_fit:
+                system_meta["strict_hbm_fit"] = True
     fmt = kv_format
     if prefill_layout is None:
         prefill_layout = (binary is not None and cfg.planes > 1 and input_csv is None
                           and not isinstance(requests, BatchSpec) and mode != "write_then_read")
     if prefill_layout and any(access.op == "W" for access in accesses):
         raise ValueError("--prefill writes the whole layout; the accesses must not contain writes")
-    from .run import resolved_run_config
-    dump(directory / "config.json", resolved_run_config(
-        cfg, shape, layout_name, mode, generation, input_csv, physical, tensors, plane_groups,
-        prefill_layout, protocol, system, kv_format, requests, check_writes, kv_spec,
-        "rounds" if binary is None else "mqsim",
-    ))
-    dump(directory / "meta.json", {"shape": asdict(shape), "layout": layout_name,
-                                   "system": system_meta,
-                                   "format": None if fmt is None else {"name": fmt.name, "params": fmt.params,
-                                                                       "attn_dims": fmt.attn_dims},
-                                   "batch": None if not isinstance(requests, BatchSpec) else {
-                                       "allocation": requests.allocation, "partition": requests.partition,
-                                       "intra": requests.intra, "flush_order": requests.flush_order,
-                                       "block_tokens": requests.block_tokens, "free_order": requests.free_order,
-                                       "align": requests.align,
-                                       "requests": [[r.prompt, r.generated] for r in requests.requests],
-                                       "write_check": write_check},
-                                   "tensors": tensors_meta(layout),
-                                   "generator": {"mode": mode, **generation} if input_csv is None else None,
-                                   "input_csv": str(input_csv) if input_csv else None,
-                                   "prefill": prefill_layout and
-                                   f"every LPA in [{layout.base}, {layout.base + layout.span}) in order",
-                                   "placement": "static",
-                                   "protocol": None if protocol is None else asdict(protocol),
-                                   "argv": sys.argv} | ({} if kv_spec is None else {"kv_spec": kvspec_hook.spec_meta(kv_spec)}))
     # Step 1 (frontend): convert logical accesses to a validated address trace.
     emit_placement_writes = bool(placed and binary is not None)
     use_hbf_write = bool(hbf_write or write_order is not None or emit_placement_writes)
@@ -270,10 +278,32 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         expected_steps=expected_steps, protocol=protocol, layout_name=layout_name,
         config_meta={"mode": mode, **generation} if input_csv is None else {"input_csv": str(input_csv)},
     )
-    validator = TraceValidator(cfg, trace_meta["resident"])
-    needs_schedule = binary is not None or prefill_layout or emit_placement_writes or any(access.op == "W" for access in accesses)
+    has_weights = weights != "hbm"
+    prefill_weights = bool(has_weights and binary is not None and (prefill_layout or emit_placement_writes or cfg.planes > 1))
+    needs_schedule = (binary is not None or prefill_layout or emit_placement_writes
+                      or prefill_weights or any(access.op == "W" for access in accesses))
 
-    if skip_trace_files and not needs_schedule:
+    weight_meta = None
+    if has_weights:
+        kv_trace = AddressTrace(meta=trace_meta, chunks=list(chunk_stream))
+        eff_stacks = system["stacks"] if system is not None else stacks
+        combined, _ = attach_weights(
+            cfg, kv_trace, weight_model,
+            weights=weights, weight_hbf_frac=weight_hbf_frac, weight_hbf_layers=weight_hbf_layers,
+            include_lm_head=True, prefill_weights=prefill_weights, stacks=eff_stacks,
+        )
+        trace_meta = combined.meta
+        weight_meta = trace_meta.get("weights")
+        chunks = combined.chunks
+        validator = TraceValidator(cfg, trace_meta["resident"])
+        for chunk in chunks:
+            validator.feed(chunk)
+        if not skip_trace_files:
+            write_trace(directory, trace_meta, chunks)
+        batches = batches_from_trace(cfg, chunks) if needs_schedule else []
+        layer_rows, step_rows = analyze_trace(cfg, chunks, plane_groups, protocol, timing=True)
+    elif skip_trace_files and not needs_schedule:
+        validator = TraceValidator(cfg, trace_meta["resident"])
         def _validated_stream():
             for chunk in chunk_stream:
                 validator.feed(chunk)
@@ -281,6 +311,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         batches = []
         layer_rows, step_rows = analyze_trace(cfg, _validated_stream(), plane_groups, protocol, timing=True)
     else:
+        validator = TraceValidator(cfg, trace_meta["resident"])
         chunks = []
         for chunk in chunk_stream:
             validator.feed(chunk)
@@ -289,6 +320,39 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             write_trace(directory, trace_meta, chunks)
         batches = batches_from_trace(cfg, chunks) if needs_schedule else []
         layer_rows, step_rows = analyze_trace(cfg, chunks, plane_groups, protocol, timing=True)
+
+    from .run import resolved_run_config
+    dump(directory / "config.json", resolved_run_config(
+        cfg, shape, layout_name, mode, generation, input_csv, physical, tensors, plane_groups,
+        prefill_layout, protocol, system, kv_format, requests, check_writes, kv_spec,
+        "rounds" if binary is None else "mqsim",
+    ))
+    meta_doc = {
+        "shape": asdict(shape), "layout": layout_name,
+        "system": system_meta,
+        "format": None if fmt is None else {"name": fmt.name, "params": fmt.params,
+                                            "attn_dims": fmt.attn_dims},
+        "batch": None if not isinstance(requests, BatchSpec) else {
+            "allocation": requests.allocation, "partition": requests.partition,
+            "intra": requests.intra, "flush_order": requests.flush_order,
+            "block_tokens": requests.block_tokens, "free_order": requests.free_order,
+            "align": requests.align,
+            "requests": [[r.prompt, r.generated] for r in requests.requests],
+            "write_check": write_check},
+        "tensors": tensors_meta(layout),
+        "generator": {"mode": mode, **generation} if input_csv is None else None,
+        "input_csv": str(input_csv) if input_csv else None,
+        "prefill": prefill_layout and
+        f"every LPA in [{layout.base}, {layout.base + layout.span}) in order",
+        "placement": "static",
+        "protocol": None if protocol is None else asdict(protocol),
+        "argv": sys.argv,
+    }
+    if kv_spec is not None:
+        meta_doc["kv_spec"] = kvspec_hook.spec_meta(kv_spec)
+    if weight_meta is not None:
+        meta_doc["weights"] = weight_meta
+    dump(directory / "meta.json", meta_doc)
 
     attn_dims = fmt.attn_dims if fmt else 2 * shape.head_dim
     for row in layer_rows:
@@ -459,13 +523,15 @@ def build_run_parser(prog="python -m hbf run"):
                         help="decode batch B: the analysed storage holds ceil(B / stacks) requests per stack, "
                              "placed layer-major as extra KV heads (an emulation of a batch)")
     system.add_argument("--stacks", type=int, default=1, help="HBF stacks sharing the batch (default 1)")
-    system.add_argument("--overlap", default="serial", help="serial, prefetch:<d> or ideal")
-    system.add_argument("--kv-consume", choices=("stream", "staged"), default="stream",
-                        help="serial/ideal: attention consumes HBF pages as they arrive, or after staging in HBM")
     system.add_argument("--selection", choices=("auto", "static", "dynamic"), default="auto",
                         help="whether the pages a layer reads are known before its query (static: dense, "
                              "sink_recent) or not (dynamic: uniform_* selections, imported traces); prefetch "
                              "needs static")
+    add_options(system, WeightOptions)
+    from .registry import REGISTRY
+    sys_ev = REGISTRY.get_evaluator("system")
+    if sys_ev is not None:
+        add_options(system, sys_ev.SystemOptions)
     parser.add_argument("--hbf-write", action="store_true",
                         help="enable MQSim HBF write patches (T-HBFW1..T-HBFW4: static write, page-0 auto-erase, "
                              "GC disabled, per-block counts)")
@@ -602,30 +668,41 @@ def configure(args):
         k5_hook.enrich_generation(kv_format, args.mode, generation)
     elif args.select_static or args.reuse or query_groups != 1 or full_tensors:
         REGISTRY.get_hook("selection_k5", required=True)
-    if model is None and (args.gpu is not None or args.overlap != "serial" or args.kv_consume != "stream"
-                          or args.selection != "auto"):
-        raise ValueError("--gpu, --overlap, --kv-consume and --selection need --model")
+    validate_weight_options(
+        args.weights,
+        weight_hbf_frac=args.weight_hbf_frac,
+        weight_hbf_layers=args.weight_hbf_layers,
+    )
+    if args.weights != "hbm" and model is None:
+        raise ValueError(f"--weights {args.weights} requires --model")
+    sys_ev = REGISTRY.get_evaluator("system")
+    explicit_sys = (
+        args.gpu is not None or args.selection != "auto"
+        or (sys_ev is not None and has_non_default(args, sys_ev.SystemOptions))
+    )
+    if model is None and explicit_sys:
+        raise ValueError("system options (--gpu, --overlap, --kv-consume, --selection, --timing, --attach, ...) need --model")
     system = None
     if model is not None:
-        from .registry import REGISTRY
         if (layers, heads, head_dim) != (model.layers, model.kv_heads, model.head_dim):
             raise ValueError(f"--model {model.name} has {model.layers} layers, {model.kv_heads} KV heads and "
                              f"head_dim {model.head_dim}; do not override them")
-        explicit_sys = (args.gpu is not None or args.overlap != "serial"
-                        or args.kv_consume != "stream" or args.selection != "auto")
         ev = REGISTRY.get_evaluator("system", required=explicit_sys)
         if ev is not None:
             selection = args.selection
             if selection == "auto":
                 selection = ("static" if args.access_csv is None
                              and (args.mode in ("dense", "sink_recent") or args.select_static) else "dynamic")
-            options = ev.SystemOptions(overlap=args.overlap, kv_consume=args.kv_consume)
+            sys_vals = option_values(args, ev.SystemOptions) | option_values(args, WeightOptions)
+            options = ev.SystemOptions(**sys_vals)
             if options.mode == "prefetch" and selection != "static":
                 raise ValueError("Prefetching the next layer's KV needs a static selection (dense or sink_recent, "
                                  "or --selection static)")
             if 1 not in (args.plane_groups or (1,)):
                 raise ValueError("The system model needs plane group 1 (independent planes) in --plane-group")
-            system = {"model": model, "gpu": ev.load_gpu(args.gpu or "b200"), "options": options, "batch": args.batch,
+            gpu_spec = ev.load_gpu(args.gpu or "b200")
+            ev.resolve_packaging(gpu_spec, options, args.stacks)
+            system = {"model": model, "gpu": gpu_spec, "options": options, "batch": args.batch,
                       "stacks": args.stacks, "analysis_batch": per_stack, "selection": selection,
                       "kv_format": kv_format, "heads": heads}
     if tensors is not None and any(spec.density != 1 for spec in tensors):
@@ -675,7 +752,9 @@ def configure(args):
             "plane_groups": tuple(args.plane_groups or (1,)), "prefill_layout": True if args.prefill else None,
             "protocol": protocol, "system": system, "kv_format": kv_format,
             "requests": requests, "check_writes": args.check_writes, "kv_spec": kv_spec,
-            "hbf_write": args.hbf_write, "write_order": args.write_order}
+            "hbf_write": args.hbf_write, "write_order": args.write_order,
+            "weights": args.weights, "weight_hbf_frac": args.weight_hbf_frac,
+            "weight_hbf_layers": args.weight_hbf_layers, "model": model, "stacks": args.stacks}
 
 
 def _parse_config_and_flags(parser, argv, to_argv_fn):
