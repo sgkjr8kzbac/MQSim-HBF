@@ -1085,6 +1085,9 @@ R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交�
   2. **写读干扰波及面**：有写/擦除活动的 50 ms 量子内，`striped` 波及 `97%–99%` 在跑请求，而 `per_request` 随 `N` 增至 8 降至 `44%–58%`（隔离了未发生写入的 stack 上的请求）。
   3. **前缀复用与磨损均衡**：`striped` 天然实现跨 stack 前缀共享与 `1.00` 完美磨损均衡；`per_request (least_loaded)` 破坏前缀共享导致 P/E 升高 `+8%～+22%`；`per_request (session_hash)` 在同一份负载上保留了多轮对话前缀复用（`X=1e6` 与 `striped` 基本持平，`X=1e5` 高 `+7%～+13%` 且 `max/min = 1.10–1.31`），而若直接按前缀 ID（`stack_hash_key="prefix"`）哈希，48.7% 共享通用系统提示 `prefix_id=0` 的单轮流量将涌入同一 stack 使磨损不均飙升至 `5.43×`（原版本 `5.37×`）。
   4. **共享链路上限**：`N = 8` 若共用单条 `1,536 GB/s` 菊花链链路，即便 `0.5×` 负载下 TPOT P90 也会从 `5.0 ms` 恶化至 `20.6 ms`（`1.0×` 负载下直接饱和），验证了多 stack 必须配备独立高带宽链路才能兑现读吞吐扩展。
+- **前提与口径说明**：
+  - `per_request` 中“单个长请求拖慢整个 batch”的前提，是一张 GPU 在每个 decode 步用一个 batch 同步推进所有 stack 上的在跑请求（因此每步耗时由最慢的那个 stack 决定）。
+  - `per_request (least_loaded)` 的日均 P/E 升高，有一部分来自 R11 寿命路径目前在每个 stack 上各自维护一份共享前缀副本（`prefix_scope="stack"`）；R12.4 引入 `prefix_scope="global"`（全局只存一份、跨 stack 读取）后将给出直接对照。
 
 ## 规范一致性审查（OCP HBF v0.7.0）
 
