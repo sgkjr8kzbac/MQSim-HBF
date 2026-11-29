@@ -860,22 +860,33 @@ class Simulator(_StorageMixin, _OpsMixin):
                        m5_average_extra_ms=acc["m5_average_s"] / steps * 1e3 if steps else None,
                        max_step_extra_average_ms=self.prefill_arrivals.max_control / 1e6)
         if self.weight_split is not None:
-            w_mark = w0.get("weight", {})
-            d_w_rd = self.weight_refresh_rd - w_mark.get("refresh_rd", 0)
-            d_w_ret = self.weight_refresh_ret - w_mark.get("refresh_ret", 0)
-            d_w_pages = self.weight_refresh_pages - w_mark.get("refresh_pages", 0.0)
-            d_w_erases = self.weight_erases - w_mark.get("erases", 0)
-            w_avg_day = (d_w_erases / self.weight_segs_count / days) if self.weight_segs_count > 0 else 0.0
-            row.update({
-                "weights": o.weights,
-                "weight_hbf_gb": self.weight_split.total_hbf_bytes / 1e9,
-                "weight_hbm_gb": self.weight_split.total_hbm_bytes / 1e9,
-                "weight_segments": self.weight_segs_count,
-                "weight_refresh_events_rd": int(d_w_rd),
-                "weight_refresh_events_ret": int(d_w_ret),
-                "weight_refresh_gb_s": d_w_pages * page / span / 1e9,
-                "weight_avg_pec_per_day": w_avg_day,
-            })
+            row.update(self._weight_summary(w0, page, span, days))
+        row.update(self._hbm_fit(row["mean_batch"]))
+        return row
+
+    def _weight_summary(self, w0, page, span, days):
+        """Columns of the resident HBF weights since warmup: refresh events and rate, weight-segment wear."""
+        o = self.opt
+        w_mark = w0.get("weight", {})
+        d_w_rd = self.weight_refresh_rd - w_mark.get("refresh_rd", 0)
+        d_w_ret = self.weight_refresh_ret - w_mark.get("refresh_ret", 0)
+        d_w_pages = self.weight_refresh_pages - w_mark.get("refresh_pages", 0.0)
+        d_w_erases = self.weight_erases - w_mark.get("erases", 0)
+        w_avg_day = (d_w_erases / self.weight_segs_count / days) if self.weight_segs_count > 0 else 0.0
+        return {
+            "weights": o.weights,
+            "weight_hbf_gb": self.weight_split.total_hbf_bytes / 1e9,
+            "weight_hbm_gb": self.weight_split.total_hbm_bytes / 1e9,
+            "weight_segments": self.weight_segs_count,
+            "weight_refresh_events_rd": int(d_w_rd),
+            "weight_refresh_events_ret": int(d_w_ret),
+            "weight_refresh_gb_s": d_w_pages * page / span / 1e9,
+            "weight_avg_pec_per_day": w_avg_day,
+        }
+
+    def _hbm_fit(self, mean_batch):
+        """HBM capacity check at the run's mean batch; only with HBF weights or non-default packaging."""
+        o = self.opt
         sys_opts = getattr(self.clock, "options", None)
         non_default_pkg = sys_opts is not None and (
             getattr(sys_opts, "attach", "cascade") != "cascade"
@@ -892,7 +903,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                         weight_hbf_frac=o.weight_hbf_frac,
                         weight_hbf_layers=o.weight_hbf_layers,
                     )
-                cap_batch = max(1, int(round(row["mean_batch"] or 1)))
+                cap_batch = max(1, int(round(mean_batch or 1)))
                 w_hbm_frac = self.weight_split.hbm_frac if self.weight_split is not None else 1.0
                 cap = ev.check_hbm_capacity(
                     self.model, self.gpu, batch=cap_batch,
@@ -900,9 +911,8 @@ class Simulator(_StorageMixin, _OpsMixin):
                     staging_bytes=self.staging_peak,
                     weights_on_hbm_frac=w_hbm_frac,
                 )
-                row["hbm_fits"] = cap.fits
-                row["hbm_fit_message"] = cap.message
-        return row
+                return {"hbm_fits": cap.fits, "hbm_fit_message": cap.message}
+        return {}
 
     def segment_rows(self):
         rows = []
