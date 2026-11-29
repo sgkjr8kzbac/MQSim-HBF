@@ -28,7 +28,7 @@
 | J | 文档里的过时分支和状态 | `7d60224`、`c342171` |
 | 第三轮 | G2：`build_timeline` 改写成类；G12、G13：lifetime 模拟器的初始化和准入；E5：`evaluate()` 的线性层时间；I6：`cli.configure` | `d2fa7ed`、`d5720db`、`f798a76`、`0e6d7eb`、`eaba56f` |
 
-- **结果：** 共改 56 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2、F3 三项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 57 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2、F3 三项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 151 行（+1129、−1280）。G2 把闭包改写成类，多了很多 `self.`，所以净减少的行数比前两轮之后少；但最长的函数从 786 行降到 318 行（`evaluate()`），超过 100 行的函数从 20 个降到 18 个，`build_timeline`、`Simulator.__init__`、`_admit`、`evaluate()`、`cli.configure` 都明显变短。`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -104,6 +104,7 @@
 | G12 | `lifetime/sim/engine.py` 的 `Simulator.__init__`（214 行） | 大部分是逐个初始化状态数组，长但直白；其中 vLLM 空闲链表的初始化（约 18 行）和常驻权重放进各分区首段（约 50 行）两块自成一体，夹在中间不好读 | 抽成 `_init_vllm_pool`、`_place_resident_weights` 两个方法，调用位置不变 | 已改（第三轮） |
 | G13 | `lifetime/sim/ops.py` 的 `_admit`（166 行） | “按块前缀”和普通两条准入路径各写一遍：预留空间（加保护、`_space`、`_vllm_ensure`、try/finally）约 7 行，占用请求槽并计时 prefill 约 10 行 | 抽成 `_reserve`、`_occupy_slot` 两个方法，两条路径共用 | 已改（第三轮） |
 | G15 | `lifetime/sim/engine.py` 的 `summary`（144 行，第四轮） | 末尾常驻权重的统计列（约 20 行）和按运行批大小做的 HBM 容量检查（约 25 行）两段自成一体 | 抽成 `_weight_summary`、`_hbm_fit` 两个方法，返回要并入结果行的列 | 已改（第四轮） |
+| G16 | `lifetime/analytic.py` 的 `analytic`（175 行，第四轮） | “一个请求（或会话）分成哪些数据块，各自的页数、读次数和寿命”这段约 35 行（会话与非会话两种），夹在批大小迭代和逐 X 求速率之间 | 原样抽成 `_request_chunks`，返回数据块和死页数 | 已改（第四轮） |
 | G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 | G10 | `lifetime/interference.py` 的 `hbf_gaps`（prefetch 分支）与 `ext/system/evaluate.py` 的 `timeline`（prefetch 分支） | 同一个读/算重叠的递推（`r_end`、`c_end`）写了两遍，一个输出各层 HBF 空闲间隙，一个输出等待时间 | 两边初值类型不同（`0` 与 `0.0`），合并时稍不注意就会改变 CSV 里数字的写法，收益只有十来行，不改 | 不改 |
 | G11 | `lifetime/interference.py` 的 `_infer_geometry` | 由 MQSim 参数推算 die 数和每 die bank 数的规则与 `backends/rounds/analysis.py` 的 `plane_geometry` 相同 | 这里的输入是运行目录里 `parameters.json` 的字典而不是 `Config`，共用要多一层转换，不改 | 不改 |
@@ -199,6 +200,7 @@
 - **A7、I7：** 21 组运行逐字节相同；`test_batch`、`test_r12_placement`、`test_kvspec`、`test_hbf_write`、`test_quickstart`（含请求放置在 MQSim 上的路径）通过。
 - **I8：** 两份合成 Mooncake 轨迹（3000 个请求，带共享根块、逐轮变长并分叉的会话；一份有 10% 请求没有 `hash_ids`）× 3 种前缀模式 × 7 组参数（`min_prefix_count`、`block_tokens`、`max_requests`、时间窗口、`shift_start`）导出的记录与改前完全相同；`test_r7_requests`、`test_multistack` 中的导入测试通过。
 - **G15：** G12、G13 的 13 组运行和 6 组 TPOT 时钟运行逐字节相同；另加一组 `--attach replace --hbm-stacks 7`（走非默认封装的 HBM 容量检查）与改前逐字节相同。
+- **G16：** 8 组稳态公式运行（三种负载 × 两种格式 × 两个读干扰阈值；会话加 dedicated 和两种块大小；hbm_decode 加保留期；前缀加合并前缀读；Poisson 加 4 stack；hybrid 加 TPOT 时钟；CLA 加 fifo 干扰；不对齐加 die 分区加 suspend）改前、改后逐字节相同；21 组运行逐字节相同；`test_endurance` 通过。
 - **README 里的命令：** 能在本地跑的 5 条（`hbf run` 三条、带 `--set` 的一条、`hbf lifetime --analytic` 一条）都正常；`hbf check` 需要 MQSim、另一条需要外部 Mooncake 轨迹，没有跑。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。

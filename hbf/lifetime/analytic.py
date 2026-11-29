@@ -24,6 +24,50 @@ def _dead(geometry, c0, c1):
     return float(geometry.dead_pages(np.array([int(round(c0))]), np.array([int(round(c1))]))[0])
 
 
+def _request_chunks(geometry, w, *, sessions, calls, h0, n_in, n_out, prefix, rho, ppb, read_mult, call_s,
+                    hbm_out):
+    """Chunks of one request (or session) and its dead pages.
+
+    A chunk is (pages, cause, block reads over the chunk's life, life in s). Session data written in
+    call k is read in every later call; a request's pages are read for its whole output.
+    """
+    chunks = []
+    dead_total = 0.0
+    if sessions:
+        history = 0.0
+        for k in range(calls):
+            fresh = h0 + n_in if k == 0 else n_in
+            pre = (min(_written(geometry, history, history + fresh), _pages(geometry, history + fresh))
+                   if history > 0 else _written(geometry, 0, fresh))
+            dec = _written(geometry, history + fresh, history + fresh + n_out)
+            if history > 0:
+                dead_total += _dead(geometry, history, history + fresh)
+            dead_total += _dead(geometry, history + fresh, history + fresh + n_out)
+            later = calls - 1 - k
+            reads = (later + 1) * n_out * rho + later * ppb * read_mult
+            life = (later + 1) * (call_s + w.think_s) + w.retain_s
+            chunks.append((pre, "prefill", reads, life))
+            if not hbm_out:
+                chunks.append((dec, "decode", reads - n_out / 2 * rho, life))
+            history += fresh + n_out
+    else:
+        hit = w.prefix_share
+        pre_hit = (min(_written(geometry, prefix, prefix + n_in), _pages(geometry, prefix + n_in))
+                   if hit else 0.0)
+        own = hit * pre_hit + (1 - hit) * _written(geometry, 0, n_in)
+        dec_hit = _written(geometry, prefix + n_in, prefix + n_in + n_out) if hit else 0.0
+        dec = hit * dec_hit + (1 - hit) * _written(geometry, n_in, n_in + n_out)
+        dead_hit = _dead(geometry, prefix + n_in, prefix + n_in + n_out) if hit else 0.0
+        dead_total = hit * dead_hit + (1 - hit) * _dead(geometry, n_in, n_in + n_out)
+        life = call_s + w.retain_s
+        chunks.append((own, "prefill", n_out * rho, life))
+        if not hbm_out and dec > 0:
+            chunks.append((dec, "decode", n_out * rho, life))
+        if hbm_out:
+            dead_total = min(dead_total, own)
+    return chunks, dead_total
+
+
 def analytic(geometry, clock, workload, device=None, *, policy="packed", x_values=(1e6,), pe_limits=(1e4, 1e5, 1e6),
              share=1.0, hot=1.0, retention_s=86400.0, prefix_reads="per_request", t_prog=100000.0,
              t_bers=1000000.0, m5="gaps", suspend_ns=None, block_unit="die", stacks=1, align="row"):
@@ -87,40 +131,9 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
     tokens_per_s = calls_per_s * n_out
 
     # Chunks of one request (or session): (pages, cause, block reads over the chunk's life, life in s).
-    chunks = []
-    dead_total = 0.0
-    if sessions:
-        history = 0.0
-        for k in range(calls):
-            fresh = h0 + n_in if k == 0 else n_in
-            pre = (min(_written(geometry, history, history + fresh), _pages(geometry, history + fresh))
-                   if history > 0 else _written(geometry, 0, fresh))
-            dec = _written(geometry, history + fresh, history + fresh + n_out)
-            if history > 0:
-                dead_total += _dead(geometry, history, history + fresh)
-            dead_total += _dead(geometry, history + fresh, history + fresh + n_out)
-            later = calls - 1 - k
-            reads = (later + 1) * n_out * rho + later * ppb * read_mult
-            life = (later + 1) * (call_s + w.think_s) + w.retain_s
-            chunks.append((pre, "prefill", reads, life))
-            if not hbm_out:
-                chunks.append((dec, "decode", reads - n_out / 2 * rho, life))
-            history += fresh + n_out
-    else:
-        hit = w.prefix_share
-        pre_hit = (min(_written(geometry, prefix, prefix + n_in), _pages(geometry, prefix + n_in))
-                   if hit else 0.0)
-        own = hit * pre_hit + (1 - hit) * _written(geometry, 0, n_in)
-        dec_hit = _written(geometry, prefix + n_in, prefix + n_in + n_out) if hit else 0.0
-        dec = hit * dec_hit + (1 - hit) * _written(geometry, n_in, n_in + n_out)
-        dead_hit = _dead(geometry, prefix + n_in, prefix + n_in + n_out) if hit else 0.0
-        dead_total = hit * dead_hit + (1 - hit) * _dead(geometry, n_in, n_in + n_out)
-        life = call_s + w.retain_s
-        chunks.append((own, "prefill", n_out * rho, life))
-        if not hbm_out and dec > 0:
-            chunks.append((dec, "decode", n_out * rho, life))
-        if hbm_out:
-            dead_total = min(dead_total, own)
+    chunks, dead_total = _request_chunks(geometry, w, sessions=sessions, calls=calls, h0=h0, n_in=n_in, n_out=n_out,
+                                         prefix=prefix, rho=rho, ppb=ppb, read_mult=read_mult, call_s=call_s,
+                                         hbm_out=hbm_out)
     host_pages = sum(chunk[0] for chunk in chunks)
     rows = []
     for x in x_values:
