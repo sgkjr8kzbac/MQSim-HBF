@@ -18,9 +18,10 @@
 | E（G4） | `Clock.step` 两个分支共用 `evaluate` 调用和间隙计算 | `d167284` |
 | H | 过时的模块名和文件路径 | `991baa6` |
 | I | 报错信息、两处小精简 | `a80a8b9` |
-| K | lifetime 模拟的 `_written` 缓存（G5） | 见 git log |
+| K | lifetime 模拟的 `_written` 缓存（G5） | `561a17e` |
+| L | 测试代码的小整理 | 见 git log |
 
-- **结果：** 共改 30 项；G2、G3 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 33 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 和 `tests/` 净减少约 190 行（+311、−503）。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 
@@ -108,6 +109,15 @@
 | I2 | `frontend/trace/tokens.py` 的 `read_access`（`--access-csv`） | 表头不对、某行缺字段或数字写错时，不说期望的表头，也不说第几行；数字写错时只有 Python 的 `invalid literal for int()` | 报错带文件名、行号和期望的表头 | 已改（I 批） |
 | I3 | `lifetime/cli.py` 的 `configure` | 设备参数的命令行标记列表和 `load_device_cfg` 的覆盖字典，从同一对参数（`--read-ns`、`--aggregate-gb-s`）各建了一遍 | 先建覆盖字典，标记列表由它生成；`config.json` 的 `device_flags` 不变 | 已改（I 批） |
 | I4 | `run.py` 的 `resolved_run_config` | `isinstance(requests, BatchSpec)` 的三元表达式写了 10 次，`(generation or {})` 写了 4 次，`heads`、`batch` 是两层嵌套的三元表达式 | 先判定一次是请求放置还是 `--batch` 模拟，heads、batch 用一个 if 链求出，放置字段用一个小函数取默认值 | 已改（I 批） |
+
+### L. 测试代码
+
+| 编号 | 位置 | 问题 | 改法 | 状态 |
+|---|---|---|---|---|
+| L1 | `test_batch.py`、`test_endurance.py`、`test_kvspec.py`、`test_r14_weights.py`（2 个）、`test_timing.py` | 6 个未使用的导入 | 删除 | 已改（L 批） |
+| L2 | `test_selection.py` 的 Loki 测试 | 算了 `selected_blocks`（期望选中的块数）却没用，下面的断言直接写死 205 | 断言改用算出的值，并先断言它等于 205 | 已改（L 批） |
+| L3 | `test_plane.py` 的 `test_cache_read_priority_and_window` | 建了一个 `cfg` 没用（循环里另建了配置） | 删除 | 已改（L 批） |
+| L4 | `test_aic.py` 的 `_make_rows` 与 `test_packaging.py` 的 `_rows` | 两个构造假层行的辅助函数结构相同，只是默认值不同 | 可以合进 `conftest.py`，收益小，不改 | 不改 |
 
 ### F. 可能的问题（会改变输出，本分支不改，需要决定）
 

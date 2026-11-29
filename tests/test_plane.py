@@ -290,8 +290,6 @@ def test_cache_read_random_mixed_workloads(binary, evidence, seed):
 
 def test_cache_read_priority_and_window(binary, evidence):
     """Only cache-ready reads go ahead of queued data out, and nothing leaves before the window closes."""
-    cfg = load("1x4", planes=64, plane_rule="independent", read_plane_ns=10, coalesce_ns=500,
-               blocks_per_plane=64)
     reads = lambda lpas, op="R": tuple(Request(l, op) for l in lpas)
     mixed = [Batch(0, 0, 0, 0, reads(range(1024))), Batch(0, 1, 0, 700, reads(range(2048, 2100), "W")),
              Batch(0, 2, 0, 900, reads(range(1024, 2048)))]

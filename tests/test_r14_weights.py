@@ -6,9 +6,9 @@ import numpy as np
 import pytest
 
 from hbf.backends.rounds.analysis import analyze_trace
-from hbf.device.address import block_ids, place, split_stacks
+from hbf.device.address import block_ids, place
 from hbf.device.config import load as load_cfg
-from hbf.frontend.addrtrace import AddressTrace, TraceValidator, iter_trace, trace_for_stack, validate
+from hbf.frontend.addrtrace import AddressTrace, iter_trace, trace_for_stack, validate
 from hbf.frontend.kv.layouts import LAYOUTS
 from hbf.frontend.kv.tensors import Shape
 from hbf.frontend.trace.synthetic import generate

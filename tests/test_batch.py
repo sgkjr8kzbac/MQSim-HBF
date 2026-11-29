@@ -6,7 +6,6 @@ import pytest
 
 from hbf.frontend.kv.layouts import LAYOUTS
 from hbf.frontend.kv.tensors import Shape
-from hbf.frontend.trace.synthetic import generate
 from hbf.backends.rounds.analysis import analyze_accesses
 from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, check_write_order, generate_batch, partition_geometry, place_batch
 from hbf.cli import main

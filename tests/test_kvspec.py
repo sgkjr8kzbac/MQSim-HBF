@@ -12,7 +12,6 @@ from hbf.backends.rounds.analysis import analyze_accesses
 from hbf.cli import main
 from hbf.device.config import load
 from hbf.ext.kv_terms.kvspec import GroupedLayout, KVGroup, KVSpec, from_model, generate_grouped, parse_kvspec
-from hbf.frontend.pages import iter_layer_pages
 
 HBF_FLAGS = ["run", "--analysis-only", "--topology", "ocp", "--read-plane-ns", "0", "--coalesce-ns", "1", "--cache-read"]
 

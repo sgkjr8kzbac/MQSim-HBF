@@ -877,7 +877,6 @@ def test_k1_formats_demand_matches_phase_a_and_kv_bytes():
     from hbf.frontend.kv.tensors import Shape
     from hbf.frontend.trace.synthetic import generate
     from hbf.device.config import load
-    from hbf.frontend.kv.formats import parse_format
     from hbf.models import ModelSpec
     from hbf.frontend.pages import iter_layer_pages
 

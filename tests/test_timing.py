@@ -8,7 +8,7 @@ from hbf.frontend.kv.layouts import LAYOUTS
 from hbf.frontend.kv.tensors import Shape
 from hbf.frontend.trace.synthetic import generate
 from hbf.backends.rounds.analysis import Protocol, analyze_accesses
-from hbf.cli import main, pipeline
+from hbf.cli import main
 from hbf.device.config import load
 
 HBF_COMMANDS = {"read_plane_ns": 0, "coalesce_ns": 1, "cache_read": True}

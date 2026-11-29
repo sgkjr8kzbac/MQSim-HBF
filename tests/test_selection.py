@@ -324,9 +324,10 @@ def test_loki_channel_select_at_32k():
     v_pages = int((pages.tensor == layout.index["V"]).sum())
     # K_lo is read in full (512 pages vs 2,048 for full K); K_hi and V are read sparsely (~10%).
     assert k_lo_pages == 512
-    selected_blocks = -(-int(context // 16) * 1 // 10)  # ceil(2048 * 0.1) = 205
-    selected_tokens = 205 * 16
-    assert v_pages == 205 and 205 <= k_hi_pages < 450
+    selected_blocks = -(-(context // 16) // 10)  # ceil(2048 * 0.1) = 205
+    assert selected_blocks == 205
+    selected_tokens = selected_blocks * 16
+    assert v_pages == selected_blocks and selected_blocks <= k_hi_pages < 450
     assert pages.tensor_tokens == {"K_lo": context, "K_hi": selected_tokens, "V": selected_tokens}
     # No double-counting of K elements across scoring (K_lo) and exact (K_hi + V) phases.
     expected_elems = context * 32 + selected_tokens * 96 + selected_tokens * 128
