@@ -184,8 +184,15 @@ def geometry_for(model, kv_format=None, page_bytes=4096, *, kv_spec=None, contex
 
 @dataclass(frozen=True)
 class Device:
-    """One HBF stack for the endurance model. Capacity is independent of pages per block."""
-    banks: int = 1024  # default ocp: 16 banks x 4 dies x 16 host channels
+    """One HBF stack for the endurance model. Capacity is independent of pages per block.
+
+    When ``banks`` is omitted, bank/die/channel geometry is resolved from ``topology``
+    (default ``"ocp"``: 1,024 banks = 16 host channels x 4 dies x 16 banks/die).
+    Passing an explicit ``banks`` with the default ``topology="ocp"`` is permitted for
+    scaled-down unit tests; passing a non-default ``topology`` together with a
+    conflicting ``banks`` raises ``ValueError``.
+    """
+    banks: int | None = None
     pages_per_block: int = 256
     page_bytes: int = 4096  # spec section 4.1
     capacity_gib: float = 512.0  # spec Table 3: 512 GiB per stack
@@ -196,6 +203,23 @@ class Device:
     topology: str = "ocp"
 
     def __post_init__(self):
+        if self.banks is None or self.topology != "ocp":
+            from ..device.config import load
+            preset = load(self.topology)
+            if self.banks is None:
+                object.__setattr__(self, "banks", preset.units)
+            elif (self.banks != preset.units and self.dies is None
+                  and self.banks_per_die is None and self.host_channels is None):
+                raise ValueError(
+                    f"banks={self.banks} conflicts with topology {self.topology!r} "
+                    f"({preset.units} banks); omit banks or pass explicit dies/banks_per_die"
+                )
+            if self.banks == preset.units:
+                if self.dies is None and self.banks_per_die is None:
+                    object.__setattr__(self, "dies", preset.hbf_dies)
+                    object.__setattr__(self, "banks_per_die", preset.banks_per_die)
+                if self.host_channels is None:
+                    object.__setattr__(self, "host_channels", preset.host_channels)
         if self.partition not in PARTITIONS:
             raise ValueError(f"partition must be one of {', '.join(PARTITIONS)}")
         if min(self.banks, self.pages_per_block, self.page_bytes) < 1 or self.capacity_gib <= 0:

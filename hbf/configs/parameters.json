@@ -64,6 +64,7 @@
       "channels": 16,
       "chips": 1,
       "planes": 32,
+      "blocks_per_plane": 1024,
       "address_map": "ocp",
       "plane_rule": "independent",
       "read_plane_ns": 0,

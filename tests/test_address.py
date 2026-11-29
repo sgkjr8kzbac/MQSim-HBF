@@ -135,3 +135,34 @@ def test_lifetime_die_partition_uses_preset_banks_per_die(tmp_path):
         assert {"tpot_m5_die_ms", "max_step_extra_die_ms", "tpot_m5_bank_ms", "max_step_extra_bank_ms"} <= set(rows[0])
         report = (tmp_path / preset / "report.md").read_text()
         assert preset in report and "TPOT′(die)" in report and "TPOT′(bank)" in report
+
+
+def test_ocp_presets_have_512_gib_capacity():
+    """R10 review fix: ocp, ocp-16x64, and ocp-16x32 all represent a 512 GiB HBF stack."""
+    expected_bytes = 512 * 1024**3
+    for preset in ("ocp", "ocp-16x64", "ocp-16x32"):
+        cfg = load(preset)
+        physical_bytes = cfg.units * cfg.blocks_per_plane * cfg.pages_per_block * cfg.page_bytes
+        assert physical_bytes == expected_bytes, (
+            f"{preset}: expected {expected_bytes} B (512 GiB), got {physical_bytes} B"
+        )
+
+
+def test_lifetime_device_topology_resolution_and_mismatch_guard():
+    """R10 review fix: Device(topology=...) resolves preset geometry and rejects conflicting banks."""
+    from hbf.lifetime.geometry import Device
+
+    for preset in ("ocp", "ocp-16x64", "ocp-16x32"):
+        via_preset = Device(topology=preset, partition="die")
+        via_config = Device.from_config(load(preset), partition="die")
+        assert via_preset == via_config
+
+    assert Device() == Device(topology="ocp")
+    # Scaled-down tests with default topology="ocp" and explicit banks remain supported.
+    scaled = Device(banks=64, pages_per_block=8, capacity_gib=1.0)
+    assert (scaled.banks, scaled.effective_dies, scaled.effective_banks_per_die) == (64, 4, 16)
+    # Conflicting explicit banks with a non-default topology must raise.
+    with pytest.raises(ValueError, match="conflicts with topology"):
+        Device(topology="ocp-16x32", banks=1024)
+    with pytest.raises(ValueError, match="conflicts with topology"):
+        Device(topology="ocp-16x64", banks=512)
