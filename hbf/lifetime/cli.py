@@ -218,17 +218,11 @@ def configure(args):
                 if args.block_tokens is not None and any(args.block_tokens % tpp for tpp in geo.tpp):
                     raise ValueError(f"--block-tokens ({args.block_tokens}) must be a multiple of every HBF "
                                      f"tensor's tokens per page ({geo.tpp}) for {model.name}/{fmt}")
-    device_flags = []
-    if args.topology != "ocp":
-        device_flags += ["--topology", args.topology]
-    for flag, value in (("--read-ns", args.read_ns), ("--aggregate-gb-s", args.aggregate_gb_s)):
-        if value is not None:
-            device_flags += [flag, str(value)]
-    dev_overrides = {}
-    if args.read_ns is not None:
-        dev_overrides["read_ns"] = args.read_ns
-    if args.aggregate_gb_s is not None:
-        dev_overrides["aggregate_gb_s"] = args.aggregate_gb_s
+    dev_overrides = {key: value for key, value in (("read_ns", args.read_ns), ("aggregate_gb_s", args.aggregate_gb_s))
+                     if value is not None}
+    device_flags = ["--topology", args.topology] if args.topology != "ocp" else []
+    for key, value in dev_overrides.items():
+        device_flags += ["--" + key.replace("_", "-"), str(value)]
     dev_cfg = load_device_cfg(args.topology, **dev_overrides)
     generation = {}
     if args.mode != "dense":

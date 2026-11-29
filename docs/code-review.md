@@ -1,12 +1,27 @@
 # 代码审查与精简记录
 
-2026-11-29 起，在分支 `claude/code-cleanup`（从 master `5429fc3` 切出）上进行。做法是先把发现的问题记在这里并提交，再逐项修改；每项改完都跑相关测试，每批改完再跑一次全量测试。改完的项在“状态”列标“已改”，并写上提交号。
+2026-11-29 起，在分支 `claude/code-cleanup`（从 master `5429fc3` 切出）上进行。做法是先把发现的问题记在这里并提交，再逐项修改；每项改完都跑相关测试，每批改完再跑一次全量测试。改完的项在“状态”列标“已改”和所属批次，批次对应的提交见下表。
 
 原则：
 
 - **只精简，不改结果。** 所有改动都不应改变任何数值输出、CSV 列或 `config.json`/`meta.json` 的内容和键顺序。会改变输出的问题只记录，不在这里改。
 - **基线：** master `5429fc3` 上全量 pytest（单进程）687 passed、1 skipped、3 xfailed，用时 11 分钟。
 - **工具：** `ruff`（F、B、SIM、UP、PERF、RUF 规则）、`vulture`（死代码）、`pylint --enable=duplicate-code`（重复代码块）。之后再人工通读 `hbf/cli.py`、`hbf/run.py`、`hbf/lifetime/cli.py`。
+
+## 概况
+
+| 批次 | 内容 | 提交 |
+|---|---|---|
+| 记录 | 第一轮发现 | `f1446c4` |
+| A | 未使用的导入、变量、常量、属性 | `23a41c2` |
+| B、C、E | 去重、精简接口面、`evaluate()` 和 `aic.py` 的小精简 | `bda7b0c` |
+| E（G4） | `Clock.step` 两个分支共用 `evaluate` 调用和间隙计算 | `d167284` |
+| H | 过时的模块名和文件路径 | `991baa6` |
+| I | 报错信息、两处小精简 | 见 git log |
+
+- **结果：** 共改 29 项；G2、G3 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **代码量：** `hbf/` 和 `tests/` 净减少约 190 行（+311、−503）。
+- **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 
 ## 第一轮发现
 
@@ -81,11 +96,23 @@
 
 设计文档（`docs/design/*.md`）里的旧名是当时的记录，不改。
 
+### I. 报错信息及其他
+
+用 51 组边界参数（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3、I4 是顺手做的小精简。
+
+| 编号 | 位置 | 问题 | 改法 | 状态 |
+|---|---|---|---|---|
+| I1 | `frontend/trace/synthetic.py` 的 `generate` | `--fraction 1.5`、`--steps 0`、`--select-tokens 0`、`--count 0` 等十种情况都只报 “Invalid generator parameters” | 保留这个前缀，后面列出每个不合法的参数和取值范围 | 已改（I 批） |
+| I2 | `frontend/trace/tokens.py` 的 `read_access`（`--access-csv`） | 表头不对、某行缺字段或数字写错时，不说期望的表头，也不说第几行；数字写错时只有 Python 的 `invalid literal for int()` | 报错带文件名、行号和期望的表头 | 已改（I 批） |
+| I3 | `lifetime/cli.py` 的 `configure` | 设备参数的命令行标记列表和 `load_device_cfg` 的覆盖字典，从同一对参数（`--read-ns`、`--aggregate-gb-s`）各建了一遍 | 先建覆盖字典，标记列表由它生成；`config.json` 的 `device_flags` 不变 | 已改（I 批） |
+| I4 | `run.py` 的 `resolved_run_config` | `isinstance(requests, BatchSpec)` 的三元表达式写了 10 次，`(generation or {})` 写了 4 次，`heads`、`batch` 是两层嵌套的三元表达式 | 先判定一次是请求放置还是 `--batch` 模拟，heads、batch 用一个 if 链求出，放置字段用一个小函数取默认值 | 已改（I 批） |
+
 ### F. 可能的问题（会改变输出，本分支不改，需要决定）
 
 | 编号 | 位置 | 现象 | 影响 |
 |---|---|---|---|
 | F1 | `evaluate()` 里 `link_bytes_l` | 权重在轨迹里（`weights_in_trace`）时，共享链路下限按 `burst_bytes × stacks` 计算，其中的 KV 部分乘的是 stacks；权重不在轨迹里时，KV 乘的是 `scale = B / ceil(B/N)`。B 能被 N 整除时两者相等；不能整除时，前者把 KV 多算了一点 | 只在同时满足“设了 `--shared-link-gb-s`、`--weights hbf/split`、B 不能被 stacks 整除”时出现，结果偏保守。要改的话写成 `kv_burst_l × scale + 该层权重总字节` |
+| F2 | `lifetime/analytic.py` 的 `analytic` | 批大小用不动点迭代求（最多 40 轮）。若 40 轮内不收敛（例如在两个值之间来回跳），循环结束时 `b` 已更新为新值，而 `step`、`tpot` 仍是按上一轮的 `b` 算的，两者对不上 | 只在迭代不收敛时出现，没有遇到过。要改的话可以在不收敛时取最后两轮的较大值并重算一次 `step`，或者报警告 |
 
 ### D. 待审查
 
@@ -105,5 +132,6 @@
 - **E 批（含 G1）：** 144 组默认选项对照、576 组权重对照都与改前相同；21 组运行逐字节相同（c8 确认走的是 AIC 查表）；`test_aic.py` 在有 AIC 表时 8 项通过。
 - **G4：** 6 组走 TPOT 时钟的 lifetime 运行（含 `--kv-spec hybrid` 的按层几何、`--weights hbf/split`、`--stack-policy striped/per_request`、`--ucie-grade`、`--shared-link-gb-s`、`--overlap prefetch:1`），改前（批 A 的工作树）和改后逐字节相同。
 - **H 批：** 21 组运行里，3 组 lifetime 的 `report.md` 只差 H3 那一个路径；6 组 TPOT 时钟运行同样只差这一处；其余文件逐字节相同。`hbf system --help`、`hbf interference --help` 显示新的 `prog`。
+- **I 批：** 21 组运行逐字节相同；另外 3 组不带 `--model` 的批量运行（两组请求放置、一组 `--batch` 模拟加 `--access-csv`）的 `config.json` 与改前相同；lifetime 的默认和 `--topology ocp-16x64 --read-ns 3000 --aggregate-gb-s 1024` 两组 `config.json` 相同。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **不涉及 MQSim 的 13 个测试文件**（system、sweep、batch、kvspec、selection、formats、imports、core_without_ext、packaging、engine、endurance、timing、interference）：387 passed。

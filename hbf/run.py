@@ -260,7 +260,21 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
     """Build the structured resolved config dict written to ``config.json`` for every run."""
     from dataclasses import asdict
     from .device.config import topology_name
-    from .frontend.kv.placement import BatchSpec
+    generation = generation or {}
+    placed = requests if isinstance(requests, BatchSpec) else None  # request placement (BatchSpec)
+    emulated = requests if isinstance(requests, tuple) else None    # --batch emulation (per stack, heads)
+
+    def placement(field, default):
+        return default if placed is None else getattr(placed, field)
+
+    if system:
+        heads, batch = system["heads"], system["batch"]
+    elif emulated is not None:
+        heads, batch = emulated[1], emulated[0]
+    elif placed is not None:
+        heads, batch = shape.kv_heads // max(1, len(placed.requests)), len(placed.requests)
+    else:
+        heads, batch = shape.kv_heads, 1
     return {
         "device": {
             "topology": topology_name(cfg),
@@ -288,36 +302,27 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
             "prefill": bool(prefill_layout),
             "plane_groups": list(plane_groups),
             "protocol": None if protocol is None else asdict(protocol),
-            "generation": {k: v for k, v in (generation or {}).items()
+            "generation": {k: v for k, v in generation.items()
                            if k not in ("select_static", "reuse", "query_groups", "full_tensors",
                                         "channel_groups", "channels")},
         },
         "kv": {
             "model": system["model"].name if system else None,
             "layers": shape.layers,
-            "heads": system["heads"] if system else (
-                requests[1] if isinstance(requests, tuple) else (
-                    shape.kv_heads // max(1, len(requests.requests)) if isinstance(requests, BatchSpec)
-                    else shape.kv_heads
-                )
-            ),
+            "heads": heads,
             "head_dim": shape.head_dim,
             "context": shape.context,
             "layout": layout_name,
             "format": kv_format.name if kv_format else None,
         },
         "placement": {
-            "batch": system["batch"] if system else (
-                requests[0] if isinstance(requests, tuple) else (
-                    len(requests.requests) if isinstance(requests, BatchSpec) else 1
-                )
-            ),
+            "batch": batch,
             "stacks": system["stacks"] if system else 1,
             # The plain Phase A layout keeps its historical label in serialized metadata.
-            "alloc": requests.allocation if isinstance(requests, BatchSpec) else "layer_major",
-            "partition": requests.partition if isinstance(requests, BatchSpec) else "none",
-            "align": requests.align if isinstance(requests, BatchSpec) else "stagger",
-            "flush_order": requests.flush_order if isinstance(requests, BatchSpec) else "rotate",
+            "alloc": placement("allocation", "layer_major"),
+            "partition": placement("partition", "none"),
+            "align": placement("align", "stagger"),
+            "flush_order": placement("flush_order", "rotate"),
             "check_writes": check_writes,
         },
         "backend": {
@@ -329,14 +334,14 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
             ),
             "kv_terms": {
                 "kv_spec": kv_spec.name if kv_spec is not None else None,
-                "select_static": bool((generation or {}).get("select_static", False)),
-                "reuse": (generation or {}).get("reuse", 0.0),
-                "query_groups": (generation or {}).get("query_groups", 1),
-                "full_tensors": (generation or {}).get("full_tensors"),
-                "frontiers": requests.frontiers if isinstance(requests, BatchSpec) else "single",
-                "prefix_tokens": requests.prefix_tokens if isinstance(requests, BatchSpec) else 0,
-                "prefix_groups": requests.prefix_groups if isinstance(requests, BatchSpec) else 1,
-                "prefix_reads": requests.prefix_reads if isinstance(requests, BatchSpec) else "coalesced",
+                "select_static": bool(generation.get("select_static", False)),
+                "reuse": generation.get("reuse", 0.0),
+                "query_groups": generation.get("query_groups", 1),
+                "full_tensors": generation.get("full_tensors"),
+                "frontiers": placement("frontiers", "single"),
+                "prefix_tokens": placement("prefix_tokens", 0),
+                "prefix_groups": placement("prefix_groups", 1),
+                "prefix_reads": placement("prefix_reads", "coalesced"),
             },
         },
     }

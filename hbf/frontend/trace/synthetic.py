@@ -34,15 +34,23 @@ def generate(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, unit=0
     if mode not in REGISTRY.modes:
         if mode in ("channel_select",):
             raise REGISTRY.missing_error("mode", mode)
-        raise ValueError("Invalid generator parameters")
+        raise ValueError(f"Invalid generator parameters: unknown mode {mode!r}")
     shape = layout.shape
-    if (steps <= 0 or not 0 < fraction <= 1 or count <= 0
-            or not 0 <= hot_fraction <= 1 or not 1 <= hot_units <= cfg.units
-            or not 0 <= unit < cfg.units or type(select_tokens) is not int or select_tokens <= 0
-            or type(select_static) is not bool
-            or isinstance(reuse, bool) or not isinstance(reuse, (int, float)) or not 0 <= reuse <= 1
-            or type(query_groups) is not int or query_groups < 1):
-        raise ValueError("Invalid generator parameters")
+    problems = [message for ok, message in (
+        (steps > 0, "--steps must be positive"),
+        (0 < fraction <= 1, "--fraction must be in (0, 1]"),
+        (count > 0, "--count must be positive"),
+        (0 <= hot_fraction <= 1, "--hot-fraction must be in [0, 1]"),
+        (1 <= hot_units <= cfg.units, f"--hot-units must be in [1, {cfg.units}]"),
+        (0 <= unit < cfg.units, f"--unit must be in [0, {cfg.units})"),
+        (type(select_tokens) is int and select_tokens > 0, "--select-tokens must be a positive integer"),
+        (type(select_static) is bool, "select_static must be True or False"),
+        (not isinstance(reuse, bool) and isinstance(reuse, (int, float)) and 0 <= reuse <= 1,
+         "--reuse must be a number in [0, 1]"),
+        (type(query_groups) is int and query_groups >= 1, "--query-groups must be a positive integer"),
+    ) if not ok]
+    if problems:
+        raise ValueError("Invalid generator parameters: " + "; ".join(problems))
     if (select_static or reuse or query_groups != 1) and mode not in ("uniform_tokens", "uniform_pages", "channel_select"):
         raise ValueError("select_static, reuse and query_groups apply to uniform_tokens, uniform_pages and channel_select only")
     if (channels is not None or channel_groups) and mode != "channel_select":

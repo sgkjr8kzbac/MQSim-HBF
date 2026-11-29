@@ -40,8 +40,13 @@ def read_access(path):
         reader = csv.DictReader(stream)
         names = [field.name for field in fields(Access)]
         if reader.fieldnames != names:
-            raise ValueError("Invalid logical access CSV header")
+            raise ValueError(f"Invalid logical access CSV header in {path}: expected {','.join(names)}")
         for row in reader:
             if None in row or None in row.values():
-                raise ValueError("Invalid logical access CSV row")
-            yield Access(**{key: val if key in {"op", "kind"} else int(val) for key, val in row.items()})
+                raise ValueError(f"Invalid logical access CSV row at line {reader.line_num} of {path}: "
+                                 f"expected {len(names)} fields")
+            try:
+                access = Access(**{key: val if key in {"op", "kind"} else int(val) for key, val in row.items()})
+            except ValueError as error:
+                raise ValueError(f"Invalid logical access CSV row at line {reader.line_num} of {path}: {error}") from None
+            yield access
