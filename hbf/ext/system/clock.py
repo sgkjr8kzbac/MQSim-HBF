@@ -3,6 +3,7 @@ import math
 
 import numpy as np
 
+from ...frontend.weights import resolve_weight_split
 from ...lifetime.clock import StepClock, StepTime, stack_link_floor_ns, stack_read_load
 from ...lifetime.geometry import F1
 from ...lifetime.interference import hbf_gaps
@@ -28,6 +29,19 @@ class Clock(StepClock):
         self.options = options or SystemOptions()
         self.read_ns, self.banks, self.stacks = read_ns, banks, stacks
         self.packaging = resolve_packaging(self.gpu, self.options, self.stacks)
+        self.weight_split = resolve_weight_split(
+            self.model, self.options.weights,
+            weight_hbf_frac=self.options.weight_hbf_frac,
+            weight_hbf_layers=self.options.weight_hbf_layers,
+        )
+        self._weight_layer_pages = tuple(
+            math.ceil(b / getattr(geometry, "page_bytes", 4096)) if b > 0 else 0
+            for b in self.weight_split.layer_hbf_bytes
+        )
+        self._weight_layer_rounds = tuple(
+            math.ceil(p / (self.stacks * self.banks)) if p > 0 else 0
+            for p in self._weight_layer_pages
+        )
         self.layer_ns, self.round_ns, self.balance = layer_ns, round_ns, balance
         self.ratios = dict(ratios or {})
         self.selection, self.kv_format = selection, kv_format
@@ -52,6 +66,13 @@ class Clock(StepClock):
                 "effective_hbm_gb_s": self.packaging.gpu.hbm_gb_s,
                 "base_die_sram_mib": self.packaging.base_die_sram_mib,
                 "ucie_grade": self.ucie_grade, "shared_link_gb_s": self.shared_link_gb_s}
+        if self.weight_split.has_hbf_weights:
+            desc.update({
+                "weights": self.options.weights,
+                "weight_hbf_gb": self.weight_split.total_hbf_bytes / 1e9,
+                "weight_hbm_gb": self.weight_split.total_hbm_bytes / 1e9,
+                "weight_hbf_frac": self.weight_split.hbf_frac,
+            })
         if self.options.timing == "aic":
             from .aic import DEFAULT_FRAMEWORK, DEFAULT_VERSION, load_aic_tables
             tables = load_aic_tables(
@@ -150,18 +171,33 @@ class Clock(StepClock):
                     if all_stacks else
                     {"batch": b * self.stacks, "stacks": self.stacks, "analysis_batch": b,
                      "selection": self.selection, "kv_format": self.kv_format})
+            if self.weight_split.has_hbf_weights:
+                meta |= {
+                    "hbf_banks": self.banks, "hbf_read_ns": self.read_ns,
+                    "hbf_round_ns": self.round_ns, "hbf_layer_ns": self.layer_ns,
+                    "hbf_page_bytes": getattr(geo, "page_bytes", 4096),
+                    "ucie_grade": self.ucie_grade, "host_channels": self.host_channels,
+                }
             result = evaluate(rows, self.model, self.gpu, self.options, meta)
             row, layers = result.steps[0], result.layers
             attn = [x["attn_staged_ns" if self.options.staged else "attn_ns"] for x in layers]
+            h_eff = [x["hbf_est_ns"] for x in layers] if self.weight_split.has_hbf_weights else h
             if math.isfinite(row["tpot_hbf_est_ns"]):
-                gaps = hbf_gaps(h, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
+                gaps = hbf_gaps(h_eff, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
                                 self.options.overlap, self.options.staged)
-                gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h) - sum(gaps))
+                gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h_eff) - sum(gaps))
             else:
                 gaps = [math.inf] * len(layers)
+            if self.weight_split.has_hbf_weights:
+                eff_rounds = tuple(r_l + w_r for r_l, w_r in zip(layer_rounds, self._weight_layer_rounds))
+                w_pages_mean = sum(self._weight_layer_pages) / len(self._weight_layer_pages)
+                eff_pages_mean = float(layer_pages.mean()) + (w_pages_mean if all_stacks else w_pages_mean / self.stacks)
+            else:
+                eff_rounds = layer_rounds
+                eff_pages_mean = float(layer_pages.mean())
             out = StepTime(row["tpot_hbf_est_ns"], row["gpu_ns"], row["tpot_hbm_ns"],
-                           sum(h) / len(h), tuple(gaps), float(layer_pages.mean()),
-                           max(layer_rounds) if layer_rounds else 0, b, layer_rounds)
+                           sum(h_eff) / len(h_eff), tuple(gaps), eff_pages_mean,
+                           max(eff_rounds) if eff_rounds else 0, b, eff_rounds)
             self.cache[key] = out
             return out
         per_req = geo.per_request_row_pages(hbf_ctx) * share
@@ -196,16 +232,33 @@ class Clock(StepClock):
                 if all_stacks else
                 {"batch": b * self.stacks, "stacks": self.stacks, "analysis_batch": b,
                  "selection": self.selection, "kv_format": self.kv_format})
+        if self.weight_split.has_hbf_weights:
+            meta |= {
+                "hbf_banks": self.banks, "hbf_read_ns": self.read_ns,
+                "hbf_round_ns": self.round_ns, "hbf_layer_ns": self.layer_ns,
+                "hbf_page_bytes": getattr(geo, "page_bytes", 4096),
+                "ucie_grade": self.ucie_grade, "host_channels": self.host_channels,
+            }
         result = evaluate(rows, self.model, self.gpu, self.options, meta)
         row, layers = result.steps[0], result.layers
         attn = [x["attn_staged_ns" if self.options.staged else "attn_ns"] for x in layers]
-        h = [est] * len(layers)
+        h = [x["hbf_est_ns"] for x in layers] if self.weight_split.has_hbf_weights else [est] * len(layers)
         if math.isfinite(row["tpot_hbf_est_ns"]):
             gaps = hbf_gaps(h, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
                             self.options.overlap, self.options.staged)
             gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h) - sum(gaps))
         else:
             gaps = [math.inf] * len(layers)
-        out = StepTime(row["tpot_hbf_est_ns"], row["gpu_ns"], row["tpot_hbm_ns"], est, tuple(gaps), pages, rounds, b)
+        if self.weight_split.has_hbf_weights:
+            eff_rounds = rounds + max(self._weight_layer_rounds, default=0)
+            w_pages_mean = sum(self._weight_layer_pages) / len(self._weight_layer_pages)
+            eff_pages = pages + (w_pages_mean if all_stacks else w_pages_mean / self.stacks)
+            h_mean = sum(h) / len(h)
+        else:
+            eff_rounds = rounds
+            eff_pages = pages
+            h_mean = est
+        out = StepTime(row["tpot_hbf_est_ns"], row["gpu_ns"], row["tpot_hbm_ns"], h_mean, tuple(gaps),
+                       eff_pages, eff_rounds, b)
         self.cache[key] = out
         return out

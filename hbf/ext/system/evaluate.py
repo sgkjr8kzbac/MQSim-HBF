@@ -11,7 +11,9 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+from ...frontend.weights import WEIGHT_MODES, resolve_weight_split, validate_weight_options
 from ...lifetime.clock import stack_link_floor_ns
+from ...lifetime.geometry import F1
 from ...models import load_model
 from ...util import _plain, parse_overlap, write_table
 from .aic import (DEFAULT_FRAMEWORK, DEFAULT_VERSION, load_aic_tables, model_hbm_decode_attn_ns,
@@ -22,7 +24,7 @@ NS = 1e9
 MIB = 1024 * 1024
 KV_CONSUME = ("stream", "staged")
 SELECTIONS = ("static", "dynamic")
-WEIGHTS = ("hbm", "hbf")
+WEIGHTS = WEIGHT_MODES
 TIMINGS = ("roofline", "aic")
 ATTACHS = ("cascade", "replace", "hbf_only")
 ROW_KEYS = ("step", "layer", "est_ns", "bound_ns", "burst_bytes", "hbm_bytes", "attended_tokens", "dequant_ops",
@@ -34,7 +36,9 @@ REQUIRED_ROW_KEYS = ("step", "layer", "bound_ns", "burst_bytes", "attended_token
 class SystemOptions:
     overlap: str = "serial"  # serial | prefetch:<d> | ideal
     kv_consume: str = "stream"  # serial and ideal: attention streams HBF pages or reads them staged in HBM
-    weights: str = "hbm"
+    weights: str = "hbm"  # hbm | hbf | split
+    weight_hbf_frac: float | None = None
+    weight_hbf_layers: int | None = None
     timing: str = "roofline"  # roofline | aic
     aic_framework: str | None = None
     aic_version: str | None = None
@@ -49,10 +53,11 @@ class SystemOptions:
         parse_overlap(self.overlap)
         if self.kv_consume not in KV_CONSUME:
             raise ValueError(f"kv_consume must be one of {', '.join(KV_CONSUME)}")
-        if self.weights not in WEIGHTS:
-            raise ValueError(f"weights must be one of {', '.join(WEIGHTS)}")
-        if self.weights == "hbf":
-            raise NotImplementedError("Weights on HBF (OCP spec section 13) are not implemented; use weights=hbm")
+        validate_weight_options(
+            self.weights,
+            weight_hbf_frac=self.weight_hbf_frac,
+            weight_hbf_layers=self.weight_hbf_layers,
+        )
         if self.timing not in TIMINGS:
             raise ValueError(f"timing must be one of {', '.join(TIMINGS)}")
         if self.attach not in ATTACHS:
@@ -253,7 +258,7 @@ def check_hbm_capacity(
     hbf_stacks: int = 1,
     hbm_kv_bytes: float = 0.0,
     staging_bytes: float = 0.0,
-    weights_on_hbm_frac: float = 1.0,
+    weights_on_hbm_frac: float | None = None,
     act_bytes: int = 2,
 ) -> HbmCapacityReport:
     """Check whether model weights, decode activations/workspace, staging, and HBM-pinned KV fit.
@@ -263,9 +268,10 @@ def check_hbm_capacity(
     aggregate base-die SRAM (``base_die_sram_mib * hbf_stacks``), while any remaining HBM-resident
     weights or HBM-pinned KV require HBM (failing when ``> 0``).
 
-    ``weights_on_hbm_frac`` (in ``[0, 1]``) allows R14 to pass ``0.0`` (all weights on HBF) or a
-    split fraction without duplicating capacity checks. Raises ``ValueError`` when
-    ``options.strict_hbm_fit`` is ``True`` and capacity is exceeded.
+    ``weights_on_hbm_frac`` (in ``[0, 1]``) overrides the fraction derived from ``options.weights``
+    (defaulting to ``resolve_weight_split(model, options.weights, ...).hbm_frac``, which is ``1.0``
+    for ``weights='hbm'``). Raises ``ValueError`` when ``options.strict_hbm_fit`` is ``True`` and
+    capacity is exceeded.
     """
     opts = options or SystemOptions()
     pkg = resolve_packaging(gpu, opts, hbf_stacks)
@@ -276,9 +282,16 @@ def check_hbm_capacity(
         raise ValueError(f"kv_format must be a string, got {kv_format!r}")
     hbm_kv = float(_number(hbm_kv_bytes, "hbm_kv_bytes"))
     staging = float(_number(staging_bytes, "staging_bytes"))
-    w_frac = float(_number(weights_on_hbm_frac, "weights_on_hbm_frac"))
-    if w_frac > 1.0:
-        raise ValueError(f"weights_on_hbm_frac must be in [0, 1], got {weights_on_hbm_frac!r}")
+    if weights_on_hbm_frac is None:
+        w_frac = resolve_weight_split(
+            model, opts.weights,
+            weight_hbf_frac=opts.weight_hbf_frac,
+            weight_hbf_layers=opts.weight_hbf_layers,
+        ).hbm_frac
+    else:
+        w_frac = float(_number(weights_on_hbm_frac, "weights_on_hbm_frac"))
+        if w_frac > 1.0:
+            raise ValueError(f"weights_on_hbm_frac must be in [0, 1], got {weights_on_hbm_frac!r}")
 
     weights_bytes = float(model.weights_bytes) * w_frac
     act_ws_bytes = float(decode_activation_workspace_bytes(model, b, act_bytes=act_bytes))
@@ -465,6 +478,27 @@ def _finite_ratio(num, den):
     return num / den
 
 
+def _weight_hbf_time_ns(nbytes, *, stacks, banks, read_ns, round_ns, layer_ns, page_bytes,
+                        ucie_grade=None, host_channels=16, shared_link_gb_s=None,
+                        include_layer_overhead=False):
+    """HBF read time ``(est_ns, bound_ns, rounds)`` of FLINT-striped resident weights."""
+    if nbytes <= 0:
+        return 0.0, 0.0, 0
+    pages = math.ceil(nbytes / page_bytes)
+    rounds = math.ceil(pages / (stacks * banks))
+    bound = rounds * read_ns
+    est = (layer_ns if include_layer_overhead else 0.0) + round_ns * rounds
+    if ucie_grade is not None or shared_link_gb_s is not None:
+        link_floor = stack_link_floor_ns(
+            nbytes / stacks, nbytes,
+            ucie_grade=ucie_grade, host_channels=host_channels,
+            shared_link_gb_s=shared_link_gb_s,
+        )
+        bound = max(bound, link_floor)
+        est = max(est, link_floor)
+    return est, bound, rounds
+
+
 def timeline(h, pre, attn, post, overlap="serial", staged=False):
     """Layer time T and HBF wait of one step from per-layer lists (ns).
 
@@ -492,6 +526,24 @@ def timeline(h, pre, attn, post, overlap="serial", staged=False):
     return (c_end[-1] if c_end else 0), sum(waits), waits
 
 
+def _timeline_with_weights(h_kv, h_w_pre, h_w_post, pre, attn, post, overlap="serial", staged=False):
+    """Layer time T and HBF wait when HBF supplies both KV and resident layer weights."""
+    mode, _ = parse_overlap(overlap)
+    layers = range(len(h_kv))
+    if mode == "serial" and not staged:
+        waits = [
+            max(0.0, h_w_pre[l] - pre[l]) + max(0.0, h_kv[l] - attn[l]) + max(0.0, h_w_post[l] - post[l])
+            for l in layers
+        ]
+        total = sum(
+            max(pre[l], h_w_pre[l]) + max(attn[l], h_kv[l]) + max(post[l], h_w_post[l])
+            for l in layers
+        )
+        return total, sum(waits), waits
+    h_tot = [h_kv[l] + h_w_pre[l] + h_w_post[l] for l in layers]
+    return timeline(h_tot, pre, attn, post, overlap, staged)
+
+
 def evaluate(layer_rows, model, gpu, options, meta):
     """Per-layer and per-step decode times for compute batch B (see SystemResult).
 
@@ -499,21 +551,40 @@ def evaluate(layer_rows, model, gpu, options, meta):
     terms scale by B / b, HBF times do not (stacks read in parallel). ``meta`` holds batch, stacks,
     analysis_batch, selection, kv_format, kv_bytes_per_request and hbm_tier_bytes_per_request.
     """
+    raw_meta = dict(meta)
     meta = system_meta(meta)
     if options.mode == "prefetch" and meta["selection"] != "static":
         raise ValueError("Prefetching the next layer's KV needs a static (query-independent) selection; "
                          f"selection is {meta['selection'] or 'not given'}")
+    weight_split = resolve_weight_split(
+        model, options.weights,
+        weight_hbf_frac=options.weight_hbf_frac,
+        weight_hbf_layers=options.weight_hbf_layers,
+    )
+    has_hbf_weights = weight_split.has_hbf_weights
+    weights_in_trace = bool(raw_meta.get("weights_in_trace", False))
+    lm_head_rows = {}
+    if weights_in_trace:
+        filtered = []
+        for r in layer_rows:
+            if r.get("layer") == model.layers:
+                lm_head_rows[_count(r["step"], "step")] = r
+            else:
+                filtered.append(r)
+        layer_rows = filtered
+
     pkg = resolve_packaging(gpu, options, meta["stacks"])
     eff_gpu = pkg.gpu
     batch, scale = meta["batch"], meta["batch"] / meta["analysis_batch"]
     steps_dict = _steps(layer_rows, model.layers)
 
-    # Capacity check (R13.5; also ready for R14 weights-on-HBF reuse).
+    # Capacity check (R13.5 + R14.5).
     max_layer_burst = max(row["burst_bytes"] for rows in steps_dict.values() for row in rows)
+    max_layer_w_hbf = max(weight_split.layer_hbf_bytes, default=0.0) if has_hbf_weights else 0.0
     if options.mode == "prefetch":
-        staging_bytes = (options.depth + 1) * max_layer_burst * scale
+        staging_bytes = (options.depth + 1) * (max_layer_burst * scale + max_layer_w_hbf)
     elif options.kv_consume == "staged":
-        staging_bytes = max_layer_burst * scale
+        staging_bytes = max_layer_burst * scale + max_layer_w_hbf
     else:
         staging_bytes = 0.0
     hbm_kv_from_meta = batch * meta["hbm_tier_bytes_per_request"]
@@ -522,13 +593,13 @@ def evaluate(layer_rows, model, gpu, options, meta):
         model,
         gpu,
         batch=batch,
-        context=meta.get("context"),
+        context=raw_meta.get("context"),
         kv_format=meta["kv_format"] or "bf16",
         options=options,
         hbf_stacks=pkg.hbf_stacks,
         hbm_kv_bytes=max(hbm_kv_from_meta, hbm_kv_from_rows),
         staging_bytes=staging_bytes,
-        weights_on_hbm_frac=1.0,
+        weights_on_hbm_frac=weight_split.hbm_frac,
     )
 
     flops, vector, bandwidth = eff_gpu.flops, eff_gpu.vector, eff_gpu.bandwidth
@@ -560,38 +631,91 @@ def evaluate(layer_rows, model, gpu, options, meta):
                 _record_fallback(f"tables unavailable for ({gpu.name}, {fw}, {ver}); fell back to roofline")
 
     if aic_tables is not None:
-        pre, post = [], []
+        hbm_pre, hbm_post = [], []
         for layer in range(model.layers):
             p_val, p_err = model_layer_pre_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
             if p_val is None:
                 _record_fallback(p_err)
                 p_val = linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu)
-            pre.append(p_val)
+            hbm_pre.append(p_val)
 
             q_val, q_err = model_layer_post_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
             if q_val is None:
                 _record_fallback(q_err)
                 q_val = linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
                                   model.layer_post_touched_params(layer, batch))
-            post.append(q_val)
+            hbm_post.append(q_val)
 
-        head, h_err = model_lm_head_ns(aic_tables, model, batch, hbm_bw_scale=bw_scale)
-        if head is None:
+        hbm_head, h_err = model_lm_head_ns(aic_tables, model, batch, hbm_bw_scale=bw_scale)
+        if hbm_head is None:
             _record_fallback(h_err)
-            head = lm_head_ns(model, eff_gpu, batch)
+            hbm_head = lm_head_ns(model, eff_gpu, batch)
     else:
-        pre = [linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu) for layer in range(model.layers)]
-        post = [linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
-                          model.layer_post_touched_params(layer, batch)) for layer in range(model.layers)]
-        head = lm_head_ns(model, eff_gpu, batch)
-    extra = head + model.layers * eff_gpu.layer_overhead_ns
+        hbm_pre = [linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu) for layer in range(model.layers)]
+        hbm_post = [linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
+                              model.layer_post_touched_params(layer, batch)) for layer in range(model.layers)]
+        hbm_head = lm_head_ns(model, eff_gpu, batch)
+
+    if not has_hbf_weights:
+        pre, post, head = hbm_pre, hbm_post, hbm_head
+    else:
+        pre, post = [], []
+        used_hbf_w_fallback = False
+        for layer in range(model.layers):
+            f = weight_split.layer_hbf_frac[layer]
+            if f <= 0.0:
+                pre.append(hbm_pre[layer])
+                post.append(hbm_post[layer])
+            else:
+                if use_aic:
+                    used_hbf_w_fallback = True
+                hbm_frac_l = 1.0 - f
+                pre.append(linear_ns(
+                    model.layer_pre_params(layer), batch, model, eff_gpu,
+                    byte_params=model.layer_pre_params(layer) * hbm_frac_l,
+                ))
+                post.append(linear_ns(
+                    model.layer_post_active_params(layer), batch, model, eff_gpu,
+                    byte_params=model.layer_post_touched_params(layer, batch) * hbm_frac_l,
+                ))
+        if weight_split.lm_head_hbf_frac <= 0.0:
+            head = hbm_head
+        else:
+            if use_aic:
+                used_hbf_w_fallback = True
+            head = linear_ns(
+                model.vocab * model.hidden, batch, model, eff_gpu,
+                byte_params=model.vocab * model.hidden * (1.0 - weight_split.lm_head_hbf_frac),
+            )
+        if used_hbf_w_fallback:
+            _record_fallback(
+                f"weights={options.weights}: HBF-resident linear layers use roofline compute/HBM split "
+                "(AIC GEMM tables assume all weights reside in HBM)"
+            )
+
+    # Analytical HBF weight read timing parameters (used only when has_hbf_weights is True).
+    hbf_banks = int(raw_meta.get("hbf_banks") or 1024)
+    hbf_read_ns = float(raw_meta.get("hbf_read_ns") or 4096)
+    hbf_round_ns = float(raw_meta.get("hbf_round_ns") or F1["round_ns"])
+    hbf_layer_ns = float(raw_meta.get("hbf_layer_ns") if raw_meta.get("hbf_layer_ns") is not None else F1["layer_ns"])
+    hbf_page_bytes = int(raw_meta.get("hbf_page_bytes") or 4096)
+    ucie_grade = raw_meta.get("ucie_grade")
+    host_channels = int(raw_meta.get("host_channels") or 16)
+
+    layer_overhead_total = model.layers * eff_gpu.layer_overhead_ns
+    extra = head + layer_overhead_total
+    hbm_extra = hbm_head + layer_overhead_total
     group = model.q_heads // model.kv_heads
     weights = model.weights_bytes
+    hbm_weights = weight_split.total_hbm_bytes
     layer_out, step_out = [], []
+    last_weight_hbf_est = 0.0
     for step, rows in steps_dict.items():
         terms = []  # attention per layer: a_l reads only the HBM tier, a_l_staged also the HBF bytes
         h_by_kind = {"est": [], "bound": []}
-        for row in rows:
+        h_w_pre_by_kind = {"est": [], "bound": []}
+        h_w_post_by_kind = {"est": [], "bound": []}
+        for layer, row in enumerate(rows):
             elements = row["attended_elements"]
             if elements is None:
                 elements = (row["attn_dims"] or model.default_attn_dims) * row["attended_tokens"]
@@ -604,24 +728,117 @@ def evaluate(layer_rows, model, gpu, options, meta):
                 "attn_staged_ns": max(compute, _hbm_read_ns((row["hbm_bytes"] + row["burst_bytes"]) * scale, bandwidth)),
                 "attn_flops": attn_flops,
             })
-            if pkg.shared_link_gb_s is not None:
-                link_floor = stack_link_floor_ns(0.0, row["burst_bytes"] * scale,
+            kv_bytes_layer = row["burst_bytes"] * scale
+            if pkg.shared_link_gb_s is not None and not has_hbf_weights:
+                link_floor = stack_link_floor_ns(0.0, kv_bytes_layer,
                                                  shared_link_gb_s=pkg.shared_link_gb_s)
-                h_by_kind["est"].append(None if row["est_ns"] is None else max(row["est_ns"], link_floor))
-                h_by_kind["bound"].append(max(row["bound_ns"], link_floor))
+                kv_est = None if row["est_ns"] is None else max(row["est_ns"], link_floor)
+                kv_bound = max(row["bound_ns"], link_floor)
             else:
-                h_by_kind["est"].append(row["est_ns"])
-                h_by_kind["bound"].append(row["bound_ns"])
+                kv_est = row["est_ns"]
+                kv_bound = row["bound_ns"]
+
+            if has_hbf_weights and not weights_in_trace:
+                w_bytes_l = weight_split.layer_hbf_bytes[layer]
+                if w_bytes_l > 0.0:
+                    has_kv = (kv_bound > 0.0) or (kv_est is not None and kv_est > 0.0)
+                    w_est, w_bound, _ = _weight_hbf_time_ns(
+                        w_bytes_l,
+                        stacks=pkg.hbf_stacks, banks=hbf_banks,
+                        read_ns=hbf_read_ns, round_ns=hbf_round_ns, layer_ns=hbf_layer_ns,
+                        page_bytes=hbf_page_bytes,
+                        ucie_grade=ucie_grade, host_channels=host_channels,
+                        shared_link_gb_s=pkg.shared_link_gb_s,
+                        include_layer_overhead=not has_kv,
+                    )
+                    if pkg.shared_link_gb_s is not None and kv_bytes_layer > 0.0:
+                        kv_link = stack_link_floor_ns(0.0, kv_bytes_layer,
+                                                      shared_link_gb_s=pkg.shared_link_gb_s)
+                        if kv_est is not None:
+                            kv_est = max(kv_est, kv_link)
+                        kv_bound = max(kv_bound, kv_link)
+                    pre_share = weight_split.layer_hbf_pre_bytes[layer] / w_bytes_l
+                    h_w_pre_by_kind["est"].append(w_est * pre_share)
+                    h_w_post_by_kind["est"].append(w_est * (1.0 - pre_share))
+                    h_w_pre_by_kind["bound"].append(w_bound * pre_share)
+                    h_w_post_by_kind["bound"].append(w_bound * (1.0 - pre_share))
+                else:
+                    if pkg.shared_link_gb_s is not None and kv_bytes_layer > 0.0:
+                        kv_link = stack_link_floor_ns(0.0, kv_bytes_layer,
+                                                      shared_link_gb_s=pkg.shared_link_gb_s)
+                        if kv_est is not None:
+                            kv_est = max(kv_est, kv_link)
+                        kv_bound = max(kv_bound, kv_link)
+                    h_w_pre_by_kind["est"].append(0.0)
+                    h_w_post_by_kind["est"].append(0.0)
+                    h_w_pre_by_kind["bound"].append(0.0)
+                    h_w_post_by_kind["bound"].append(0.0)
+            else:
+                if pkg.shared_link_gb_s is not None and has_hbf_weights:
+                    link_floor = stack_link_floor_ns(0.0, kv_bytes_layer,
+                                                     shared_link_gb_s=pkg.shared_link_gb_s)
+                    if kv_est is not None:
+                        kv_est = max(kv_est, link_floor)
+                    kv_bound = max(kv_bound, link_floor)
+                h_w_pre_by_kind["est"].append(0.0)
+                h_w_post_by_kind["est"].append(0.0)
+                h_w_pre_by_kind["bound"].append(0.0)
+                h_w_post_by_kind["bound"].append(0.0)
+
+            h_by_kind["est"].append(kv_est)
+            h_by_kind["bound"].append(kv_bound)
+
+        # LM head HBF weight read time (0 when weights == 'hbm' or LM head is on HBM).
+        w_lm_by_kind = {"est": 0.0, "bound": 0.0}
+        if has_hbf_weights and weight_split.lm_head_hbf_bytes > 0.0:
+            lm_row = lm_head_rows.get(step)
+            if lm_row is not None:
+                w_lm_by_kind["est"] = _number(lm_row.get("est_ns"), "est_ns", optional=True)
+                w_lm_by_kind["bound"] = _number(lm_row["bound_ns"], "bound_ns")
+                if pkg.shared_link_gb_s is not None:
+                    lm_link = stack_link_floor_ns(0.0, weight_split.lm_head_hbf_bytes,
+                                                  shared_link_gb_s=pkg.shared_link_gb_s)
+                    if w_lm_by_kind["est"] is not None:
+                        w_lm_by_kind["est"] = max(w_lm_by_kind["est"], lm_link)
+                    w_lm_by_kind["bound"] = max(w_lm_by_kind["bound"], lm_link)
+            else:
+                lm_est, lm_bound, _ = _weight_hbf_time_ns(
+                    weight_split.lm_head_hbf_bytes,
+                    stacks=pkg.hbf_stacks, banks=hbf_banks,
+                    read_ns=hbf_read_ns, round_ns=hbf_round_ns, layer_ns=hbf_layer_ns,
+                    page_bytes=hbf_page_bytes,
+                    ucie_grade=ucie_grade, host_channels=host_channels,
+                    shared_link_gb_s=pkg.shared_link_gb_s,
+                    include_layer_overhead=True,
+                )
+                w_lm_by_kind["est"] = lm_est
+                w_lm_by_kind["bound"] = lm_bound
+
         attn = [term["attn_staged_ns" if options.staged else "attn_ns"] for term in terms]
         work = sum(p + a + q for p, a, q in zip(pre, attn, post))
         tpot, waits, wait_share = {}, {}, {}
         for kind in ("est", "bound"):
             h = h_by_kind[kind]
-            if any(value is None for value in h):
+            w_lm = w_lm_by_kind[kind]
+            if any(value is None for value in h) or w_lm is None:
                 tpot[kind], waits[kind], wait_share[kind] = None, [None] * len(rows), None
                 continue
-            total, wait, per_layer = timeline(h, pre, attn, post, options.overlap, options.staged)
-            tpot[kind] = total + extra
+            if not has_hbf_weights or weights_in_trace:
+                total, wait, per_layer = timeline(h, pre, attn, post, options.overlap, options.staged)
+            else:
+                total, wait, per_layer = _timeline_with_weights(
+                    h, h_w_pre_by_kind[kind], h_w_post_by_kind[kind],
+                    pre, attn, post, options.overlap, options.staged,
+                )
+            if not has_hbf_weights:
+                tpot[kind] = total + extra
+            elif options.mode == "ideal":
+                tot_hbf = sum(h) + sum(h_w_pre_by_kind[kind]) + sum(h_w_post_by_kind[kind]) + w_lm
+                tpot[kind] = max(tot_hbf, work + head) + layer_overhead_total
+            elif options.mode == "serial" and options.staged:
+                tpot[kind] = total + head + w_lm + layer_overhead_total
+            else:
+                tpot[kind] = total + max(head, w_lm) + layer_overhead_total
             waits[kind] = per_layer or [None] * len(rows)
             if total and math.isfinite(total):
                 wait_share[kind] = wait / total
@@ -641,22 +858,31 @@ def evaluate(layer_rows, model, gpu, options, meta):
                     _record_fallback(ha_err)
                     ha_val = term["attn_staged_ns"]
                 hbm_attn.append(ha_val)
-            hbm_tpot = sum(p + ha + q for p, ha, q in zip(pre, hbm_attn, post)) + extra
+            hbm_tpot = sum(p + ha + q for p, ha, q in zip(hbm_pre, hbm_attn, hbm_post)) + hbm_extra
         else:
             hbm_attn = [term["attn_staged_ns"] for term in terms]
-            hbm_tpot = sum(p + term["attn_staged_ns"] + q for p, term, q in zip(pre, terms, post)) + extra
+            hbm_tpot = sum(p + term["attn_staged_ns"] + q for p, term, q in zip(hbm_pre, terms, hbm_post)) + hbm_extra
         for layer, (row, term, ha) in enumerate(zip(rows, terms, hbm_attn)):
+            h_est_l = h_by_kind["est"][layer]
+            if h_est_l is not None:
+                h_est_l = h_est_l + h_w_pre_by_kind["est"][layer] + h_w_post_by_kind["est"][layer]
+            h_bnd_l = h_by_kind["bound"][layer] + h_w_pre_by_kind["bound"][layer] + h_w_post_by_kind["bound"][layer]
             layer_out.append({
                 "step": step, "layer": layer,
-                "hbf_est_ns": h_by_kind["est"][layer], "hbf_bound_ns": h_by_kind["bound"][layer],
+                "hbf_est_ns": h_est_l, "hbf_bound_ns": h_bnd_l,
                 "pre_ns": pre[layer], "attn_compute_ns": term["attn_compute_ns"], "dequant_ns": term["dequant_ns"],
                 "attn_ns": term["attn_ns"], "attn_staged_ns": term["attn_staged_ns"], "post_ns": post[layer],
-                "hbm_layer_ns": pre[layer] + ha + post[layer], "attn_flops": term["attn_flops"],
+                "hbm_layer_ns": hbm_pre[layer] + ha + hbm_post[layer], "attn_flops": term["attn_flops"],
                 "wait_est_ns": waits["est"][layer], "wait_bound_ns": waits["bound"][layer],
             })
-        buffer = ((options.depth + 1) * max(row["burst_bytes"] for row in rows) * scale
+        buffer = ((options.depth + 1) * (max(row["burst_bytes"] for row in rows) * scale + max_layer_w_hbf)
                   if options.mode == "prefetch" else 0)
         kv = meta["kv_bytes_per_request"]
+        w_est_tot = (sum(h_w_pre_by_kind["est"]) + sum(h_w_post_by_kind["est"])
+                     + (w_lm_by_kind["est"] or 0.0))
+        w_bnd_tot = (sum(h_w_pre_by_kind["bound"]) + sum(h_w_post_by_kind["bound"])
+                     + (w_lm_by_kind["bound"] or 0.0))
+        last_weight_hbf_est = w_est_tot
         step_out.append({
             "step": step, "tpot_hbf_est_ns": tpot["est"], "tpot_hbf_bound_ns": tpot["bound"],
             "tpot_hbm_ns": hbm_tpot,
@@ -666,11 +892,11 @@ def evaluate(layer_rows, model, gpu, options, meta):
             "hbf_over_hbm": _finite_ratio(tpot["est"], hbm_tpot),
             "hbf_over_hbm_bound": _finite_ratio(tpot["bound"], hbm_tpot),
             "gpu_ns": work + extra,
-            "hbf_read_est_ns": None if tpot["est"] is None else sum(h_by_kind["est"]),
-            "hbf_read_bound_ns": sum(h_by_kind["bound"]),
+            "hbf_read_est_ns": None if tpot["est"] is None else sum(h_by_kind["est"]) + w_est_tot,
+            "hbf_read_bound_ns": sum(h_by_kind["bound"]) + w_bnd_tot,
             "hbf_wait_share": wait_share["est"], "hbf_wait_share_bound": wait_share["bound"],
             "hbm_fits": None if kv is None else weights + batch * kv <= eff_gpu.hbm_capacity,
-            "hbm_fits_hbf": weights + batch * meta["hbm_tier_bytes_per_request"] + buffer <= eff_gpu.hbm_capacity,
+            "hbm_fits_hbf": hbm_weights + batch * meta["hbm_tier_bytes_per_request"] + buffer <= eff_gpu.hbm_capacity,
         })
     pre_avg = pre[0] if len(set(pre)) == 1 else sum(pre) / len(pre)
     post_avg = post[0] if len(set(post)) == 1 else sum(post) / len(post)
@@ -698,6 +924,15 @@ def evaluate(layer_rows, model, gpu, options, meta):
         "hbf_fits_hbm": cap.fits,
         "hbm_fit_message": cap.message,
     }
+    if has_hbf_weights:
+        context.update({
+            "weights": options.weights,
+            "weight_hbf_gb": weight_split.total_hbf_bytes / 1e9,
+            "weight_hbm_gb": weight_split.total_hbm_bytes / 1e9,
+            "weight_hbf_frac": weight_split.hbf_frac,
+            "weight_hbf_decode_gb": weight_split.decode_hbf_bytes / 1e9,
+            "weight_hbf_est_ns": last_weight_hbf_est,
+        })
     if use_aic:
         context["timing"] = "aic"
         context["aic_commit"] = aic_tables.commit if aic_tables is not None else None
@@ -716,6 +951,18 @@ def assumptions(context):
     model, gpu, options, meta = context["model"], context["gpu"], context["options"], context["meta"]
     batch, stacks, b = meta["batch"], meta["stacks"], meta["analysis_batch"]
     ridge_str = f"{context['ridge_batch']:.0f}" if math.isfinite(context["ridge_batch"]) else "∞"
+    if options.weights == "hbm":
+        weight_line = (
+            "权重全部放在 HBM（weights = hbm）。norm、bias、RoPE、残差加法、embedding 查表和采样不计时间；"
+            "norm 与 bias 权重不计容量。"
+        )
+    else:
+        weight_line = (
+            f"权重放置为 `{options.weights}`（HBF 侧 {context['weight_hbf_gb']:.2f} GB、"
+            f"HBM 侧 {context['weight_hbm_gb']:.2f} GB，占总权重 {context['weight_hbf_frac']:.1%}）："
+            "HBF 侧权重按固定条带均匀分布到所有 HBF stack 与 bank，对应读时间从 HBM 移到 HBF；"
+            "norm、bias、RoPE、残差加法、embedding 查表和采样不计时间；norm 与 bias 权重不计容量。"
+        )
     lines = [
         "线性层（QKV 投影、输出投影、MLP）和 lm_head 按 roofline 计时：max(2·B·P / F, P·w / BW)，"
         "F = tensor_flops × compute_eff，BW = hbm_bytes_s × memory_eff，w = weight_bits / 8。"
@@ -724,8 +971,7 @@ def assumptions(context):
         f"按此值线性层在 B < {ridge_str} 时受 HBM 带宽限制（B* = w·F / (2·BW)）。",
         f"memory_eff = {gpu.memory_eff:g} 是 decode 能达到的 HBM 带宽比例（假设）。",
         f"tensor_flops 取 BF16 稠密峰值；weight_bits = {model.weight_bits} 只决定权重字节，不改变算力。",
-        "权重全部放在 HBM（weights = hbm）。norm、bias、RoPE、残差加法、embedding 查表和采样不计时间；"
-        "norm 与 bias 权重不计容量。",
+        weight_line,
         "注意力 FLOPs = 2 × (q_heads / kv_heads) × E。E 是被注意的 K、V 元素数：各数据张量（不含量化参数等"
         "辅助张量和选择元数据，含 HBM 层）读到的 token 数 × 维数，按 (请求, KV head) 汇总；K、V 读同一批 token 时"
         "E = A × (d_k + d_v)。没有 attended_elements 列时用 attn_dims × A。softmax、exp、缩放等逐元素运算忽略。",
@@ -940,6 +1186,12 @@ def main(argv=None):
                         help="aggregate shared link bandwidth cap in GB/s for cascade mode")
     parser.add_argument("--strict-hbm-fit", action="store_true",
                         help="fail with an error when HBM (or hbf_only base-die SRAM) capacity is exceeded")
+    parser.add_argument("--weights", choices=WEIGHTS,
+                        help="model weight placement: hbm (default), hbf, or split")
+    parser.add_argument("--weight-hbf-frac", type=float,
+                        help="fraction of weights placed on HBF when --weights split (0 < f < 1)")
+    parser.add_argument("--weight-hbf-layers", type=int,
+                        help="number of layers placed on HBF when --weights split")
     parser.add_argument("--output", type=Path, help="output directory (default: RUN_DIR)")
     args = parser.parse_args(argv)
     meta = json.loads((args.run_dir / "meta.json").read_text())
@@ -972,9 +1224,17 @@ def main(argv=None):
         shared_link = (args.shared_link_gb_s if args.shared_link_gb_s is not None
                        else system.get("shared_link_gb_s"))
         strict_fit = bool(args.strict_hbm_fit or system.get("strict_hbm_fit", False))
+        weights_mode = args.weights or system.get("weights") or "hbm"
+        weight_hbf_frac = (args.weight_hbf_frac if args.weight_hbf_frac is not None
+                           else system.get("weight_hbf_frac"))
+        weight_hbf_layers = (args.weight_hbf_layers if args.weight_hbf_layers is not None
+                             else system.get("weight_hbf_layers"))
         options = SystemOptions(
             overlap=args.overlap or system.get("overlap") or "serial",
             kv_consume=args.kv_consume or system.get("kv_consume") or "stream",
+            weights=weights_mode,
+            weight_hbf_frac=weight_hbf_frac,
+            weight_hbf_layers=weight_hbf_layers,
             timing=timing,
             aic_framework=aic_fw,
             aic_version=aic_ver,
@@ -995,6 +1255,7 @@ def main(argv=None):
         options.attach != "cascade"
         or options.hbm_stacks is not None
         or options.shared_link_gb_s is not None
+        or options.weights != "hbm"
     )
     if options.timing == "aic" or non_default_pkg:
         updated = dict(meta)
@@ -1019,6 +1280,13 @@ def main(argv=None):
                 "shared_link_gb_s": result.context["shared_link_gb_s"],
                 "hbf_fits_hbm": result.context["hbf_fits_hbm"],
             })
+            if options.weights != "hbm":
+                sys_meta.update({
+                    "weights": options.weights,
+                    "weight_hbf_gb": result.context["weight_hbf_gb"],
+                    "weight_hbm_gb": result.context["weight_hbm_gb"],
+                    "weight_hbf_frac": result.context["weight_hbf_frac"],
+                })
         updated["system"] = sys_meta
         (Path(out_dir) / "meta.json").write_text(json.dumps(updated, indent=2) + "\n")
     return result

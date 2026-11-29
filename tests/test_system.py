@@ -122,8 +122,10 @@ def test_options_validation():
             SystemOptions(text)
     with pytest.raises(ValueError):
         SystemOptions(kv_consume="lazy")
-    with pytest.raises(NotImplementedError):
-        SystemOptions(weights="hbf")
+    assert SystemOptions(weights="hbf").weights == "hbf"
+    assert SystemOptions(weights="split", weight_hbf_frac=0.5).weights == "split"
+    with pytest.raises(ValueError):
+        SystemOptions(weights="unknown")
 
 
 def test_est_none_gives_no_est_tpot():

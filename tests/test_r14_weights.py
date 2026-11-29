@@ -195,3 +195,148 @@ class TestWeightFrontendStriping:
         rel_err = abs(step0_rd["est_batches_ns"] - step0_mq["mqsim_ns"]) / step0_mq["mqsim_ns"]
         assert rel_err < 0.15
 
+
+class TestWeightSystemTimingAndCapacity:
+    def _dummy_rows(self, model, *, est_ns=50_000.0, bound_ns=40_000.0, burst_bytes=1_000_000,
+                    hbm_bytes=0, attended_tokens=4096):
+        return [{
+            "step": 0, "layer": l, "est_ns": est_ns, "bound_ns": bound_ns,
+            "burst_bytes": burst_bytes, "hbm_bytes": hbm_bytes,
+            "attended_tokens": attended_tokens, "dequant_ops": 0.0,
+        } for l in range(model.layers)]
+
+    def test_hbm_default_unchanged_and_hbm_baseline_invariant(self):
+        from hbf.ext.system.evaluate import SystemOptions, evaluate
+        from hbf.ext.system.gpu import load_gpu
+
+        m = load_model("llama-3.1-70b")
+        g = load_gpu("b200")
+        rows = self._dummy_rows(m)
+        meta = {"batch": 8, "stacks": 4, "analysis_batch": 2, "selection": "static", "kv_format": "bf16"}
+
+        r_hbm = evaluate(rows, m, g, SystemOptions(weights="hbm"), meta)
+        r_hbf = evaluate(rows, m, g, SystemOptions(weights="hbf"), meta)
+        r_split_f = evaluate(rows, m, g, SystemOptions(weights="split", weight_hbf_frac=0.5), meta)
+        r_split_l = evaluate(rows, m, g, SystemOptions(weights="split", weight_hbf_layers=40), meta)
+
+        # Default weights='hbm' emits no extra weight keys in context.
+        assert "weights" not in r_hbm.context
+        assert r_hbf.context["weights"] == "hbf"
+        assert r_hbf.context["weight_hbm_gb"] == pytest.approx(0.0)
+        assert r_hbf.context["weight_hbf_gb"] == pytest.approx(m.weights_bytes / 1e9)
+
+        # HBM-resident baseline TPOT is invariant across weight placements.
+        for res in (r_hbf, r_split_f, r_split_l):
+            assert res.steps[0]["tpot_hbm_ns"] == pytest.approx(r_hbm.steps[0]["tpot_hbm_ns"])
+
+        # Layer split (40 layers on HBF, 40 on HBM) is strictly between all-HBM and all-HBF.
+        # Fraction split streams HBM and HBF concurrently per layer, so it is strictly faster than all-HBF.
+        t_hbm = r_hbm.steps[0]["tpot_hbf_est_ns"]
+        t_split_l = r_split_l.steps[0]["tpot_hbf_est_ns"]
+        t_split_f = r_split_f.steps[0]["tpot_hbf_est_ns"]
+        t_hbf = r_hbf.steps[0]["tpot_hbf_est_ns"]
+        assert t_hbm < t_split_l < t_hbf
+        assert t_split_f < t_hbf
+        assert r_hbm.steps[0]["hbf_read_est_ns"] < r_split_l.steps[0]["hbf_read_est_ns"] < r_hbf.steps[0]["hbf_read_est_ns"]
+
+    def test_hbf_only_and_replace_capacity_fit_with_weights_on_hbf(self):
+        from hbf.ext.system.evaluate import SystemOptions, check_hbm_capacity, evaluate
+        from hbf.ext.system.gpu import load_gpu
+
+        m70 = load_model("llama-3.1-70b")
+        g = load_gpu("b200")  # 8 × 22.5 GB = 180 GB HBM
+        rows = self._dummy_rows(m70, est_ns=20_000.0, bound_ns=16_000.0)
+
+        # 1 HBM (22.5 GB) + 7 HBF under replace: 70B weights (141 GB) fail on HBM, fit on HBF or 90% split.
+        cap_fail = check_hbm_capacity(m70, g, batch=4, options=SystemOptions(attach="replace", weights="hbm"), hbf_stacks=7)
+        assert not cap_fail.fits
+        cap_half = check_hbm_capacity(
+            m70, g, batch=4, options=SystemOptions(attach="replace", weights="split", weight_hbf_frac=0.5), hbf_stacks=7
+        )
+        assert not cap_half.fits
+        cap_split_ok = check_hbm_capacity(
+            m70, g, batch=4, options=SystemOptions(attach="replace", weights="split", weight_hbf_frac=0.9), hbf_stacks=7
+        )
+        assert cap_split_ok.fits
+        cap_hbf_ok = check_hbm_capacity(
+            m70, g, batch=4, options=SystemOptions(attach="replace", weights="hbf", strict_hbm_fit=True), hbf_stacks=7
+        )
+        assert cap_hbf_ok.fits
+        assert cap_hbf_ok.hbm_weights_gb == pytest.approx(0.0)
+
+        # hbf_only (0 HBM stacks, 8 HBF stacks × 64 MiB SRAM = 512 MiB SRAM):
+        # weights='hbm' gives inf TPOT and fails capacity; weights='hbf' gives finite TPOT and fits SRAM!
+        meta = {"batch": 4, "stacks": 8, "analysis_batch": 1, "all_stacks": False,
+                "selection": "static", "kv_format": "bf16"}
+        meta["analysis_batch"] = 1
+        res_fail = evaluate(rows, m70, g, SystemOptions(attach="hbf_only", weights="hbm"), meta)
+        assert math.isinf(res_fail.steps[0]["tpot_hbf_est_ns"])
+        assert not res_fail.context["hbf_fits_hbm"]
+
+        res_ok = evaluate(rows, m70, g, SystemOptions(attach="hbf_only", weights="hbf", strict_hbm_fit=True), meta)
+        assert math.isfinite(res_ok.steps[0]["tpot_hbf_est_ns"])
+        assert res_ok.context["hbf_fits_hbm"]
+        assert res_ok.context["sram_fits"]
+        assert res_ok.steps[0]["hbm_fits_hbf"]
+
+    def test_overlap_modes_and_clock_weights_on_hbf(self):
+        from hbf.ext.system.clock import Clock
+        from hbf.ext.system.evaluate import SystemOptions
+        from hbf.ext.system.gpu import load_gpu
+        from hbf.lifetime.geometry import geometry_for
+
+        m8 = load_model("llama-3.1-8b")
+        g = load_gpu("b200")
+        geo, _ = geometry_for(m8, "bf16")
+
+        c_hbm = Clock(m8, g, geo, SystemOptions(weights="hbm"), stacks=4)
+        c_hbf_stream = Clock(m8, g, geo, SystemOptions(weights="hbf", overlap="serial", kv_consume="stream"), stacks=4)
+        c_hbf_staged = Clock(m8, g, geo, SystemOptions(weights="hbf", overlap="serial", kv_consume="staged"), stacks=4)
+        c_hbf_pf = Clock(m8, g, geo, SystemOptions(weights="hbf", overlap="prefetch:1"), stacks=4)
+        c_hbf_ideal = Clock(m8, g, geo, SystemOptions(weights="hbf", overlap="ideal"), stacks=4)
+
+        s_hbm = c_hbm.step([4096, 4096])
+        s_stream = c_hbf_stream.step([4096, 4096])
+        s_staged = c_hbf_staged.step([4096, 4096])
+        s_pf = c_hbf_pf.step([4096, 4096])
+        s_ideal = c_hbf_ideal.step([4096, 4096])
+
+        assert s_ideal.tpot_ns <= s_stream.tpot_ns <= s_staged.tpot_ns
+        assert s_pf.tpot_ns <= s_staged.tpot_ns
+        assert s_stream.rounds > s_hbm.rounds
+        assert s_stream.h_ns > s_hbm.h_ns
+
+        # Weights-in-HBF, KV-in-HBM (hbm_tokens == contexts): HBF time equals analytical weight read time!
+        s_wonly = c_hbf_stream.step([4096], hbm_tokens=[4096], stack_policy="striped")
+        assert math.isfinite(s_wonly.tpot_ns)
+        # 15 GB / (4 stacks * 1024 banks * 4 KiB / 4.2 us) ~= 3.8 ms
+        assert 2.0e6 < s_wonly.tpot_ns < 8.0e6
+
+    def test_weights_in_trace_avoids_double_counting(self):
+        from hbf.ext.system.evaluate import SystemOptions, evaluate
+        from hbf.ext.system.gpu import load_gpu
+
+        cfg = load_cfg("ocp-8ch", stacks=2, stack_interleave="page", blocks_per_plane=256)
+        m = _small_dense_model(layers=4, hidden=1024, q_heads=8, kv_heads=4, head_dim=128, intermediate=2048, vocab=4096)
+        g = load_gpu("b200")
+        shape = Shape(m.layers, m.kv_heads, m.head_dim, 256)
+        layout = LAYOUTS["striped_contiguous"](cfg, shape)
+        accesses = list(generate(cfg, layout, "dense", steps=1))
+        meta_t, chunk_iter = iter_trace(cfg, layout, accesses, expected_steps=(0,))
+        kv_trace = AddressTrace(meta=meta_t, chunks=list(chunk_iter))
+        combined, _ = attach_weights(cfg, kv_trace, m, weights="hbf", include_lm_head=True)
+
+        kv_rows, _ = analyze_trace(cfg, kv_trace.chunks, timing=True)
+        comb_rows, _ = analyze_trace(cfg, combined.chunks, timing=True)
+        sys_meta_kv = {
+            "batch": 1, "stacks": cfg.stacks, "analysis_batch": 1, "all_stacks": True,
+            "selection": "static", "kv_format": "bf16",
+            "hbf_banks": cfg.units, "hbf_read_ns": cfg.read_ns,
+        }
+        r_analytic = evaluate(kv_rows, m, g, SystemOptions(weights="hbf"), sys_meta_kv)
+        r_traced = evaluate(comb_rows, m, g, SystemOptions(weights="hbf"), sys_meta_kv | {"weights_in_trace": True})
+        # Bound times (exact rounds * tR) should match closely between analytical weight model and rounds trace!
+        rel = abs(r_analytic.steps[0]["hbf_read_bound_ns"] - r_traced.steps[0]["hbf_read_bound_ns"]) / r_traced.steps[0]["hbf_read_bound_ns"]
+        assert rel < 0.05
+
+
