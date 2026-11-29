@@ -1097,6 +1097,16 @@ R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交�
 
 各组只在同组内比较。R12.1–R12.4 使用 Llama-3.1-8B BF16、`ocp` 和每块 256 页的寿命模型。合成负载使用固定的基准步长，Mooncake 对照使用 R11.6 的 B200 时钟。R12.5 使用缩小的页级设备和固定的观察时间窗。复跑 `python scripts/r12_placement_eval.py` 可生成全部 22 行数据。[实验脚本](scripts/r12_placement_eval.py) · [结果 CSV](evidence/r12-placement-eval.csv)
 
+### R12.0 精简和去重
+
+快照、寿命和页级验证共用放置决策，分别执行页表、段和地址轨迹操作。两种寿命时钟共用每 stack 的读负载计算。寿命和快照选项各自在 `SimOptions`、`BatchSpec` 定义，命令行参数和配置键由定义生成。[放置决策](hbf/frontend/kv/policy.py) · [选项注册](hbf/config_options.py)
+
+页级时间线、刷新插入和块计数工具集中在 `hbf/verify/`。当前页级时间线的 MQSim 核对支持单 stack、全 bank 分区，收到多 stack 配置会报错。多 stack 的快照、寿命和已有后端回归继续覆盖物理 stack 的读写和放置。[页级验证时间线](hbf/verify/timeline.py)
+
+从审查修正完成时的 `b8c017e` 到 R12.0 实现完成时的 `f241cce`，`hbf/` 下的 Python 源码从 17,747 行降到 17,269 行，净减 478 行。计入 `tests/` 和 `scripts/` 后，从 30,984 行降到 30,466 行，净减 518 行。行数按 Git 跟踪的 `.py` 文件计。
+
+单 stack、旧 `--stacks` 分摊、显式四 stack 通道分区和启用默认校准的单 stack 对照中，寿命表的确定性字段一致，时间序列、段计数和解析后的运行配置相同。汇总对照去掉了主机耗时 `wall_s`，校准输出也逐字节一致。R12 实验脚本生成的 22 行 CSV 逐字节复现。 全量回归 645 项通过、3 项预期失败，包含 MQSim 与 HBFSim 用例。[测试日志](evidence/pytest/r12-cleanup.log)
+
 ### R12.1 请求独占段对照
 
 4 stack、64 GiB/stack、`X=1e5`，闭环并发 8，4,096 token 输入、64 token 输出，基准步长 20 ms，模拟 180 s。两种 `dedicated` 放置都保持请求对段的独占。整个表的搬移事件数均为 0。
