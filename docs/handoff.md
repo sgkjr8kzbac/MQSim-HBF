@@ -95,6 +95,7 @@
 | `refactor/modular` | **本地 agent 的开发分支**：第 4 阶段重构 R0–R9 和第 5 阶段 R10–R14 都在这里开发 | `d2ccc34`，已包含在 master 中，只比 master 少几个文档提交 |
 | `claude/hbf-kv-terms` | 上一个云端会话的审查与文档分支 | 和 master 相同。交接文档收尾后可以删除 |
 | `claude/gallant-maxwell-x9sgi0`（第 1 阶段）、`claude/hbf-kv-study`（第 2 阶段）、`research/hbf-literature`（文献调研） | 旧分支 | 已完全包含在 master 中，**待删除**。云端环境的代理不允许删除远端分支（返回 403），需要用户在 GitHub 网页或本地删除 |
+| `claude/code-cleanup` | 11-29 晚云端做的代码审查与精简（从 master `5429fc3` 切出），记录在 [docs/code-review.md](code-review.md)。除 lifetime `report.md` 里两个文件路径外不改任何输出；有两项会改变输出的问题（F1、F2）只记录未改，需要用户决定 | **未合进 master**，等用户审阅后再合 |
 | tag `baseline-pre-refactor` | 重构前的冻结点，用于复现 REPORT 里的旧数字 | — |
 
 ### 2.2 角色分工
@@ -642,7 +643,7 @@ README 和 PLAN 由云端更新，这一轮不用改。
    - 补上 R10–R14 的新功能：多 stack、写入前沿分组、水位、前缀块缓存、prefill 到达过程、查表计时、三种装法、权重放 HBF；
    - 更新“已知简化”表；
    - 更新 PLAN 里的测试数（现在还写着 579）。
-   - CLI 帮助里引用了已经不存在的路径：`hbf/formats.py`、`hbf/kvspec.py`（`hbf/cli.py`、`hbf/lifetime/cli.py`），以及 `hbf/configs/gpus.json`（实际在 `hbf/ext/system/gpus.json`）。
+   - ~~CLI 帮助里引用了已经不存在的路径：`hbf/formats.py`、`hbf/kvspec.py`（`hbf/cli.py`、`hbf/lifetime/cli.py`），以及 `hbf/configs/gpus.json`（实际在 `hbf/ext/system/gpus.json`）。~~ 已在 `claude/code-cleanup` 分支改正（[code-review.md](code-review.md) 的 H 批，连同其他旧模块名一起），合进 master 后这一条就完成了。
 2. **PLAN.md**：更新“最后更新”行、第 5 阶段状态和任务表。
 3. **REPORT 拆分**：拆成“当前结论”（按五项组织，只放现行默认配置下的结论）和“历史记录”（各阶段过程、旧默认值下的数字、审查记录）。用户和云端讨论过这件事，还没做。
 4. **`docs/local-runs.md`** 已过时：还写着 `claude/hbf-kv-study` 分支。改为 master 加 `refactor/modular` 的流程，以及现在的命令。
@@ -787,3 +788,4 @@ HBF_AIC_TABLES_DIR=<缓存目录>/tables python -m pytest -q tests/test_aic.py
 | [docs/traces.md](traces.md) | 请求级和 token 级轨迹格式、Mooncake 获取方式 |
 | [docs/cli-migration.md](cli-migration.md) | 旧命令行到新子命令的对照 |
 | [docs/local-runs.md](local-runs.md) | 本地运行清单（已过时，待更新） |
+| [docs/code-review.md](code-review.md) | 代码审查与精简记录（分支 `claude/code-cleanup`）：每项发现、改法、验证方法和结果，以及会改变输出、待决定的问题 |

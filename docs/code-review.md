@@ -6,7 +6,7 @@
 
 - **只精简，不改结果。** 所有改动都不应改变任何数值输出、CSV 列或 `config.json`/`meta.json` 的内容和键顺序。会改变输出的问题只记录，不在这里改。
 - **基线：** master `5429fc3` 上全量 pytest（单进程）687 passed、1 skipped、3 xfailed，用时 11 分钟。
-- **工具：** `ruff`（F、B、SIM、UP、PERF、RUF 规则）、`vulture`（死代码）、`pylint --enable=duplicate-code`（重复代码块）。之后再人工通读 `hbf/cli.py`、`hbf/run.py`、`hbf/lifetime/cli.py`。
+- **方法：** `ruff`（F、B、SIM、UP、PERF、RUF 规则）、`vulture`（死代码）、`pylint --enable=duplicate-code`（重复代码块）；人工通读 `hbf/cli.py`、`hbf/run.py`、`hbf/lifetime/cli.py`、`ext/system/evaluate.py`、`ext/system/clock.py`；脚本核对过时的模块引用；51 组边界参数试 CLI；`cProfile` 剖析 lifetime 事件模拟。
 
 ## 概况
 
@@ -19,10 +19,10 @@
 | H | 过时的模块名和文件路径 | `991baa6` |
 | I | 报错信息、两处小精简 | `a80a8b9` |
 | K | lifetime 模拟的 `_written` 缓存（G5） | `561a17e` |
-| L | 测试代码的小整理 | 见 git log |
+| L | 测试代码的小整理 | `36a9bbd` |
 
 - **结果：** 共改 33 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
-- **代码量：** `hbf/` 和 `tests/` 净减少约 190 行（+311、−503）。
+- **代码量：** `hbf/` 净减少 177 行（+327、−504），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 
 ## 第一轮发现
@@ -54,7 +54,7 @@
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
-| C1 | `hbf/lifetime/__init__.py`、`hbf/lifetime/sim/__init__.py`、`hbf/ext/system/__init__.py` | 分别再导出 26、25、23 个名字，其中 26、19、14 个没有任何代码、测试、脚本或文档使用。导入任何 `hbf.lifetime.*` 子模块都会先加载整个包 | 只保留实际用到的名字，并写 `__all__`；`hbf.lifetime` 保留 `analytic`、`geometry_for`、`simulate`、`SimOptions` 作为对外入口 | 已改（C 批） |
+| C1 | `hbf/lifetime/__init__.py`、`hbf/lifetime/sim/__init__.py`、`hbf/ext/system/__init__.py`、`hbf/ext/kv_terms/__init__.py` | 前三个分别再导出 26、25、23 个名字，其中 26、19、14 个没有任何代码、测试、脚本或文档使用；`ext/kv_terms` 有 9 个导入没用。导入任何 `hbf.lifetime.*` 子模块都会先加载整个包 | 只保留实际用到的名字，并写 `__all__`；`hbf.lifetime` 保留 `analytic`、`geometry_for`、`simulate`、`SimOptions` 作为对外入口 | 已改（C 批） |
 | C2 | `run.py` 的 `RUN_KEY_MAP`、`LIFETIME_KEY_MAP` | 手写的 98 个条目里，97 个是 `"节.键": "键"` 的恒等映射，只有 `trace.plane_groups` → `plane_group` 改了名 | 按节列出键名生成，改名的那一个单独写 | 已改（C 批） |
 
 ### 已核实、不需要改的
@@ -82,9 +82,9 @@
 |---|---|---|---|---|
 | G1 | `ext/system/aic.py` 的 `query_context_attention_ms`、`query_generation_attention_ms` | “按 lane 顺序找第一个有该键的网格”的循环写了两遍 | 抽成 `_first_lane_grid` | 已改（E 批） |
 | G2 | `verify/timeline.py` 的 `build_timeline` | 一个函数 786 行，靠几十个嵌套闭包共享状态，相当于一个页级模拟器，难读、难测 | 建议改写成类（像 `lifetime/sim` 的 `Simulator` 那样拆成方法）。改动近 800 行，只有 R6、R7、R12 的校验测试用它，本分支不改 | 未改，记录 |
+| G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 | G4 | `ext/system/clock.py` 的 `Clock.step` | “按层几何”和“统一几何”两个分支各写一遍组装 `evaluate` 的元数据、调用 `evaluate`、计算各层空闲间隙（约 40 行重复） | 抽成 `_evaluate`、`_gaps` 两个方法 | 已改（E 批） |
 | G5 | `lifetime/sim/storage.py` 的 `_written` | 性能：对 1 小时的 lifetime 事件模拟（8B、B200、chat、TPOT 时钟）做剖析，`geometry.written_pages` 被调用约 15.7 万次，占约 21% 的时间，主要是 `_written` 对单个请求的标量调用，NumPy 的固定开销远大于计算本身 | 像旁边的 `pages()` 一样按 `(c0, c1)` 缓存；命中率约 45%，这组运行从 6.9 s 降到 6.2 s（约 10%）。缓存满 65536 条就清空，长跑时内存有界 | 已改（K 批） |
-| G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 
 ### H. 过时的模块名和文件路径
 
@@ -126,14 +126,16 @@
 | F1 | `evaluate()` 里 `link_bytes_l` | 权重在轨迹里（`weights_in_trace`）时，共享链路下限按 `burst_bytes × stacks` 计算，其中的 KV 部分乘的是 stacks；权重不在轨迹里时，KV 乘的是 `scale = B / ceil(B/N)`。B 能被 N 整除时两者相等；不能整除时，前者把 KV 多算了一点 | 只在同时满足“设了 `--shared-link-gb-s`、`--weights hbf/split`、B 不能被 stacks 整除”时出现，结果偏保守。要改的话写成 `kv_burst_l × scale + 该层权重总字节` |
 | F2 | `lifetime/analytic.py` 的 `analytic` | 批大小用不动点迭代求（最多 40 轮）。若 40 轮内不收敛（例如在两个值之间来回跳），循环结束时 `b` 已更新为新值，而 `step`、`tpot` 仍是按上一轮的 `b` 算的，两者对不上 | 只在迭代不收敛时出现，没有遇到过。要改的话可以在不收敛时取最后两轮的较大值并重算一次 `step`，或者报警告 |
 
-### D. 待审查
+### D. 审查覆盖范围
 
-下面几个大模块还没有人工通读：`frontend/kv/placement.py`（1261 行）、`ext/kv_terms/kvspec.py`（1066 行）、`ext/system/aic.py`（1017 行）、`lifetime/sim/engine.py`（942 行）、`frontend/trace/requests.py`（915 行）、`verify/timeline.py`（875 行）。
+- **逐行读过：** `cli.py`、`run.py`、`lifetime/cli.py`、`ext/system/evaluate.py`（`evaluate` 及其辅助函数）、`ext/system/clock.py`、`lifetime/analytic.py`、`frontend/weights.py` 的 `attach_weights`、`frontend/trace/requests.py` 的 Mooncake 导入。
+- **只看了结构或局部：** `lifetime/sim/engine.py`（`summary` 和剖析中的热点）、`ext/system/aic.py`（注意力查表）、`verify/timeline.py`（结构）、`backends/hbfsim/run.py`。
+- **只做了工具检查（ruff、vulture、pylint 重复检测、旧模块名脚本）：** 其余模块，包括 `frontend/kv/placement.py`（1261 行）、`ext/kv_terms/kvspec.py`（1066 行）。这两个是第 3、5 阶段反复审查过的核心，工具没报出重复或死代码。
 
 ## 验证方法
 
-- 每项改完跑相关测试文件，每批（A、B、C）改完跑全量 pytest。
-- B3、B5 动到 `pipeline`。改前、改后各跑几组 `hbf run`（含 `--model`、`--weights split`、`--timing aic`、`--attach replace`），比较 `config.json`、`meta.json` 和 CSV，要求逐字节相同。
+- 每项改完跑相关测试文件；A 批、G4 之后和最后各跑一次全量 pytest（在单独的 git 工作树里跑，不影响继续修改）。
+- 每批改完跑同一套 21 组运行（16 组 `hbf run --analysis-only`，含 `--model`、kivi2、`--weights split/hbf`、`--timing aic`、`--attach replace`、`--check-writes`、前缀、混合模型、`--kv-spec duo`、K5 选择、协议参数、密度，以及配置文件加 `--set`；3 组 `hbf lifetime`，含配置文件），与 master 基线逐文件比较（忽略 `argv`、输出路径和墙钟时间），要求逐字节相同。比较脚本和运行清单在会话的临时目录里，没有提交。
 - 动到 `ext/system` 时，跑一遍默认 `SystemOptions` 的 144 组对照（3 种 GPU × 8B/70B × bf16/kivi2 × 8K/128K × 两组 batch/stacks × 3 种 overlap），要求结果相同。
 - E 批改的是“权重放 HBF 但不在轨迹里”的分支，默认选项走不到，另加 576 组对照：2 种 GPU × 8B/70B × 8K/128K × 两组 batch/stacks（含不能整除的 30/4）× 3 种附加元数据（无、`ucie_grade`、`hbf_layer_ns=0`）× 3 种权重放法 × 4 种 overlap/kv_consume/共享链路组合。
 
