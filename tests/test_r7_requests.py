@@ -288,3 +288,11 @@ def test_mooncake_requests_without_hash_ids_do_not_hide_the_shared_root(tmp_path
     assert groups(with_empty=True) == groups(with_empty=False)
     prefix_ids, _ = groups(with_empty=False)
     assert len(set(prefix_ids)) == 2
+
+def test_request_csv_header_with_spaces(tmp_path):
+    """The header check strips column names, so rows must be read by stripped names too."""
+    plain = tmp_path / "plain.csv"
+    spaced = tmp_path / "spaced.csv"
+    plain.write_text("arrival_s,prompt_tokens,output_tokens,prefix_id\n0.0,100,10,3\n0.5,200,20,\n")
+    spaced.write_text("arrival_s, prompt_tokens, output_tokens, prefix_id\n0.0, 100, 10, 3\n0.5, 200, 20, \n")
+    assert read_requests_csv(spaced) == read_requests_csv(plain)

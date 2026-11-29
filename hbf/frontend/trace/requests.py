@@ -528,6 +528,8 @@ def read_requests_csv(path):
         has_ptok = "prefix_tokens" in names
         has_sid = "session_id" in names
         for idx, row in enumerate(reader, start=2):
+            if None not in row:  # columns are matched by stripped name, as the header check above does
+                row = {key.strip(): value for key, value in row.items()}
             if None in row or any(row.get(col) in (None, "") for col in REQUEST_CSV_REQUIRED):
                 raise ValueError(f"Invalid request trace CSV row {idx} in {path}: {row}")
             try:

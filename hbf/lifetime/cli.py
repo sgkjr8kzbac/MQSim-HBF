@@ -135,6 +135,37 @@ def build_parser():
     return parser
 
 
+def _workloads(args):
+    """Workloads of the run: one from ``--requests-csv`` (unified CSV or Mooncake JSONL), else the presets
+    named by ``--workload`` with the command-line overrides."""
+    if args.requests_csv is not None:
+        load_kw = {"max_requests": args.requests_max}
+        if args.requests_format == "mooncake" or (
+            args.requests_format == "auto" and args.requests_csv.suffix.lower() in (".jsonl", ".ndjson")
+        ):
+            load_kw["prefix_mode"] = args.requests_prefix_mode
+        records = load_requests(args.requests_csv, fmt=args.requests_format, **load_kw)
+        req_retain = (args.requests_retain_s if args.requests_retain_s is not None
+                      else (args.retain_s if args.retain_s is not None else 0.0))
+        return [workload_from_requests(
+            records,
+            name=args.requests_csv.stem,
+            prefix_tokens=args.prefix_tokens,
+            retain_s=req_retain,
+            max_batch=args.max_batch,
+            loop=not args.requests_no_loop,
+            seed=args.seed,
+            source=f"Request trace {args.requests_csv.name} ({len(records)} requests)",
+        )]
+    overrides = {"input": args.input_len, "output": args.output_len, "history": args.history, "calls": args.calls,
+                 "think_s": args.think_s, "prefix_groups": args.prefix_groups, "prefix_tokens": args.prefix_tokens,
+                 "prefix_share": args.prefix_share, "zipf": args.zipf, "retain_s": args.retain_s,
+                 "max_batch": args.max_batch, "concurrency": args.concurrency, "seed": args.seed}
+    if args.rate is not None:
+        overrides |= {"arrival": "poisson", "rate": args.rate}
+    return [load_workload(name, **overrides) for name in _list(args.workload, name="workload")]
+
+
 def configure(args):
     """Run configuration from parsed arguments (raises ValueError on bad input)."""
     from ..models import load_model
@@ -161,33 +192,7 @@ def configure(args):
     params = json.loads(PARAMETERS.read_text())
     models = [load_model(name) for name in _list(args.model, name="model")]
     formats = _list(args.kv_format, name="format")
-    if args.requests_csv is not None:
-        load_kw = {"max_requests": args.requests_max}
-        if args.requests_format == "mooncake" or (
-            args.requests_format == "auto" and args.requests_csv.suffix.lower() in (".jsonl", ".ndjson")
-        ):
-            load_kw["prefix_mode"] = args.requests_prefix_mode
-        records = load_requests(args.requests_csv, fmt=args.requests_format, **load_kw)
-        req_retain = (args.requests_retain_s if args.requests_retain_s is not None
-                      else (args.retain_s if args.retain_s is not None else 0.0))
-        workloads = [workload_from_requests(
-            records,
-            name=args.requests_csv.stem,
-            prefix_tokens=args.prefix_tokens,
-            retain_s=req_retain,
-            max_batch=args.max_batch,
-            loop=not args.requests_no_loop,
-            seed=args.seed,
-            source=f"Request trace {args.requests_csv.name} ({len(records)} requests)",
-        )]
-    else:
-        overrides = {"input": args.input_len, "output": args.output_len, "history": args.history, "calls": args.calls,
-                     "think_s": args.think_s, "prefix_groups": args.prefix_groups, "prefix_tokens": args.prefix_tokens,
-                     "prefix_share": args.prefix_share, "zipf": args.zipf, "retain_s": args.retain_s,
-                     "max_batch": args.max_batch, "concurrency": args.concurrency, "seed": args.seed}
-        if args.rate is not None:
-            overrides |= {"arrival": "poisson", "rate": args.rate}
-        workloads = [load_workload(name, **overrides) for name in _list(args.workload, name="workload")]
+    workloads = _workloads(args)
     ppbs = _list(args.pages_per_block, int, "pages-per-block")
     xs = _list(args.rd_threshold, float, "rd-threshold")
     limits = _list(args.pe_limit, float, "pe-limit")

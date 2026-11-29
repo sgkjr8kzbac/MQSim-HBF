@@ -28,7 +28,7 @@
 | J | 文档里的过时分支和状态 | `7d60224`、`c342171` |
 | 第三轮 | G2：`build_timeline` 改写成类；G12、G13：lifetime 模拟器的初始化和准入；E5：`evaluate()` 的线性层时间；I6：`cli.configure` | `d2fa7ed`、`d5720db`、`f798a76`、`0e6d7eb`、`eaba56f` |
 
-- **结果：** 共改 52 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2、F3 三项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 58 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1–F4 四项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 151 行（+1129、−1280）。G2 把闭包改写成类，多了很多 `self.`，所以净减少的行数比前两轮之后少；但最长的函数从 786 行降到 318 行（`evaluate()`），超过 100 行的函数从 20 个降到 18 个，`build_timeline`、`Simulator.__init__`、`_admit`、`evaluate()`、`cli.configure` 都明显变短。`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -103,6 +103,8 @@
 | G9 | `frontend/addrtrace.py` 的 `_emit_key` | “只有一段就直接用，否则拼接”的同一行写了 7 遍（七个数组字段） | 合成一个生成式 | 已改（N 批） |
 | G12 | `lifetime/sim/engine.py` 的 `Simulator.__init__`（214 行） | 大部分是逐个初始化状态数组，长但直白；其中 vLLM 空闲链表的初始化（约 18 行）和常驻权重放进各分区首段（约 50 行）两块自成一体，夹在中间不好读 | 抽成 `_init_vllm_pool`、`_place_resident_weights` 两个方法，调用位置不变 | 已改（第三轮） |
 | G13 | `lifetime/sim/ops.py` 的 `_admit`（166 行） | “按块前缀”和普通两条准入路径各写一遍：预留空间（加保护、`_space`、`_vllm_ensure`、try/finally）约 7 行，占用请求槽并计时 prefill 约 10 行 | 抽成 `_reserve`、`_occupy_slot` 两个方法，两条路径共用 | 已改（第三轮） |
+| G15 | `lifetime/sim/engine.py` 的 `summary`（144 行，第四轮） | 末尾常驻权重的统计列（约 20 行）和按运行批大小做的 HBM 容量检查（约 25 行）两段自成一体 | 抽成 `_weight_summary`、`_hbm_fit` 两个方法，返回要并入结果行的列 | 已改（第四轮） |
+| G16 | `lifetime/analytic.py` 的 `analytic`（175 行，第四轮） | “一个请求（或会话）分成哪些数据块，各自的页数、读次数和寿命”这段约 35 行（会话与非会话两种），夹在批大小迭代和逐 X 求速率之间 | 原样抽成 `_request_chunks`，返回数据块和死页数 | 已改（第四轮） |
 | G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 | G10 | `lifetime/interference.py` 的 `hbf_gaps`（prefetch 分支）与 `ext/system/evaluate.py` 的 `timeline`（prefetch 分支） | 同一个读/算重叠的递推（`r_end`、`c_end`）写了两遍，一个输出各层 HBF 空闲间隙，一个输出等待时间 | 两边初值类型不同（`0` 与 `0.0`），合并时稍不注意就会改变 CSV 里数字的写法，收益只有十来行，不改 | 不改 |
 | G11 | `lifetime/interference.py` 的 `_infer_geometry` | 由 MQSim 参数推算 die 数和每 die bank 数的规则与 `backends/rounds/analysis.py` 的 `plane_geometry` 相同 | 这里的输入是运行目录里 `parameters.json` 的字典而不是 `Config`，共用要多一层转换，不改 | 不改 |
@@ -125,7 +127,7 @@
 
 ### I. 报错信息及其他
 
-用 51 组边界参数（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3–I7 是顺手做的小精简。
+用 51 组边界参数，第四轮又加了约 40 组（配置文件、`--set`、sweep 网格、各种 JSON 和长度分布写法）（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3–I7 是顺手做的小精简。
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
@@ -137,6 +139,10 @@
 | I6 | `cli.py` 的 `configure`（168 行，第三轮） | KV 格式解析（含 MLA 必须走扩展、没有扩展时按 GQA 比例解析）和 `--query-groups` 解析两段自成一体，夹在中间 | 抽成 `_resolve_kv_format`、`_resolve_query_groups`；报错信息不变 | 已改（第三轮） |
 | I7 | `cli.py` 的 `pipeline`（第四轮） | 按请求放置、KV 分组、普通布局三种情况建布局并生成访问的约 20 行夹在 `pipeline` 开头 | 抽成 `_layout_and_accesses`；`pipeline` 后面另外 3 处重复的 `isinstance(requests, BatchSpec)` 改用已经算好的 `placed` | 已改（第四轮） |
 | I8 | `frontend/trace/requests.py` 的 `import_mooncake_jsonl`（139 行，第四轮） | 按 `hash_ids` 给请求分前缀组和会话的约 35 行夹在读文件和组装记录之间 | 原样抽成纯函数 `_mooncake_prefix_keys`（输入每个请求的 `hash_ids`，输出前缀组键和会话键） | 已改（第四轮） |
+| I9 | `frontend/trace/requests.py` 的 `read_requests_csv`（`--requests-csv`，第四轮） | 表头校验时把列名去掉首尾空格，但读每一行时用的是原始列名。表头写成 `arrival_s, prompt_tokens, output_tokens` 时校验能过，每一行却都以 “Invalid request trace CSV row” 被拒绝，报错让人摸不着头脑 | 读行时也按去空格的列名取值。只让原来报错的输入能用，原来能读的文件结果不变；加回归测试 `test_request_csv_header_with_spaces`（在旧代码上失败） | 已改（第四轮） |
+| I10 | `models.py` 的 `_load`（`--model`、`--gpu` 的 JSON）和 `frontend/kv/tensors.py` 的 `parse_tensors`（`--tensors`，第四轮） | 检查了多余字段，却不检查缺少的必填字段，直接 `cls(**value)`：缺字段时抛出 Python 的 `TypeError`（“`__init__() missing ...`”）。`hbf run` 会捕获它，`hbf lifetime` 不捕获，于是 `--model '{"name":"m"}'` 直接打出异常堆栈；`--tensors` 写错字段名也是 `TypeError` | 在 `util.py` 加 `check_fields`，三处共用：多余和缺少的字段都报 `ValueError` 并列出字段名。合法输入不受影响 | 已改（第四轮） |
+| I11 | `lifetime/sim/options.py` 的 `SimOptions` 校验（第四轮） | `--hours`、`--rd-threshold`、`--rd-hot`、`--quantum-s`、`--report-s` 非正或 `share` 越界时，都只报同一句 “x, hot, hours, quantum and report interval must be positive and share in (0, 1]”，不说是哪个 | 保留这句作前缀，后面列出不合法的参数、对应的命令行选项和取值，如 “hours (--hours) = -1.0” | 已改（第四轮） |
+| I12 | `lifetime/cli.py` 的 `configure`（121 行，第四轮） | 开头“由 `--requests-csv` 轨迹或 `--workload` 预设构造负载”的约 25 行自成一体 | 抽成 `_workloads` | 已改（第四轮） |
 
 ### L. 测试代码
 
@@ -165,6 +171,7 @@
 | F1 | `evaluate()` 里 `link_bytes_l` | 权重在轨迹里（`weights_in_trace`）时，共享链路下限按 `burst_bytes × stacks` 计算，其中的 KV 部分乘的是 stacks；权重不在轨迹里时，KV 乘的是 `scale = B / ceil(B/N)`。B 能被 N 整除时两者相等；不能整除时，前者把 KV 多算了一点 | 只在同时满足“设了 `--shared-link-gb-s`、`--weights hbf/split`、B 不能被 stacks 整除”时出现，结果偏保守。**已在 `claude/code-cleanup-fixes` 改为 `kv_burst_l × scale + 该层权重总字节`**，与权重不在轨迹里时一致；B 能整除或 `all_stacks` 时结果不变。新测试 `test_shared_link_floor_with_weights_in_trace_scales_kv_by_batch_share`（B=30、N=4）在旧代码上差 5000 ns/层，修后通过 |
 | F2 | `lifetime/analytic.py` 的 `analytic` | 批大小用不动点迭代求（最多 40 轮）。若 40 轮内不收敛（例如在两个值之间来回跳），循环结束时 `b` 已更新为新值，而 `step`、`tpot` 仍是按上一轮的 `b` 算的，两者对不上 | 只在迭代不收敛时出现，没有遇到过。**已在 `claude/code-cleanup-fixes` 改为不收敛时按最后的 `b` 重算一次 `step`**，收敛的情况结果不变。新测试用一个批大小超过阈值时 TPOT 骤降的时钟，让 Poisson 负载的 `b` 在 1 和 10 之间来回跳，在旧代码上失败，修后通过 |
 | F3 | `frontend/trace/requests.py` 的 Mooncake 前缀分组（第四轮发现） | “所有请求共享的根块”（系统提示词）用全部请求数 `n` 判断。只要有请求没有 `hash_ids`，根块的计数就永远小于 `n`，根块认不出来，所有请求都被分进同一个前缀组和同一个会话：合成轨迹（3000 个请求，10% 没有 `hash_ids`）只分出 1 组，同一轨迹去掉这 10% 后分出 353 组 | 只在轨迹里有空 `hash_ids` 的请求时出现。**已在 `claude/code-cleanup-fixes` 改为用有 `hash_ids` 的请求数作分母**（没有 `hash_ids` 的请求本来就不参与前缀分组，与 docstring 的意图一致）。新测试 `test_mooncake_requests_without_hash_ids_do_not_hide_the_shared_root` 在旧代码上失败，修后通过；没有空 `hash_ids` 的合成轨迹 21 种参数组合的结果不变，带空值的那份从 1 组变为 236 组 |
+| F4 | `lifetime/analytic.py` 的 `analytic`，Poisson 和请求轨迹负载（第四轮发现） | 批大小取 `到达率 × 每个请求的服务时间`，不受 `max_batch` 限制。`Workload` 的说明和事件模拟都规定 Poisson 负载最多 `max_batch` 个同时解码，只有稳态公式没遵守。到达率超过系统服务能力时，TPOT 随批大小变大、批大小又随 TPOT 变大，迭代发散：用一份到达率约 50 个/秒的合成 Mooncake 轨迹跑 `--analytic`，只取 20 个请求，批大小也涨到 5700 万，峰值内存 13.9 GB 后被系统杀掉 | 只在过载（到达率超过 `max_batch` 个槽位能服务的速率）时出现。改法：批大小封顶为 `max_batch`，过载时请求速率取 `max_batch / 每个请求的服务时间`（实际能服务的速率） |
 
 ### D. 审查覆盖范围
 
@@ -198,6 +205,10 @@
 - **I6：** 21 组运行逐字节相同；DeepSeek-V2-Lite（MLA）和 8B 加 `--format mla` 两组运行与改前逐字节相同；`--query-groups` 的三种非法输入报错信息不变。
 - **A7、I7：** 21 组运行逐字节相同；`test_batch`、`test_r12_placement`、`test_kvspec`、`test_hbf_write`、`test_quickstart`（含请求放置在 MQSim 上的路径）通过。
 - **I8：** 两份合成 Mooncake 轨迹（3000 个请求，带共享根块、逐轮变长并分叉的会话；一份有 10% 请求没有 `hash_ids`）× 3 种前缀模式 × 7 组参数（`min_prefix_count`、`block_tokens`、`max_requests`、时间窗口、`shift_start`）导出的记录与改前完全相同；`test_r7_requests`、`test_multistack` 中的导入测试通过。
+- **G15：** G12、G13 的 13 组运行和 6 组 TPOT 时钟运行逐字节相同；另加一组 `--attach replace --hbm-stacks 7`（走非默认封装的 HBM 容量检查）与改前逐字节相同。
+- **G16：** 8 组稳态公式运行（三种负载 × 两种格式 × 两个读干扰阈值；会话加 dedicated 和两种块大小；hbm_decode 加保留期；前缀加合并前缀读；Poisson 加 4 stack；hybrid 加 TPOT 时钟；CLA 加 fifo 干扰；不对齐加 die 分区加 suspend）改前、改后逐字节相同；21 组运行逐字节相同；`test_endurance` 通过。
+- **I12：** 4 组 lifetime 运行（统一 CSV 请求轨迹的稳态公式和事件模拟、带长度分布覆盖的 chat、带会话参数和 Poisson 到达的 agentic）改前、改后逐字节相同。用合成 Mooncake 轨迹的两组在改前、改后都因 F4 内存爆掉，没能对照。
+- **README 里的命令：** 能在本地跑的 5 条（`hbf run` 三条、带 `--set` 的一条、`hbf lifetime --analytic` 一条）都正常；`hbf check` 需要 MQSim、另一条需要外部 Mooncake 轨迹，没有跑。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。
