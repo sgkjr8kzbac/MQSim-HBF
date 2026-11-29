@@ -69,3 +69,17 @@ def prefill_tok_s(model, gpu, tokens):
         span = min(s, model.window) if kind == "L" else s
         attn_per_tok += model.q_heads * model.default_attn_dims * span
     return gpu.flops / (2 * params + attn_per_tok)
+
+
+def aic_prefill_tok_s(model, gpu, tokens, *, batch=1, framework=None, version=None, tables_dir=None, kv_format="bf16"):
+    """Prefill rate (tok/s) via AIConfigurator GEMM + context_attention tables, falling back to roofline."""
+    from .aic import aic_prefill_time_ns, load_aic_tables
+
+    tables = load_aic_tables(gpu.name, framework=framework, version=version, tables_dir=tables_dir)
+    if tables is None:
+        return prefill_tok_s(model, gpu, tokens)
+    total_ns, _ = aic_prefill_time_ns(tables, model, tokens, batch=batch, kv_format=kv_format)
+    if total_ns is None or total_ns <= 0 or not math.isfinite(total_ns):
+        return prefill_tok_s(model, gpu, tokens)
+    s = max(int(tokens), 1)
+    return (batch * s) / (total_ns / 1e9)

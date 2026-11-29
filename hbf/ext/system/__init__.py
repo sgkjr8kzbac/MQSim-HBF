@@ -1,9 +1,10 @@
-"""Built-in extension ``hbf.ext.system``: GPU roofline, decode TPOT, TPOT clock, and GPU prefill rate."""
+"""Built-in extension ``hbf.ext.system``: GPU roofline, AIConfigurator lookup, decode TPOT, TPOT clock, and GPU prefill rate."""
+from .aic import AicTableSet, clear_aic_cache, default_tables_dir, load_aic_tables
 from .clock import Clock
-from .evaluate import (KV_CONSUME, REQUIRED_ROW_KEYS, ROW_KEYS, SELECTIONS, WEIGHTS, SystemOptions,
+from .evaluate import (KV_CONSUME, REQUIRED_ROW_KEYS, ROW_KEYS, SELECTIONS, TIMINGS, WEIGHTS, SystemOptions,
                        SystemResult, evaluate, linear_ns, main, parse_overlap, read_layers, report_lines,
                        system_meta, timeline, write_outputs)
-from .gpu import GPUS, GpuSpec, load_gpu, prefill_tok_s
+from .gpu import GPUS, GpuSpec, aic_prefill_tok_s, load_gpu, prefill_tok_s
 
 
 class _SystemEvaluator:
@@ -28,4 +29,5 @@ class _SystemEvaluator:
 def register(registry):
     registry.register_clock("tpot", Clock)
     registry.register_prefill_rate("gpu_roofline", prefill_tok_s)
+    registry.register_prefill_rate("gpu_aic", aic_prefill_tok_s)
     registry.register_evaluator("system", _SystemEvaluator())

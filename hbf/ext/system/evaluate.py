@@ -13,12 +13,15 @@ from pathlib import Path
 
 from ...models import load_model
 from ...util import _plain, parse_overlap, write_table
+from .aic import (DEFAULT_FRAMEWORK, DEFAULT_VERSION, load_aic_tables, model_hbm_decode_attn_ns,
+                  model_layer_post_ns, model_layer_pre_ns, model_lm_head_ns)
 from .gpu import load_gpu
 
 NS = 1e9
 KV_CONSUME = ("stream", "staged")
 SELECTIONS = ("static", "dynamic")
 WEIGHTS = ("hbm", "hbf")
+TIMINGS = ("roofline", "aic")
 ROW_KEYS = ("step", "layer", "est_ns", "bound_ns", "burst_bytes", "hbm_bytes", "attended_tokens", "dequant_ops",
             "attended_elements")
 REQUIRED_ROW_KEYS = ("step", "layer", "bound_ns", "burst_bytes", "attended_tokens")
@@ -29,6 +32,10 @@ class SystemOptions:
     overlap: str = "serial"  # serial | prefetch:<d> | ideal
     kv_consume: str = "stream"  # serial and ideal: attention streams HBF pages or reads them staged in HBM
     weights: str = "hbm"
+    timing: str = "roofline"  # roofline | aic
+    aic_framework: str | None = None
+    aic_version: str | None = None
+    aic_tables_dir: str | Path | None = None
 
     def __post_init__(self):
         parse_overlap(self.overlap)
@@ -38,6 +45,8 @@ class SystemOptions:
             raise ValueError(f"weights must be one of {', '.join(WEIGHTS)}")
         if self.weights == "hbf":
             raise NotImplementedError("Weights on HBF (OCP spec section 13) are not implemented; use weights=hbm")
+        if self.timing not in TIMINGS:
+            raise ValueError(f"timing must be one of {', '.join(TIMINGS)}")
 
     @property
     def mode(self):
@@ -192,10 +201,51 @@ def evaluate(layer_rows, model, gpu, options, meta):
                          f"selection is {meta['selection'] or 'not given'}")
     batch, scale = meta["batch"], meta["batch"] / meta["analysis_batch"]
     flops, vector, bandwidth = gpu.flops, gpu.vector, gpu.bandwidth
-    pre = [linear_ns(model.layer_pre_params(layer), batch, model, gpu) for layer in range(model.layers)]
-    post = [linear_ns(model.layer_post_active_params(layer), batch, model, gpu,
-                      model.layer_post_touched_params(layer, batch)) for layer in range(model.layers)]
-    head = lm_head_ns(model, gpu, batch)
+    use_aic = options.timing == "aic"
+    aic_tables = None
+    aic_fallbacks = []
+
+    def _record_fallback(reason):
+        if reason and reason not in aic_fallbacks:
+            aic_fallbacks.append(reason)
+
+    if use_aic:
+        aic_tables = load_aic_tables(
+            gpu.name,
+            framework=options.aic_framework,
+            version=options.aic_version,
+            tables_dir=options.aic_tables_dir,
+        )
+        if aic_tables is None:
+            fw = options.aic_framework or DEFAULT_FRAMEWORK
+            ver = options.aic_version or DEFAULT_VERSION
+            _record_fallback(f"tables unavailable for ({gpu.name}, {fw}, {ver}); fell back to roofline")
+
+    if aic_tables is not None:
+        pre, post = [], []
+        for layer in range(model.layers):
+            p_val, p_err = model_layer_pre_ns(aic_tables, model, layer, batch)
+            if p_val is None:
+                _record_fallback(p_err)
+                p_val = linear_ns(model.layer_pre_params(layer), batch, model, gpu)
+            pre.append(p_val)
+
+            q_val, q_err = model_layer_post_ns(aic_tables, model, layer, batch)
+            if q_val is None:
+                _record_fallback(q_err)
+                q_val = linear_ns(model.layer_post_active_params(layer), batch, model, gpu,
+                                  model.layer_post_touched_params(layer, batch))
+            post.append(q_val)
+
+        head, h_err = model_lm_head_ns(aic_tables, model, batch)
+        if head is None:
+            _record_fallback(h_err)
+            head = lm_head_ns(model, gpu, batch)
+    else:
+        pre = [linear_ns(model.layer_pre_params(layer), batch, model, gpu) for layer in range(model.layers)]
+        post = [linear_ns(model.layer_post_active_params(layer), batch, model, gpu,
+                          model.layer_post_touched_params(layer, batch)) for layer in range(model.layers)]
+        head = lm_head_ns(model, gpu, batch)
     extra = head + model.layers * gpu.layer_overhead_ns
     group = model.q_heads // model.kv_heads
     weights = model.weights_bytes
@@ -227,14 +277,26 @@ def evaluate(layer_rows, model, gpu, options, meta):
             tpot[kind] = total + extra
             waits[kind] = per_layer or [None] * len(rows)
             wait_share[kind] = wait / total if total else 0.0
-        # HBM baseline: the same compute with all KV bytes read from HBM (= a_l_staged).
-        hbm_tpot = sum(p + term["attn_staged_ns"] + q for p, term, q in zip(pre, terms, post)) + extra
-        for layer, (row, term) in enumerate(zip(rows, terms)):
+        # HBM baseline: roofline uses a_l_staged; AIC looks up generation_attention table (NEVER used for HBF).
+        if aic_tables is not None:
+            hbm_attn = []
+            for layer, (row, term) in enumerate(zip(rows, terms)):
+                seq_len = (row["attended_tokens"] * scale) / (batch * model.kv_heads)
+                ha_val, ha_err = model_hbm_decode_attn_ns(aic_tables, model, layer, batch, seq_len, meta["kv_format"])
+                if ha_val is None:
+                    _record_fallback(ha_err)
+                    ha_val = term["attn_staged_ns"]
+                hbm_attn.append(ha_val)
+            hbm_tpot = sum(p + ha + q for p, ha, q in zip(pre, hbm_attn, post)) + extra
+        else:
+            hbm_attn = [term["attn_staged_ns"] for term in terms]
+            hbm_tpot = sum(p + term["attn_staged_ns"] + q for p, term, q in zip(pre, terms, post)) + extra
+        for layer, (row, term, ha) in enumerate(zip(rows, terms, hbm_attn)):
             layer_out.append({
                 "step": step, "layer": layer, "hbf_est_ns": row["est_ns"], "hbf_bound_ns": row["bound_ns"],
                 "pre_ns": pre[layer], "attn_compute_ns": term["attn_compute_ns"], "dequant_ns": term["dequant_ns"],
                 "attn_ns": term["attn_ns"], "attn_staged_ns": term["attn_staged_ns"], "post_ns": post[layer],
-                "hbm_layer_ns": pre[layer] + term["attn_staged_ns"] + post[layer], "attn_flops": term["attn_flops"],
+                "hbm_layer_ns": pre[layer] + ha + post[layer], "attn_flops": term["attn_flops"],
                 "wait_est_ns": waits["est"][layer], "wait_bound_ns": waits["bound"][layer],
             })
         buffer = ((options.depth + 1) * max(row["burst_bytes"] for row in rows) * scale
@@ -261,6 +323,15 @@ def evaluate(layer_rows, model, gpu, options, meta):
                "pre_ns": pre_avg, "post_ns": post_avg, "pre_layer_ns": pre, "post_layer_ns": post,
                "lm_head_ns": head, "weights_bytes": weights,
                "ridge_batch": model.weight_bytes * flops / (2 * bandwidth)}
+    if use_aic:
+        context["timing"] = "aic"
+        context["aic_commit"] = aic_tables.commit if aic_tables is not None else None
+        context["aic_framework"] = (aic_tables.framework if aic_tables is not None
+                                    else (options.aic_framework or DEFAULT_FRAMEWORK))
+        context["aic_version"] = (aic_tables.version if aic_tables is not None
+                                  else (options.aic_version or DEFAULT_VERSION))
+        context["aic_gpu"] = aic_tables.gpu if aic_tables is not None else None
+        context["aic_fallbacks"] = list(aic_fallbacks)
     return SystemResult(layer_out, step_out, assumptions(context), context)
 
 
@@ -329,6 +400,16 @@ def assumptions(context):
     if options.mode != "prefetch":
         lines.append("serial 与 ideal 不计预取缓冲。")
     lines.append("等待占比的分母 T 是各层时间之和，不含 lm_head 与 layer_overhead。")
+    if options.timing == "aic":
+        commit_short = (context.get("aic_commit") or "none")[:12]
+        lines.append(
+            f"GPU 计时模式为 `aic`（AIConfigurator 实测查表，`{context.get('aic_framework')} "
+            f"{context.get('aic_version')}`，提交 `{commit_short}`）："
+            "decode 线性层（QKV、O、MLP、lm_head）查 GEMM 表，HBM 基线 decode 注意力查 generation_attention 表；"
+            "KV 在 HBF 时的 decode 注意力不查表，仍用 HBF 后端读时间加解析计算量。超出表覆盖范围时回退到 roofline。"
+        )
+        for fb in context.get("aic_fallbacks") or ():
+            lines.append(f"AIC 查表回退：{fb}")
     return lines
 
 
@@ -356,6 +437,14 @@ def report_lines(result):
         f"KV 格式 `{meta['kv_format'] or '未给出'}`。"
         f"每层 pre {context['pre_ns'] / 1e3:.1f} µs、post {context['post_ns'] / 1e3:.1f} µs，"
         f"lm_head {context['lm_head_ns'] / 1e3:.1f} µs。", "",
+    ]
+    if options.timing == "aic":
+        commit_short = (context.get("aic_commit") or "none")[:12]
+        lines += [
+            f"GPU 计时：`aic`（`{context.get('aic_framework')} {context.get('aic_version')}`，提交 `{commit_short}`）。",
+            "",
+        ]
+    lines += [
         "## 每步结果", "",
         "TPOT 单位 ms。tok/s 与 HBF/HBM 用 est（为空时见 bound 列）；等待占比是计算等待 HBF 的时间占各层时间之和的比例。", "",
         "| Step | TPOT HBF est | TPOT HBF bound | TPOT HBM | HBF tok/s | HBM tok/s | HBF/HBM | HBF/HBM（bound） "
@@ -426,6 +515,12 @@ def main(argv=None):
     parser.add_argument("--kv-consume", choices=KV_CONSUME, help="default: meta.json or stream")
     parser.add_argument("--selection", choices=SELECTIONS,
                         help="static or dynamic page selection (default: meta.json); prefetch needs static")
+    parser.add_argument("--timing", choices=TIMINGS,
+                        help="GPU timing model: roofline (default) or aic (AIConfigurator lookup tables)")
+    parser.add_argument("--aic-framework", help="AIConfigurator framework (default: manifest default, e.g. vllm)")
+    parser.add_argument("--aic-version", help="AIConfigurator framework version (default: manifest default)")
+    parser.add_argument("--aic-tables-dir", type=Path,
+                        help="directory containing extracted AIConfigurator npz tables and manifest.json")
     parser.add_argument("--output", type=Path, help="output directory (default: RUN_DIR)")
     args = parser.parse_args(argv)
     meta = json.loads((args.run_dir / "meta.json").read_text())
@@ -447,13 +542,37 @@ def main(argv=None):
                 raise ValueError(f"meta.json shape has {shape.get('kv_heads')} KV heads, not a multiple of "
                                  f"{model.name}'s {model.kv_heads}")
             system["analysis_batch"] = shape["kv_heads"] // model.kv_heads
-        options = SystemOptions(overlap=args.overlap or system.get("overlap") or "serial",
-                                kv_consume=args.kv_consume or system.get("kv_consume") or "stream")
+        timing = args.timing or system.get("timing") or "roofline"
+        aic_fw = args.aic_framework if args.aic_framework is not None else system.get("aic_framework")
+        aic_ver = args.aic_version if args.aic_version is not None else system.get("aic_version")
+        aic_dir = args.aic_tables_dir if args.aic_tables_dir is not None else system.get("aic_tables_dir")
+        options = SystemOptions(
+            overlap=args.overlap or system.get("overlap") or "serial",
+            kv_consume=args.kv_consume or system.get("kv_consume") or "stream",
+            timing=timing,
+            aic_framework=aic_fw,
+            aic_version=aic_ver,
+            aic_tables_dir=aic_dir,
+        )
         check_shape(meta.get("shape"), model, system_meta(system)["analysis_batch"])
         result = evaluate(read_layers(args.run_dir / "analysis_layers.csv"), model, gpu, options, system)
     except (ValueError, NotImplementedError) as error:
         parser.error(str(error))
-    write_outputs(result, args.output or args.run_dir)
+    out_dir = args.output or args.run_dir
+    write_outputs(result, out_dir)
+    if options.timing == "aic":
+        updated = dict(meta)
+        sys_meta = dict(updated.get("system") or {})
+        sys_meta.update({
+            "timing": "aic",
+            "aic_commit": result.context.get("aic_commit"),
+            "aic_framework": result.context.get("aic_framework"),
+            "aic_version": result.context.get("aic_version"),
+        })
+        if result.context.get("aic_fallbacks"):
+            sys_meta["aic_fallbacks"] = result.context["aic_fallbacks"]
+        updated["system"] = sys_meta
+        (Path(out_dir) / "meta.json").write_text(json.dumps(updated, indent=2) + "\n")
     return result
 
 

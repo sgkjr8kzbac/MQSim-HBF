@@ -36,10 +36,27 @@ class Clock(StepClock):
         self.cache = {}
 
     def describe(self):
-        return {"layer_ns": self.layer_ns, "round_ns": self.round_ns, "balance": self.balance,
+        desc = {"layer_ns": self.layer_ns, "round_ns": self.round_ns, "balance": self.balance,
                 "ratios": self.ratios, "read_ns": self.read_ns, "banks": self.banks, "stacks": self.stacks,
                 "selection": self.selection, "kv_format": self.kv_format, "overlap": self.options.overlap,
                 "ucie_grade": self.ucie_grade, "shared_link_gb_s": self.shared_link_gb_s}
+        if self.options.timing == "aic":
+            from .aic import DEFAULT_FRAMEWORK, DEFAULT_VERSION, load_aic_tables
+            tables = load_aic_tables(
+                self.gpu.name,
+                framework=self.options.aic_framework,
+                version=self.options.aic_version,
+                tables_dir=self.options.aic_tables_dir,
+            )
+            desc.update({
+                "timing": "aic",
+                "aic_commit": tables.commit if tables is not None else None,
+                "aic_framework": (tables.framework if tables is not None
+                                  else (self.options.aic_framework or DEFAULT_FRAMEWORK)),
+                "aic_version": (tables.version if tables is not None
+                                else (self.options.aic_version or DEFAULT_VERSION)),
+            })
+        return desc
 
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
              *, req_stacks=None, stack_policy=None, read_placement=None):
