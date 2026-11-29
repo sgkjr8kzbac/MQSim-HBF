@@ -1,0 +1,5 @@
+case,model,stacks,banks_per_stack,ppb,x,batch,steps_per_s,tok_per_s,kv_write_gb_s,analytic_interval_s,sim_interval_s,interval_err_pct,block_pec_per_day,dev_avg_pec_per_day,block_days_at_1e5,block_years_at_1e6,block_years_at_1e7,dev_years_at_1e5,dev_years_at_1e6
+analytic_ocp_x1e5_50sps,llama-3.1-70b,8,1024,256,1e+05,1,50.0,50.0,0.0,7.812,7.826,0.18,11039.8,354.19,9.06,0.248,2.48,0.774,7.74
+analytic_ocp_x1e6_50sps,llama-3.1-70b,8,1024,256,1e+06,1,50.0,50.0,0.0,78.125,78.267,0.18,1103.92,35.41,90.59,2.482,24.82,7.736,77.36
+flint_b1_50toks_50sps,llama-3.1-70b,8,512,1024,1e+06,1,50.0,50.0,0.0,19.531,19.566,0.18,4415.83,141.66,22.65,0.62,6.2,1.934,19.34
+flint_b16_50toks_3p125sps,llama-3.1-70b,8,512,1024,1e+06,16,3.125,50.0,0.0,312.5,313.104,0.19,275.95,8.85,362.39,9.928,99.28,30.966,309.66
