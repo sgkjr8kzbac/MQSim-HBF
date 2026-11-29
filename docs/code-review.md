@@ -28,7 +28,7 @@
 | J | 文档里的过时分支和状态 | `7d60224`、`c342171` |
 | 第三轮 | G2：`build_timeline` 改写成类；G12、G13：lifetime 模拟器的初始化和准入；E5：`evaluate()` 的线性层时间；I6：`cli.configure` | `d2fa7ed`、`d5720db`、`f798a76`、`0e6d7eb`、`eaba56f` |
 
-- **结果：** 共改 49 项（含 J1、J2 两处文档）；G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 49 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 151 行（+1129、−1280）。G2 把闭包改写成类，多了很多 `self.`，所以净减少的行数比前两轮之后少；但最长的函数从 786 行降到 318 行（`evaluate()`），超过 100 行的函数从 20 个降到 18 个，`build_timeline`、`Simulator.__init__`、`_admit`、`evaluate()`、`cli.configure` 都明显变短。`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -105,6 +105,7 @@
 | G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 | G10 | `lifetime/interference.py` 的 `hbf_gaps`（prefetch 分支）与 `ext/system/evaluate.py` 的 `timeline`（prefetch 分支） | 同一个读/算重叠的递推（`r_end`、`c_end`）写了两遍，一个输出各层 HBF 空闲间隙，一个输出等待时间 | 两边初值类型不同（`0` 与 `0.0`），合并时稍不注意就会改变 CSV 里数字的写法，收益只有十来行，不改 | 不改 |
 | G11 | `lifetime/interference.py` 的 `_infer_geometry` | 由 MQSim 参数推算 die 数和每 die bank 数的规则与 `backends/rounds/analysis.py` 的 `plane_geometry` 相同 | 这里的输入是运行目录里 `parameters.json` 的字典而不是 `Config`，共用要多一层转换，不改 | 不改 |
+| G14 | `ext/system/clock.py` 的 `Clock.step`（G4 之后仍有 133 行） | “按层几何”和“统一几何”两条分支还各有一套读轮数、共享链路下限、缓存键和 `StepTime` 组装 | 两边的缓存键（按层签名与标量签名）和舍入不同，合并就得把统一几何当成每层相同的按层几何来算，难以保证结果逐字节相同，不改 | 不改 |
 | G4 | `ext/system/clock.py` 的 `Clock.step` | “按层几何”和“统一几何”两个分支各写一遍组装 `evaluate` 的元数据、调用 `evaluate`、计算各层空闲间隙（约 40 行重复） | 抽成 `_evaluate`、`_gaps` 两个方法 | 已改（E 批） |
 | G5 | `lifetime/sim/storage.py` 的 `_written` | 性能：对 1 小时的 lifetime 事件模拟（8B、B200、chat、TPOT 时钟）做剖析，`geometry.written_pages` 被调用约 15.7 万次，占约 21% 的时间，主要是 `_written` 对单个请求的标量调用，NumPy 的固定开销远大于计算本身 | 像旁边的 `pages()` 一样按 `(c0, c1)` 缓存；命中率约 45%，这组运行从 6.9 s 降到 6.2 s（约 10%）。缓存满 65536 条就清空，长跑时内存有界 | 已改（K 批） |
 
