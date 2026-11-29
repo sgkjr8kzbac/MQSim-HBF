@@ -26,7 +26,7 @@
 | N | G7、G8、G9：`--prefill` 不再白建批次、整页 chunk 辅助函数、`_emit_key` 拼接 | `9cff4ae`、`4521897`、`8a63e9a` |
 | 第二轮补充 | B10、B11：重复的 UCIe 带宽表和 `BURST_BYTES` | `1bce82a`、`3a5a3e6` |
 
-- **结果：** 共改 48 项（含 J1、J2 两处文档）；G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 49 项（含 J1、J2 两处文档）；G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 227 行（+408、−635；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -121,7 +121,7 @@
 
 ### I. 报错信息及其他
 
-用 51 组边界参数（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3–I5 是顺手做的小精简。
+用 51 组边界参数（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3–I6 是顺手做的小精简。
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
@@ -130,6 +130,7 @@
 | I3 | `lifetime/cli.py` 的 `configure` | 设备参数的命令行标记列表和 `load_device_cfg` 的覆盖字典，从同一对参数（`--read-ns`、`--aggregate-gb-s`）各建了一遍 | 先建覆盖字典，标记列表由它生成；`config.json` 的 `device_flags` 不变 | 已改（I 批） |
 | I4 | `run.py` 的 `resolved_run_config` | `isinstance(requests, BatchSpec)` 的三元表达式写了 10 次，`(generation or {})` 写了 4 次，`heads`、`batch` 是两层嵌套的三元表达式 | 先判定一次是请求放置还是 `--batch` 模拟，heads、batch 用一个 if 链求出，放置字段用一个小函数取默认值 | 已改（I 批） |
 | I5 | `cli.py` 的 `pipeline` | `fmt = kv_format` 只是改名，`weights != "hbm"` 判断写了两次（另一次存成 `has_weights`） | 直接用 `kv_format`；`has_weights` 提前定义、两处共用 | 已改（I 批之后） |
+| I6 | `cli.py` 的 `configure`（168 行，第三轮） | KV 格式解析（含 MLA 必须走扩展、没有扩展时按 GQA 比例解析）和 `--query-groups` 解析两段自成一体，夹在中间 | 抽成 `_resolve_kv_format`、`_resolve_query_groups`；报错信息不变 | 已改（第三轮） |
 
 ### L. 测试代码
 
@@ -183,6 +184,7 @@
 - **G12：** 6 组 lifetime 运行（`vllm_pool` 三组，其中一组走报错路径；`--weights split` 加 die 分区；`--weights hbf` 加两个 stack；`--weights hbf` 加 dedicated）和 6 组 TPOT 时钟运行，改前、改后逐字节相同；`test_endurance`、`test_engine`、`test_r14_weights` 通过。
 - **G13：** 7 组覆盖两条准入路径的 lifetime 运行（按块前缀：packed、vllm_pool、前缀单独写入前沿加权重拆分；普通路径：组前缀、agentic 会话、组前缀加 vllm_pool、两个 stack 加全局前缀）改前、改后逐字节相同，G12 的 6 组也仍然相同。
 - **E5：** 默认选项 144 组、权重 576 组、AIC 432 组（3 种 GPU × 8B/70B/Qwen3-32B × 8K/64K × 两组 batch/stacks × 全 HBM/权重全放 HBF/拆分一半 × cascade/replace × 两种 overlap，其中 288 组带回退记录）共 1152 组 `evaluate()` 结果与改前相同；21 组运行逐字节相同。
+- **I6：** 21 组运行逐字节相同；DeepSeek-V2-Lite（MLA）和 8B 加 `--format mla` 两组运行与改前逐字节相同；`--query-groups` 的三种非法输入报错信息不变。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。
