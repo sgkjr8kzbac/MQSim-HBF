@@ -421,6 +421,14 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
         st, local = split_stacks(layout_cfg, lpas)
         return local[st == 0]
 
+    layer_cache = {}
+
+    def _layer_trace_lpas(layer: int) -> np.ndarray:
+        """Trace LPAs of one layer's resident weights; every step reads the same pages, so compute once."""
+        if layer not in layer_cache:
+            layer_cache[layer] = _trace_lpas(layout.layer_lpas(layer))
+        return layer_cache[layer]
+
     all_trace_lpas = _trace_lpas(layout.all_lpas())
     if slice_stack0:
         trace_resident = ((base_local, base_local + len(all_trace_lpas)),) if len(all_trace_lpas) else ()
@@ -460,8 +468,7 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
     step_last_layer = {}
     for ch in trace.chunks:
         if ch.step >= 0 and 0 <= ch.layer < model.layers:
-            w_lpas = _trace_lpas(layout.layer_lpas(ch.layer))
-            out_chunks.append(_merge_chunk(cfg, ch, w_lpas))
+            out_chunks.append(_merge_chunk(cfg, ch, _layer_trace_lpas(ch.layer)))
             step_last_layer[ch.step] = len(out_chunks)
         else:
             out_chunks.append(ch)
@@ -479,7 +486,7 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
         next_step = (max(decode_steps) + 1) if decode_steps else 0
         for step in range(next_step, next_step + prefill_iters):
             for layer in range(model.layers):
-                lpas = _trace_lpas(layout.layer_lpas(layer))
+                lpas = _layer_trace_lpas(layer)
                 if len(lpas):
                     out_chunks.append(_weight_chunk(cfg, step, layer, lpas))
             if include_lm_head and layout.lm_head_page_count > 0:

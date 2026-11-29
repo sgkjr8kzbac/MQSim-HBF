@@ -21,7 +21,7 @@
 | K | lifetime 模拟的 `_written` 缓存（G5） | `561a17e` |
 | L | 测试代码的小整理 | `36a9bbd` |
 
-- **结果：** 共改 34 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 35 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 177 行（+327、−504），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 
@@ -82,6 +82,7 @@
 |---|---|---|---|---|
 | G1 | `ext/system/aic.py` 的 `query_context_attention_ms`、`query_generation_attention_ms` | “按 lane 顺序找第一个有该键的网格”的循环写了两遍 | 抽成 `_first_lane_grid` | 已改（E 批） |
 | G2 | `verify/timeline.py` 的 `build_timeline` | 一个函数 786 行，靠几十个嵌套闭包共享状态，相当于一个页级模拟器，难读、难测 | 建议改写成类（像 `lifetime/sim` 的 `Simulator` 那样拆成方法）。改动近 800 行，只有 R6、R7、R12 的校验测试用它，本分支不改 | 未改，记录 |
+| G6 | `frontend/weights.py` 的 `attach_weights` | 性能：每个 (step, 层) 都重新生成该层权重的 LPA 数组，多 stack 时还要再切出 stack 0 的部分；每个 step 读的是同样的页。70B、`--weights hbf --stacks 4`、4 个 step 的运行里这部分约占 18%（剖析值） | 按层缓存。这组运行从 17.5 s 降到 16.3 s，step 越多省得越多。空 chunk 时多个 step 会共用同一个数组，现有代码里 LM head 的数组本来就这样共用，且查过没有原地修改 `lpa` 的代码 | 已改（M 批） |
 | G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 | G4 | `ext/system/clock.py` 的 `Clock.step` | “按层几何”和“统一几何”两个分支各写一遍组装 `evaluate` 的元数据、调用 `evaluate`、计算各层空闲间隙（约 40 行重复） | 抽成 `_evaluate`、`_gaps` 两个方法 | 已改（E 批） |
 | G5 | `lifetime/sim/storage.py` 的 `_written` | 性能：对 1 小时的 lifetime 事件模拟（8B、B200、chat、TPOT 时钟）做剖析，`geometry.written_pages` 被调用约 15.7 万次，占约 21% 的时间，主要是 `_written` 对单个请求的标量调用，NumPy 的固定开销远大于计算本身 | 像旁边的 `pages()` 一样按 `(c0, c1)` 缓存；命中率约 45%，这组运行从 6.9 s 降到 6.2 s（约 10%）。缓存满 65536 条就清空，长跑时内存有界 | 已改（K 批） |
@@ -149,6 +150,7 @@
 - **H 批：** 21 组运行里，3 组 lifetime 的 `report.md` 只差 H3 那一个路径；6 组 TPOT 时钟运行同样只差这一处；其余文件逐字节相同。`hbf system --help`、`hbf interference --help` 显示新的 `prog`。
 - **I 批：** 21 组运行逐字节相同；另外 3 组不带 `--model` 的批量运行（两组请求放置、一组 `--batch` 模拟加 `--access-csv`）的 `config.json` 与改前相同；lifetime 的默认和 `--topology ocp-16x64 --read-ns 3000 --aggregate-gb-s 1024` 两组 `config.json` 相同。
 - **K 批（G5）：** 21 组运行、6 组 TPOT 时钟运行逐字节相同；把缓存上限临时设成 8（频繁清空）跑 0.3 小时，结果与不清空时逐字节相同。
+- **M 批（G6）：** 上面那组 70B 运行改前、改后所有输出文件逐字节相同（`addr.npz` 3.9 GB，用 `cmp` 比较）；21 组运行逐字节相同。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **不涉及 MQSim 的 13 个测试文件**（system、sweep、batch、kvspec、selection、formats、imports、core_without_ext、packaging、engine、endurance、timing、interference）：387 passed。
