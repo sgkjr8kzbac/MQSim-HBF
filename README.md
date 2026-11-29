@@ -209,6 +209,8 @@ LPA（主机地址）
 | token 级真实轨迹 | 需 GPU 采集 | 基于打分的稀疏方法（Quest、H2O 等） | 等 GPU 环境 |
 | 器件参数 | tR、tPROG、tBERS、每块页数、P/E 上限、X 由产品决定 | 所有绝对数值 | 结论按参数扫描范围给出 |
 
+这些问题的处理计划见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md)（R10–R14）。
+
 ---
 
 ## 5. 安装
