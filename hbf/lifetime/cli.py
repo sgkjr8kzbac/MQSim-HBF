@@ -5,7 +5,7 @@ import itertools
 import json
 import math
 import sys
-from dataclasses import fields
+from dataclasses import asdict, fields
 from pathlib import Path
 
 from ..config_options import add_options, has_non_default, option_values
@@ -280,6 +280,18 @@ def snapshot_batch(workload, stacks):
     return max(1, math.ceil(workload.concurrency / stacks))
 
 
+def _model_ref(model):
+    """How calibration names ``model``: its preset name when it is that preset (the cache key stays as before),
+    else its full JSON, so a preset with overridden fields is calibrated as itself."""
+    from ..models import load_model
+    try:
+        if load_model(model.name) == model:
+            return model.name
+    except ValueError:
+        pass
+    return json.dumps(asdict(model), sort_keys=True)
+
+
 def make_clock(config, model, kv_format, workload, directory):
     """Clock for one (model, format, workload): TPOT clock when ext/system is loaded, else ReadTimeClock."""
     from ..registry import REGISTRY
@@ -302,7 +314,7 @@ def make_clock(config, model, kv_format, workload, directory):
         return rt_cls(geometry, model.layers,
                       read_ns=config["read_ns"], banks=banks, stacks=config["stacks"], **link_kw), geometry, None
     cache = config["calibration_dir"] or Path(directory) / "calibration"
-    calib = calibrate(cache, model.name, config["gpu_name"], kv_format, mode=config["mode"],
+    calib = calibrate(cache, _model_ref(model), config["gpu_name"], kv_format, mode=config["mode"],
                       generation=config["generation"], context=ctx,
                       device=config["device_flags"], policy=config["policy"], partition=config["partition"],
                       snapshot_batch=snapshot_batch(workload, config["stacks"]), kv_spec=kv_spec)

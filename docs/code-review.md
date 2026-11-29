@@ -28,7 +28,7 @@
 | J | 文档里的过时分支和状态 | `7d60224`、`c342171` |
 | 第三轮 | G2：`build_timeline` 改写成类；G12、G13：lifetime 模拟器的初始化和准入；E5：`evaluate()` 的线性层时间；I6：`cli.configure` | `d2fa7ed`、`d5720db`、`f798a76`、`0e6d7eb`、`eaba56f` |
 
-- **结果：** 共改 59 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1–F5 五项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 59 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1–F6 六项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 151 行（+1129、−1280）。G2 把闭包改写成类，多了很多 `self.`，所以净减少的行数比前两轮之后少；但最长的函数从 786 行降到 318 行（`evaluate()`），超过 100 行的函数从 20 个降到 18 个，`build_timeline`、`Simulator.__init__`、`_admit`、`evaluate()`、`cli.configure` 都明显变短。`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -174,6 +174,7 @@
 | F3 | `frontend/trace/requests.py` 的 Mooncake 前缀分组（第四轮发现） | “所有请求共享的根块”（系统提示词）用全部请求数 `n` 判断。只要有请求没有 `hash_ids`，根块的计数就永远小于 `n`，根块认不出来，所有请求都被分进同一个前缀组和同一个会话：合成轨迹（3000 个请求，10% 没有 `hash_ids`）只分出 1 组，同一轨迹去掉这 10% 后分出 353 组 | 只在轨迹里有空 `hash_ids` 的请求时出现。**已在 `claude/code-cleanup-fixes` 改为用有 `hash_ids` 的请求数作分母**（没有 `hash_ids` 的请求本来就不参与前缀分组，与 docstring 的意图一致）。新测试 `test_mooncake_requests_without_hash_ids_do_not_hide_the_shared_root` 在旧代码上失败，修后通过；没有空 `hash_ids` 的合成轨迹 21 种参数组合的结果不变，带空值的那份从 1 组变为 236 组 |
 | F4 | `lifetime/analytic.py` 的 `analytic`，Poisson 和请求轨迹负载（第四轮发现） | 批大小取 `到达率 × 每个请求的服务时间`，不受 `max_batch` 限制。`Workload` 的说明和事件模拟都规定 Poisson 负载最多 `max_batch` 个同时解码，只有稳态公式没遵守。到达率超过系统服务能力时，TPOT 随批大小变大、批大小又随 TPOT 变大，迭代发散：用一份到达率约 50 个/秒的合成 Mooncake 轨迹跑 `--analytic`，只取 20 个请求，批大小也涨到 5700 万，峰值内存 13.9 GB 后被系统杀掉 | 只在过载（到达率超过 `max_batch` 个槽位能服务的速率）时出现。**已在 `claude/code-cleanup-fixes` 改为批大小封顶 `max_batch`，过载时请求速率取 `max_batch / 每个请求的服务时间`**（实际能服务的速率）。新测试 `test_analytic_poisson_batch_is_capped_at_max_batch` 在旧代码上得到批大小 40000（`max_batch` 是 32），修后通过；8 组未过载的稳态公式运行与修改前逐字节相同；原来内存爆掉的合成 Mooncake 用例现在立即算完，批大小 256 |
 | F5 | `ext/system/evaluate.py` 的 `main`（`hbf system` 写回 `meta.json`，第四轮发现） | 默认把结果写回运行目录的 `meta.json`，其中几个推算出的报告值用了与输入选项相同的键名：`weight_hbf_frac`（`--weights hbf` 时推算为 1.0）、`hbm_stacks`（cascade 下推算为 GPU 自带的 HBM stack 数）、`base_die_sram_mib`（写的是所有 stack 的总量，而作为选项它表示每个 stack）。下一次 `hbf system` 把它们当输入选项读回：做过一次 `hbf system RUN --weights hbf` 之后，这个目录再跑 `hbf system RUN`（或换 `--gpu`、`--timing aic`）都报 “weight_hbf_frac must be a finite number in (0, 1), got 1.0” | 只在用 `hbf system` 改了权重、封装或 SRAM 并写回原目录之后出现。**已在 `claude/code-cleanup-fixes` 改为选项键只写输入选项的值，推算值改用 `effective_hbm_stacks`、`base_die_sram_total_mib`、`weight_hbf_share` 这些不冲突的键名**。新测试 `test_system_cli_rerun_in_place_reads_back_its_own_meta`（先 `--weights hbf` 写回，再原样重跑、换 GPU、改 SRAM 再重跑）在旧代码上失败，修后通过。`test_packaging.py` 里有一条断言要求写回的 `hbm_stacks` 等于推算值 4（`--attach replace` 时 8 − 4），这正是旧行为，改为断言 `effective_hbm_stacks == 4`、`hbm_stacks` 为用户没给时的 `None` |
+| F6 | `lifetime/cli.py` 的 `make_clock` 调 `calibrate`（第四轮发现） | 校准只收到模型名 `model.name`，内部再按名字重新加载模型。用 `{"preset": "llama-3.1-8b", "kv_heads": 4}` 这类“预设加覆盖字段”的模型 JSON 时，名字仍是预设名，于是校准用的是原始预设（`kv_heads` 8），还和原始预设共用缓存 | 只在开着校准（不加 `--no-calibrate`）、且模型 JSON 用 `preset` 覆盖了字段时出现，结果会悄悄出错。**已在 `claude/code-cleanup-fixes` 改为模型与预设完全相同时照旧传名字（缓存键不变），否则传完整的模型 JSON**。新测试 `test_calibration_gets_the_overridden_model_not_its_preset` 在旧代码上失败，修后通过；开着校准的预设模型运行与修改前逐字节相同 |
 
 ### D. 审查覆盖范围
 

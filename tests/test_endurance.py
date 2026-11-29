@@ -1165,3 +1165,27 @@ def test_analytic_poisson_batch_is_capped_at_max_batch():
     light = Workload(input="fixed:1024", output="fixed:10", arrival="poisson", rate=5.0, max_batch=32)
     row = analytic(geometry, ConstantClock(tpot_ns), light, x_values=(1e6,), align="none", **no_m5())[0]
     assert row["mean_batch"] == 2 and row["req_per_s"] == pytest.approx(5.0)  # below max_batch: unchanged
+
+
+def test_calibration_gets_the_overridden_model_not_its_preset(monkeypatch, tmp_path):
+    """F6: a model JSON that overrides a preset keeps the preset's name; calibration used to reload the
+    plain preset by that name (and share its cache), so it calibrated a different model."""
+    import hbf.lifetime.cli as lifetime_cli
+    seen = {}
+
+    def fake_calibrate(directory, model, *args, **kwargs):
+        seen["model"] = model
+        raise RuntimeError("stop after capturing the calibration inputs")
+
+    monkeypatch.setattr(lifetime_cli, "calibrate", fake_calibrate)
+    model_json = tmp_path / "model.json"
+    model_json.write_text('{"preset": "llama-3.1-8b", "kv_heads": 4}')
+    with pytest.raises(RuntimeError):
+        lifetime_cli.main(["--analytic", "--model", str(model_json),
+                           "--workload", "chat", "--output", str(tmp_path / "run")])
+    assert load_model(seen["model"]).kv_heads == 4
+    seen.clear()
+    with pytest.raises(RuntimeError):
+        lifetime_cli.main(["--analytic", "--model", "llama-3.1-8b", "--workload", "chat",
+                           "--output", str(tmp_path / "run2")])
+    assert seen["model"] == "llama-3.1-8b"  # a plain preset keeps its name (and its calibration cache)
