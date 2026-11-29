@@ -22,7 +22,7 @@ DEFAULT_READ_COMMAND_NS = 290
 DEFAULT_DBSY_NS = 500
 MAX_PLANES = 64
 # None keeps upstream multi-plane grouping (same page index); see hbf/patches/T-PLANE.patch.
-PLANE_RULES = (None, "independent", "lockstep")
+PLANE_RULES = (None, "independent")
 ADDRESS_MAPS = ("cwdp", "ocp")
 STACK_INTERLEAVES = ("page", "row", "request")
 OCP_HOST_CHANNELS = 16  # section 4.1: "Support 16 host channels"

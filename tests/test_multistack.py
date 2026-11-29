@@ -269,15 +269,15 @@ def test_frontend_placement_multistack_partition_channel_and_die(partition, allo
     assert sorted(assigned_stacks) == [0, 1, 2, 3]
 
 
-@pytest.mark.parametrize("policy", ("layer_major", "vllm_pool"))
 @pytest.mark.parametrize("stack_policy", ("per_request", "striped"))
-def test_multistack_rejects_unsupported_allocators(policy, stack_policy):
-    """R11 review fix 2b: layer_major and vllm_pool raise ValueError under explicit multi-stack."""
+def test_multistack_rejects_vllm_pool(stack_policy):
+    """vllm_pool raises ValueError under explicit multi-stack."""
     from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout
     from hbf.frontend.kv.tensors import Shape
     from hbf.lifetime.cli import build_parser, configure
     from hbf.lifetime.sim import SimOptions
 
+    policy = "vllm_pool"
     with pytest.raises(ValueError, match=policy):
         SimOptions(policy=policy, stacks=2, stack_policy=stack_policy)
 

@@ -15,11 +15,11 @@ from hbf.backends.mqsim.run import simulate as mqsim_simulate
 from hbf.backends.mqsim.schedule import batches_from_trace
 from hbf.device.config import load
 from hbf.frontend.kv.formats import parse_format
-from hbf.frontend.timeline import build_timeline
+from hbf.verify.timeline import build_timeline
 from hbf.frontend.trace.requests import Workload, load_workload, parse_length
 from hbf.lifetime.analytic import analytic
 from hbf.lifetime.clock import ReadTimeClock, StepClock, StepTime
-from hbf.lifetime.counts import compare_block_counts, counts_from_trace, rates_from_counts
+from hbf.verify.counts import compare_block_counts, counts_from_trace, rates_from_counts
 from hbf.lifetime.geometry import GIB, Device, Geometry, geometry_for
 from hbf.lifetime.sim import SimOptions, simulate as sim_simulate
 from hbf.models import load_model

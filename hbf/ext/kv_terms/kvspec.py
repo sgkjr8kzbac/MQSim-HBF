@@ -28,6 +28,7 @@ from ...frontend.kv.layouts import Layout
 from ...frontend.kv.tensors import TensorSpec
 from ...frontend.trace.synthetic import share
 from ...frontend.trace.tokens import Access
+from ...lifetime.geometry import shared_read_pages
 
 PRESETS = ("hybrid", "ssm", "cla", "yoco", "duo", "pyramid")
 DEFAULTS = {
@@ -969,6 +970,18 @@ class KVGeometry:
         """HBF pages sensed per layer in one step (ceil), summed over requests, shape ``(layers,)``."""
         return self.per_request_layer_row_pages(ctx, role_share).sum(axis=1)
 
+    def shared_prefix_read_pages(self, ctx, first, end):
+        """Return sensed pages for each shared prefix extent and consumer layer."""
+        np = __import__("numpy")
+        pages = np.zeros((self.layers, len(ctx)), dtype=float)
+        for entry in self._hbf_entries:
+            lo, hi = _combined_bounds(entry.spec.window, entry.group_window, ctx)
+            stored_lo, stored_hi = _combined_bounds(entry.spec.window, entry.group_window, end)
+            sensed = entry.heads * shared_read_pages(lo, hi, stored_lo, stored_hi, first, entry.tpp)
+            for layer in entry.layers if entry.reuse == "hbf" else entry.stored_layers:
+                pages[layer] += sensed
+        return pages
+
     def per_request_row_pages(self, ctx, role_share=None):
         """Mean HBF pages sensed per layer for each request in ``ctx``."""
         return self.per_request_layer_row_pages(ctx, role_share).mean(axis=0)
@@ -1051,16 +1064,3 @@ class KVGeometry:
         per_layer = self.layer_demand(ctx, hbm_tokens)
         keys = ("burst_bytes", "hbm_bytes", "attended_tokens", "attended_elements", "hbf_elements", "dequant_ops")
         return {k: sum(row[k] for row in per_layer) / self.layers for k in keys}
-
-    def region_span(self, slots, prompt, pages_per_block=256, topology="ocp"):
-        """Pages a ``layer_major`` wave writes under ``GroupedLayout`` (striped)."""
-        from ...device.config import load
-        from ...frontend.kv.tensors import Shape
-        from ...lifetime.geometry import GIB
-        base = load(topology)
-        blocks = max(1, math.ceil(512 * GIB / (base.units * base.page_bytes * pages_per_block)))
-        cfg = load(topology, pages_per_block=pages_per_block, blocks_per_plane=blocks)
-        head_dim = max((s.dims for s in self.tensors), default=128)
-        lay = GroupedLayout(cfg, Shape(self.layers, self.heads * slots, head_dim, int(prompt)),
-                            self.spec, self._default_tensors or (), requests=slots, intra="striped")
-        return float(lay.span)

@@ -328,7 +328,7 @@ def test_frontend_refresh_insertion_rd_and_retention_on_mqsim(binary, tmp_path):
     import numpy as np
     from hbf.backends.mqsim.schedule import batches_from_trace
     from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta, validate
-    from hbf.frontend.refresh import insert_refreshes
+    from hbf.verify.refresh import insert_refreshes
 
     cfg = load("16x64", channels=1, chips=1, dies=1, planes=2, blocks_per_plane=8, pages_per_block=4,
                aggregate_gb_s=64, plane_rule="independent", coalesce_ns=None, read_plane_ns=None)

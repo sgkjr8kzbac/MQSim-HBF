@@ -11,6 +11,7 @@ from .backends.mqsim.run import simulate
 from .backends.mqsim.schedule import batches_from_trace, unwritten_reads
 from .backends.rounds.analysis import (GROUP_SENSES, HOST_ORDERS, READ_UNITS, Protocol, analyze_trace, check_group,
                                        check_protocol, plane_geometry)
+from .config_options import add_options, option_values
 from .device.config import MAX_BATCH_PAGES, load, topology_name as _topology_name
 from .frontend.addrtrace import TraceValidator, iter_trace, write_trace
 from .frontend.kv.layouts import LAYOUTS
@@ -54,7 +55,7 @@ def timing_report(cfg, step_rows, plane_groups=(1,), protocol=None):
     if cfg.dies != cfg.planes or cfg.planes > 1:
         per_die = cfg.planes
         if any(1 < group < per_die for group in plane_groups):
-            report.append("联动组小于一个 die 时的估算没有 MQSim 对照（MQSim 的 lockstep 规则对应整个 die）。")
+            report.append("联动组小于一个 die 时的估算仅提供分析结果。")
         if protocol is not None:
             report.append("协议约束（额度、链路）只按轮数拉长估算，没有 MQSim 对照（MQSim 没有 MOCS），"
                           "轮数只与 HBF-EventLab 的波次核对过。")
@@ -68,7 +69,7 @@ def timing_report(cfg, step_rows, plane_groups=(1,), protocol=None):
     return report
 
 
-ALLOCATION_NAMES = {"layer_major": "按层优先预留（第 2 阶段 A 的批近似）", "dedicated": "每个请求独占整段",
+ALLOCATION_NAMES = {"dedicated": "每个请求独占整段",
                     "packed": "全局写前沿顺序追加", "vllm_pool": "vLLM 式块池"}
 
 
@@ -163,7 +164,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         if k5 is not None:
             k5.enrich_generation(kv_format, mode, generation)
     from .frontend.kv.placement import BatchSpec, PageTableLayout, check_write_order, generate_batch, place_batch
-    placed = isinstance(requests, BatchSpec) and not requests.default
+    placed = isinstance(requests, BatchSpec)
     has_selection_realism = (generation.get("select_static") or generation.get("reuse", 0)
                              or generation.get("query_groups", 1) != 1 or generation.get("full_tensors")
                              or generation.get("channels") is not None or generation.get("channel_groups")
@@ -359,7 +360,7 @@ def build_run_parser(prog="python -m hbf run"):
                         help="override a config key, e.g. --set kv.format=kivi2 (repeatable)")
     parser.add_argument("--topology", default="ocp",
                         help="ocp (16 host channels, Figure 4; default), ocp-8ch (8 host channels, grade 1), "
-                             "16x64, 64x16, 256x4 or any <channels>x<chips per channel>")
+                             "16x64, 64x16 or any <channels>x<chips per channel>")
     parser.add_argument("--layout", choices=LAYOUTS, default="layer_contiguous")
     parser.add_argument("--mode", default="dense")
     parser.add_argument("--layers", type=int, help="default 1, or the --model's layers")
@@ -411,7 +412,7 @@ def build_run_parser(prog="python -m hbf run"):
     parser.add_argument("--prefill", action="store_true",
                         help="write every address of the layout (padding included) in order before the "
                              "reads, as the OCP spec requires (automatic for single-request multi-plane MQSim runs)")
-    parser.add_argument("--plane-rule", choices=("independent", "lockstep"),
+    parser.add_argument("--plane-rule", choices=("independent",),
                         help="T-PLANE multi-plane rule; without it MQSim keeps its upstream same-page rule")
     parser.add_argument("--planes", type=int,
                         help="planes per MQSim die (with --topology Cx1 this gives the real die/plane hierarchy)")
@@ -471,41 +472,20 @@ def build_run_parser(prog="python -m hbf run"):
     parser.add_argument("--write-order", choices=("read_first", "fifo"),
                         help="HBF write/read chip service order under T-HBFW2 (read_first default, or fifo)")
     batch = parser.add_argument_group("request placement (multi-request KV placement)")
-    batch.add_argument("--alloc", choices=("layer_major", "dedicated", "packed", "vllm_pool"), default=None,
-                       help="how each request's KV is placed: packed (default for multi-request batches), "
-                            "dedicated segments, layer_major (phase A emulation), or vLLM-style block pools")
-    batch.add_argument("--partition", choices=("none", "channel", "die"), default="none",
-                       help="dedicated/packed: stripe each request over all banks, or keep it in one host "
-                            "channel (64 banks) or one die (16 banks)")
+    from .frontend.kv.placement import BatchSpec
+    add_options(batch, BatchSpec)
     batch.add_argument("--contexts", help="prompt tokens of each request of a stack, comma separated "
                                           "(default: --context for every request)")
     batch.add_argument("--generated", default="0",
                        help="tokens generated so far by each request (one value or a comma separated list); "
                             "full pages are flushed to HBF, the partial page stays in HBM")
-    batch.add_argument("--flush-order", choices=("rotate", "layer"), default="rotate",
-                       help="page order of a decode flush: start at layer (flush mod L) or always at layer 0")
-    batch.add_argument("--align", choices=("stagger", "row"), default="stagger",
-                       help="dedicated/packed: start the k-th request k * banks / n pages into its row (stagger) "
-                            "or at bank 0 of a row")
-    batch.add_argument("--block-tokens", type=int, help="vllm_pool: tokens per vLLM block (default: largest "
-                                                        "tokens per page)")
-    batch.add_argument("--free-order", default="fresh", help="vllm_pool: fresh (ascending ids) or shuffled:<seed>")
-    batch.add_argument("--frontiers", choices=("single", "class"), default="single",
-                       help="dedicated/packed: single write frontier, or class (separate frontiers for short-lived "
-                            "sliding-window tensors, long-lived tensors, and shared prefixes)")
-    batch.add_argument("--prefix-tokens", type=int, default=0,
-                       help="shared prefix tokens per prefix group written once and aliased across sharing requests")
-    batch.add_argument("--prefix-groups", type=int, default=1,
-                       help="number of distinct shared-prefix groups (request r joins group r mod prefix_groups)")
-    batch.add_argument("--prefix-reads", choices=("coalesced", "per_request"), default="coalesced",
-                       help="shared prefix read model: coalesced (once per step, default) or per_request")
     batch.add_argument("--check-writes", action="store_true",
                        help="check the batch's write history against the per-block write order of OCP section "
                             "5.4.1 and report skips, overlaps and erases of live blocks")
     return parser
 
 
-def batch_spec(args, per_stack, *, default_alloc="layer_major"):
+def batch_spec(args, per_stack, *, default_alloc=None):
     """The BatchSpec of the placement flags, or None for phase A's plain --batch emulation."""
     from .frontend.kv.placement import BatchRequest, BatchSpec
 
@@ -524,10 +504,15 @@ def batch_spec(args, per_stack, *, default_alloc="layer_major"):
         raise ValueError("--block-tokens and --free-order apply to --alloc vllm_pool")
     prompts = values(args.contexts, "contexts") if args.contexts is not None else [args.context] * per_stack
     generated = values(args.generated, "generated")
-    spec = BatchSpec(tuple(BatchRequest(p, g) for p, g in zip(prompts, generated)), alloc, args.partition,
-                     args.layout, args.flush_order, args.block_tokens, args.free_order, args.align,
-                     args.frontiers, args.prefix_tokens, args.prefix_groups, args.prefix_reads)
-    return None if spec.default and not args.check_writes else spec, max(prompts)
+    if min(prompts) <= 0:
+        raise ValueError("A batch needs requests with a positive prompt")
+    requires_placement = (len(set(prompts)) > 1 or any(generated) or args.partition != "none"
+                          or args.frontiers != "single" or args.prefix_tokens != 0 or args.check_writes)
+    if alloc is None and not requires_placement:
+        return None, max(prompts)
+    options = option_values(args, BatchSpec) | {"allocation": alloc or "packed", "intra": args.layout}
+    spec = BatchSpec(tuple(BatchRequest(p, g) for p, g in zip(prompts, generated)), **options)
+    return spec, max(prompts)
 
 
 def configure(args):
@@ -663,7 +648,7 @@ def configure(args):
         or args.partition != "none" or args.frontiers != "single"
         or args.prefix_tokens > 0 or args.check_writes
     )
-    default_alloc = "packed" if (is_multi_or_placement and not not_placeable) else "layer_major"
+    default_alloc = "packed" if (is_multi_or_placement and not not_placeable) else None
     spec, context = batch_spec(args, per_stack, default_alloc=default_alloc)
     if context != shape.context:  # --contexts sets the stored context (equal prompts keep phase A's path)
         shape = Shape(shape.layers, shape.kv_heads, shape.head_dim, context)

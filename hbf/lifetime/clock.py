@@ -26,6 +26,24 @@ class StepTime:
     layer_rounds: tuple = ()
 
 
+@dataclass(frozen=True)
+class ReadPlacement:
+    """Per-layer page load at the source partitions and additional shared-link page traffic."""
+
+    partition_pages: np.ndarray
+    remote_pages: np.ndarray
+
+    def stack_pages(self, stacks):
+        return self.partition_pages.reshape(len(self.partition_pages), stacks, -1).sum(axis=2)
+
+    def rounds(self, banks, stacks, balance, share):
+        loads = self.partition_pages
+        banks_per_part = banks // (loads.shape[1] // stacks)
+        rounds = np.ceil(balance * share * loads.max(axis=1) / banks_per_part - 1e-9).astype(int)
+        maximum = self.stack_pages(stacks).max(axis=1) * share
+        return list(zip(rounds.tolist(), maximum.tolist(), (loads.sum(axis=1) * share).tolist()))
+
+
 class StepClock(ABC):
     """Core clock interface for lifetime models: maps active request contexts to ``StepTime``."""
 
@@ -37,7 +55,7 @@ class StepClock(ABC):
 
     @abstractmethod
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
-             *, req_stacks=None, stack_policy=None):
+             *, req_stacks=None, stack_policy=None, read_placement=None):
         """Return ``StepTime`` of one decode step, or ``None`` when ``contexts`` is empty."""
 
 
@@ -56,6 +74,42 @@ def stack_link_floor_ns(max_stack_bytes, total_bytes, *, ucie_grade=None, host_c
     return floor
 
 
+def stack_read_load(per_req, partitions, partition_banks, req_stacks, stack_policy, *, banks, stacks, balance):
+    """Return ``(rounds, max_stack_pages, total_pages)`` for one layer's per-request page array."""
+    total_pages = float(per_req.sum())
+    if total_pages <= 0:
+        return 0, 0.0, 0.0
+    if stack_policy == "striped" and stacks > 1:
+        per_stack_total = total_pages / stacks
+        if partitions is not None and partition_banks:
+            parts = np.asarray(partitions, dtype=np.int64)
+            max_part = float(np.bincount(parts, weights=per_req).max()) / stacks
+            rounds = math.ceil(balance * max_part / partition_banks - 1e-9)
+        else:
+            rounds = math.ceil(balance * per_stack_total / banks - 1e-9)
+        return rounds, per_stack_total, total_pages
+    if req_stacks is not None and stacks > 1:
+        st = np.asarray(req_stacks, dtype=np.int64)
+        stack_totals = np.bincount(st, weights=per_req, minlength=stacks)
+        max_stack = float(stack_totals.max())
+        if partitions is not None and partition_banks:
+            parts = np.asarray(partitions, dtype=np.int64)
+            n_intra = max(1, banks // partition_banks)
+            g_parts = st * n_intra + parts
+            max_part = float(np.bincount(g_parts, weights=per_req).max())
+            rounds = math.ceil(balance * max_part / partition_banks - 1e-9)
+        else:
+            rounds = math.ceil(balance * max_stack / banks - 1e-9)
+        return rounds, max_stack, total_pages
+    if partitions is not None and partition_banks:
+        parts = np.asarray(partitions, dtype=np.int64)
+        max_load = float(np.bincount(parts, weights=per_req).max())
+        rounds = math.ceil(balance * max_load / partition_banks - 1e-9)
+        return rounds, total_pages, total_pages
+    rounds = math.ceil(balance * total_pages / banks - 1e-9)
+    return rounds, total_pages, total_pages
+
+
 class ReadTimeClock(StepClock):
     """Core HBF clock: step time = HBF read time (rounds model + optional link caps) + constant compute term.
 
@@ -67,14 +121,13 @@ class ReadTimeClock(StepClock):
 
     def __init__(self, geometry, layers, *, read_ns=4096, banks=1024, stacks=1,
                  layer_ns=F1["layer_ns"], round_ns=F1["round_ns"], balance=1.0,
-                 ratios=None, rounds_fn=None, compute_ns=0.0,
+                 ratios=None, compute_ns=0.0,
                  ucie_grade=None, host_channels=16, shared_link_gb_s=None):
         self.geometry = geometry
         self.layers = layers
         self.read_ns, self.banks, self.stacks = read_ns, banks, stacks
         self.layer_ns, self.round_ns, self.balance = layer_ns, round_ns, balance
         self.ratios = dict(ratios or {})
-        self.rounds_fn = rounds_fn
         self.compute_ns = float(compute_ns)
         self.ucie_grade = ucie_grade
         self.host_channels = int(host_channels)
@@ -87,64 +140,34 @@ class ReadTimeClock(StepClock):
                 "banks": self.banks, "stacks": self.stacks, "compute_ns": self.compute_ns,
                 "ucie_grade": self.ucie_grade, "shared_link_gb_s": self.shared_link_gb_s}
 
-    def _per_stack_loads(self, per_req, partitions, partition_banks, req_stacks, stack_policy):
-        """Return ``(rounds, max_stack_pages, total_pages)`` for one layer's per-request page array."""
-        total_pages = float(per_req.sum())
-        if total_pages <= 0:
-            return 0, 0.0, 0.0
-        if stack_policy == "striped" and self.stacks > 1:
-            per_stack_total = total_pages / self.stacks
-            if partitions is not None and partition_banks:
-                parts = np.asarray(partitions, dtype=np.int64)
-                max_part = float(np.bincount(parts, weights=per_req).max()) / self.stacks
-                rounds = math.ceil(self.balance * max_part / partition_banks - 1e-9)
-            else:
-                rounds = math.ceil(self.balance * per_stack_total / self.banks - 1e-9)
-            return rounds, per_stack_total, total_pages
-        if req_stacks is not None and self.stacks > 1:
-            st = np.asarray(req_stacks, dtype=np.int64)
-            stack_totals = np.bincount(st, weights=per_req, minlength=self.stacks)
-            max_stack = float(stack_totals.max())
-            if partitions is not None and partition_banks:
-                parts = np.asarray(partitions, dtype=np.int64)
-                n_intra = max(1, self.banks // partition_banks)
-                g_parts = st * n_intra + parts
-                max_part = float(np.bincount(g_parts, weights=per_req).max())
-                rounds = math.ceil(self.balance * max_part / partition_banks - 1e-9)
-            else:
-                rounds = math.ceil(self.balance * max_stack / self.banks - 1e-9)
-            return rounds, max_stack, total_pages
-        if partitions is not None and partition_banks:
-            parts = np.asarray(partitions, dtype=np.int64)
-            max_load = float(np.bincount(parts, weights=per_req).max())
-            rounds = math.ceil(self.balance * max_load / partition_banks - 1e-9)
-            return rounds, total_pages, total_pages
-        rounds = math.ceil(self.balance * total_pages / self.banks - 1e-9)
-        return rounds, total_pages, total_pages
-
-    def _rounds_for(self, ctx, hbf_ctx, partitions, partition_banks, req_stacks=None, stack_policy=None):
+    def _rounds_for(self, hbf_ctx, partitions, partition_banks, req_stacks=None, stack_policy=None,
+                    read_placement=None):
         geo = self.geometry
         share = self.ratios.get("pages", 1.0)
+        if read_placement is not None:
+            res = read_placement.rounds(self.banks, self.stacks, self.balance, share)
+            if len(res) == 1:
+                res *= self.layers
+            layer_rounds, max_stack_l, total_l = map(tuple, zip(*res))
+            return layer_rounds, max_stack_l, total_l, sum(total_l) / self.layers
         if hasattr(geo, "layer_row_pages"):
             per_req_layers = geo.per_request_layer_row_pages(hbf_ctx) * share
-            res = [self._per_stack_loads(per_req_layers[l], partitions, partition_banks, req_stacks, stack_policy)
+            res = [stack_read_load(per_req_layers[l], partitions, partition_banks, req_stacks, stack_policy,
+                                   banks=self.banks, stacks=self.stacks, balance=self.balance)
                    for l in range(self.layers)]
             layer_rounds = tuple(r for r, _, _ in res)
             max_stack_l = tuple(ms for _, ms, _ in res)
             total_l = tuple(tot for _, _, tot in res)
             return layer_rounds, max_stack_l, total_l, float(sum(total_l) / len(total_l))
         per_req = geo.per_request_row_pages(hbf_ctx) * share
-        if (stack_policy is None and req_stacks is None and partitions is None
-                and self.rounds_fn is not None and len(set(ctx.tolist())) == 1
-                and len(ctx) == len(hbf_ctx) and np.array_equal(ctx, hbf_ctx)):
-            pages = float(per_req.sum())
-            rounds = self.rounds_fn(len(ctx), int(ctx[0]))
-            return (rounds,) * self.layers, (pages,) * self.layers, (pages,) * self.layers, pages
-        rounds, max_stack, pages = self._per_stack_loads(per_req, partitions, partition_banks, req_stacks, stack_policy)
+        rounds, max_stack, pages = stack_read_load(
+            per_req, partitions, partition_banks, req_stacks, stack_policy,
+            banks=self.banks, stacks=self.stacks, balance=self.balance,
+        )
         return (rounds,) * self.layers, (max_stack,) * self.layers, (pages,) * self.layers, pages
 
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
-             *, req_stacks=None, stack_policy=None):
+             *, req_stacks=None, stack_policy=None, read_placement=None):
         """StepTime of one decode step, or None when nothing runs."""
         ctx = np.asarray(contexts, dtype=np.int64)
         b = len(ctx)
@@ -152,25 +175,30 @@ class ReadTimeClock(StepClock):
             return None
         hbf_ctx = ctx if hbm_tokens is None else ctx - np.asarray(hbm_tokens, dtype=np.int64)
         layer_rounds, max_stack_l, total_l, mean_pages = self._rounds_for(
-            ctx, hbf_ctx, partitions, partition_banks, req_stacks=req_stacks, stack_policy=stack_policy,
+            hbf_ctx, partitions, partition_banks, req_stacks=req_stacks, stack_policy=stack_policy,
+            read_placement=read_placement,
         )
         hetero = hasattr(self.geometry, "layer_row_pages")
         has_link = self.ucie_grade is not None or self.shared_link_gb_s is not None
         link_sig = (round(max(max_stack_l), 3), round(max(total_l), 3)) if has_link else ()
+        remote = (0.0,) * self.layers
+        if read_placement is not None and has_link:
+            remote = np.broadcast_to(read_placement.remote_pages, (self.layers,)) * self.ratios.get("pages", 1.0)
+            link_sig = tuple(zip(max_stack_l, total_l, remote.tolist()))
         key = (b, layer_rounds, round(mean_pages, 6), link_sig)
         hit = self.cache.get(key)
         if hit is not None:
             return hit
         page_bytes = getattr(self.geometry, "page_bytes", 4096)
         h = []
-        for r_l, ms_l, tot_l in zip(layer_rounds, max_stack_l, total_l):
+        for r_l, ms_l, tot_l, remote_l in zip(layer_rounds, max_stack_l, total_l, remote):
             if not r_l:
                 h.append(0.0)
                 continue
             est = self.layer_ns + self.round_ns * r_l
             if has_link:
                 est = max(est, stack_link_floor_ns(
-                    ms_l * page_bytes, tot_l * page_bytes,
+                    ms_l * page_bytes, (tot_l + remote_l) * page_bytes,
                     ucie_grade=self.ucie_grade, host_channels=self.host_channels,
                     shared_link_gb_s=self.shared_link_gb_s,
                 ))
@@ -201,41 +229,12 @@ class ConstantClock(StepClock):
         return {"constant_tpot_ns": self.tpot_ns}
 
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
-             *, req_stacks=None, stack_policy=None):
+             *, req_stacks=None, stack_policy=None, read_placement=None):
         if not len(contexts):
             return None
         gap = self.tpot_ns * self.idle_share / self.layers
         h = self.tpot_ns * (1 - self.idle_share) / self.layers
         return StepTime(self.tpot_ns, self.tpot_ns, self.tpot_ns, h, (gap,) * self.layers, 0.0, 0, len(contexts))
-
-
-def layout_rounds(model, kv_format=None, layout="striped_contiguous", pages_per_block=256, topology="ocp"):
-    """rounds_fn for Clock: exact phase A rounds of b equal requests (layer-major, dense) from the layout."""
-    from ..device.config import load
-    from ..frontend.kv.formats import parse_format
-    from ..frontend.kv.layouts import LAYOUTS
-    from ..frontend.kv.tensors import Shape
-    from .geometry import GIB
-    base = load(topology)
-    blocks = max(1, math.ceil(512 * GIB / (base.units * base.page_bytes * pages_per_block)))
-    cfg = load(topology, pages_per_block=pages_per_block, blocks_per_plane=blocks)
-    tensors = parse_format(kv_format or "bf16", model.head_dim, model.q_heads // model.kv_heads).tensors
-    cache = {}
-
-    def rounds(b, ctx):
-        if (b, ctx) not in cache:
-            lay = LAYOUTS[layout](cfg, Shape(model.layers, model.kv_heads * b, model.head_dim, ctx), tensors=tensors)
-            layers = [0] if layout.startswith("striped") else range(model.layers)
-            worst = 0
-            for layer in layers:
-                lpas = [lay.lpa_array(layer, np.repeat(np.arange(lay.shape.kv_heads), lay.block_counts[t]),
-                                      np.full(lay.shape.kv_heads * lay.block_counts[t], t),
-                                      np.tile(np.arange(lay.block_counts[t]), lay.shape.kv_heads))
-                        for t in range(len(lay.tensors))]
-                worst = max(worst, int(np.bincount(np.concatenate(lpas) % cfg.units).max()))
-            cache[b, ctx] = worst
-        return cache[b, ctx]
-    return rounds
 
 
 # --------------------------------------------------------------------------------------------
@@ -284,7 +283,7 @@ def _parse_device_overrides(device):
 
 
 def phase_a(directory, model, gpu, kv_format, batch, context, *, mode="dense", generation=None, device=(),
-            alloc="layer_major", partition="none", kv_spec=None):
+            alloc=None, partition="none", kv_spec=None):
     """Run frontend trace generation + rounds backend directly in memory (no ``hbf.cli`` or CSVs)."""
     from ..backends.rounds.analysis import analyze_trace
     from ..device.config import load
@@ -323,7 +322,7 @@ def phase_a(directory, model, gpu, kv_format, batch, context, *, mode="dense", g
     if k5_hook is not None:
         k5_hook.enrich_generation(fmt, mode, gen)
 
-    if alloc != "layer_major" and kv_spec_obj is None:
+    if alloc is not None and kv_spec_obj is None:
         spec = BatchSpec(tuple(BatchRequest(context, 0) for _ in range(batch)),
                          alloc, partition, "striped_contiguous")
         per_request = Shape(model_spec.layers, model_spec.kv_heads, model_spec.head_dim, context)
@@ -454,9 +453,9 @@ def _fit_calibration(root, inputs, model, gpu, kv_format, mode, generation, cont
     b = snapshot_batch or max(batches)
     grouped = bool(kv_spec or load_model(model).layer_pattern)
     snap_policy = {"hbm_decode": "packed"}.get(policy, policy)
-    snap_policy = snap_policy if (not grouped and snap_policy in ("packed", "dedicated", "vllm_pool")) else "layer_major"
+    snap_policy = snap_policy if (not grouped and snap_policy in ("packed", "dedicated", "vllm_pool")) else None
     snap_part = partition if snap_policy in ("packed", "dedicated") else "none"
-    if mode == "dense" and snap_policy == "layer_major" and b in dense:
+    if mode == "dense" and snap_policy is None and b in dense:
         snapshot = dense[b]
     else:
         snapshot = phase_a(root, model, gpu, kv_format, b, context, mode=mode, generation=generation,

@@ -4,6 +4,10 @@ import json
 import tomllib
 from pathlib import Path
 
+from .config_options import config_keys, tuple_flags
+from .frontend.kv.placement import BatchSpec
+from .lifetime.sim.options import SimOptions
+
 SECTIONS = ("device", "trace", "kv", "placement", "backend", "lifetime", "ext")
 
 # Mapping from dotted config key -> hbf run option key (underscore form of long CLI flag).
@@ -56,14 +60,8 @@ RUN_KEY_MAP = {
     # [placement]
     "placement.batch": "batch",
     "placement.stacks": "stacks",
-    "placement.alloc": "alloc",
-    "placement.partition": "partition",
     "placement.contexts": "contexts",
     "placement.generated": "generated",
-    "placement.flush_order": "flush_order",
-    "placement.align": "align",
-    "placement.block_tokens": "block_tokens",
-    "placement.free_order": "free_order",
     "placement.check_writes": "check_writes",
     # [backend]
     "backend.analysis_only": "analysis_only",
@@ -80,10 +78,7 @@ RUN_KEY_MAP = {
     "ext.kv_terms.reuse": "reuse",
     "ext.kv_terms.query_groups": "query_groups",
     "ext.kv_terms.full_tensors": "full_tensors",
-    "ext.kv_terms.frontiers": "frontiers",
-    "ext.kv_terms.prefix_tokens": "prefix_tokens",
-    "ext.kv_terms.prefix_groups": "prefix_groups",
-    "ext.kv_terms.prefix_reads": "prefix_reads",
+    **config_keys(BatchSpec, "placement"),
 }
 
 # Mapping from dotted config key -> hbf lifetime option key.
@@ -92,15 +87,10 @@ LIFETIME_KEY_MAP = {
     "device.topology": "topology",
     "device.pages_per_block": "pages_per_block",
     "device.capacity_gib": "capacity_gib",
-    "device.stacks": "stacks",
-    "device.stack_policy": "stack_policy",
-    "device.stack_assign": "stack_assign",
     "device.ucie_grade": "ucie_grade",
     "device.shared_link_gb_s": "shared_link_gb_s",
     "device.read_ns": "read_ns",
     "device.aggregate_gb_s": "aggregate_gb_s",
-    "device.program_ns": "program_ns",
-    "device.erase_ns": "erase_ns",
     # [kv]
     "kv.model": "model",
     "kv.format": "format",
@@ -117,12 +107,7 @@ LIFETIME_KEY_MAP = {
     "trace.requests_max": "requests_max",
     "trace.requests_no_loop": "requests_no_loop",
     # [placement]
-    "placement.alloc": "alloc",
     "placement.partition": "partition",
-    "placement.align": "align",
-    "placement.block_tokens": "block_tokens",
-    "placement.free_order": "free_order",
-    "placement.stacks": "stacks",
     # [lifetime]
     "lifetime.analytic": "analytic",
     "lifetime.workload": "workload",
@@ -139,41 +124,16 @@ LIFETIME_KEY_MAP = {
     "lifetime.prefix_share": "prefix_share",
     "lifetime.zipf": "zipf",
     "lifetime.retain_s": "retain_s",
-    "lifetime.rd_threshold": "rd_threshold",
-    "lifetime.rd_hot": "rd_hot",
-    "lifetime.read_share": "read_share",
-    "lifetime.pe_limit": "pe_limit",
-    "lifetime.retention_h": "retention_h",
-    "lifetime.prefix_reads": "prefix_reads",
-    "lifetime.m5": "m5",
-    "lifetime.suspend_ns": "suspend_ns",
-    "lifetime.block_unit": "block_unit",
     "lifetime.no_calibrate": "no_calibrate",
     "lifetime.calibration_dir": "calibration_dir",
     "lifetime.calib_context": "calib_context",
-    "lifetime.hours": "hours",
-    "lifetime.warmup_h": "warmup_h",
-    "lifetime.wear": "wear",
-    "lifetime.refresh": "refresh",
-    "lifetime.refresh_idle": "refresh_idle",
-    "lifetime.reclaim": "reclaim",
-    "lifetime.victim": "victim",
-    "lifetime.prefill": "prefill",
-    "lifetime.pre_open": "pre_open",
-    "lifetime.separate_prefix": "separate_prefix",
-    "lifetime.vllm_reuse": "vllm_reuse",
-    "lifetime.low_watermark": "low_watermark",
-    "lifetime.report_s": "report_s",
-    "lifetime.quantum_s": "quantum_s",
-    "lifetime.rd_slack": "rd_slack",
-    "lifetime.slots": "slots",
-    "lifetime.no_stagger": "no_stagger",
     # [ext.system]
     "ext.system.gpu": "gpu",
     "ext.system.overlap": "overlap",
     "ext.system.kv_consume": "kv_consume",
     # [ext.kv_terms]
     "ext.kv_terms.kv_spec": "kv_spec",
+    **config_keys(SimOptions, "lifetime"),
 }
 
 
@@ -289,7 +249,10 @@ def config_to_run_argv(config):
             continue
         if dotted not in RUN_KEY_MAP:
             raise ValueError(f"Unknown config key {dotted!r} for run")
-        argv += _option_argv(RUN_KEY_MAP[dotted], value)
+        opt = RUN_KEY_MAP[dotted]
+        if isinstance(value, list) and opt in tuple_flags(BatchSpec):
+            value = ",".join(str(item) for item in value)
+        argv += _option_argv(opt, value)
     return argv
 
 
@@ -368,6 +331,7 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
                 )
             ),
             "stacks": system["stacks"] if system else 1,
+            # The plain Phase A layout keeps its historical label in serialized metadata.
             "alloc": requests.allocation if isinstance(requests, BatchSpec) else "layer_major",
             "partition": requests.partition if isinstance(requests, BatchSpec) else "none",
             "align": requests.align if isinstance(requests, BatchSpec) else "stagger",

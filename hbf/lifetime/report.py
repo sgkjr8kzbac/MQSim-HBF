@@ -19,7 +19,7 @@ def report_lines(rows, config, calibrations=()):
     limits = config["pe_limits"]
     policy, partition = config["policy"], config["partition"]
     names = {"packed": "紧凑追加（packed）", "dedicated": "每请求独占段（dedicated）",
-             "layer_major": "静态批次波（layer_major）", "hbm_decode": "生成的 KV 留在 HBM（hbm_decode）",
+             "hbm_decode": "生成的 KV 留在 HBM（hbm_decode）",
              "vllm_pool": "vLLM 空闲块池（vllm_pool，规范下不合法）"}
     kv_spec_note = f"；KV 规格 `{config['kv_spec']}`" if config.get("kv_spec") else ""
     topo = config.get("topology", "ocp")
@@ -36,7 +36,7 @@ def report_lines(rows, config, calibrations=()):
         lines.append(f"- 负载 {w.describe()}。来源：{w.source}")
     lines += ["", "下表每行是一个 stack 的稳态（写入速率、P/E 均按每个 stack 计）。P/E 每天按理想磨损均衡（AVGPEC）。"
               "“到 N 的天数”= N_PE / 每天 P/E。阈值步数 = X / (ppb × 读比例 × h)。写放大 = 编程页 / 主机 KV 页；"
-              "擦除放大 = 擦除容量 / 编程页（dedicated 与 layer_major 大于 1）。等量 X：读扰刷新写入等于 KV 写入时的 X"
+              "擦除放大 = 擦除容量 / 编程页（dedicated 可大于 1）。等量 X：读扰刷新写入等于 KV 写入时的 X"
               "（连续近似）。批是每个 stack 平均同时解码的请求数。写入干扰同时给出按 die 阻塞（保守端，§11.5）与"
               "按 bank/plane 阻塞（乐观端）的 TPOT′ 与单步最大额外时延。", "",
               "| 模型 | 格式 | 负载 | ppb | X | 批 | TPOT ms | TPOT′(die) ms | 最大单步(die) ms "
@@ -96,7 +96,7 @@ def _calibration_lines(calibrations):
 
 
 SIM_NAMES = {"packed": "紧凑追加（packed）", "dedicated": "每请求独占段（dedicated）",
-             "layer_major": "静态批次波（layer_major）", "hbm_decode": "生成的 KV 留在 HBM（hbm_decode）",
+             "hbm_decode": "生成的 KV 留在 HBM（hbm_decode）",
              "vllm_pool": "vLLM 空闲块池（vllm_pool，规范下不合法）"}
 
 
@@ -221,7 +221,7 @@ def assumptions(config):
         f"{config.get('rd_slack', .01):g}（刷新最多晚这么多的 X，计数偏差不超过这个比例）；量子内步时不变，"
         "请求在准确的步完成和到达。暂存在 HBM 的页不计 HBF 读次数，量子内新写入的页从下一个量子开始计读。",
         "读扰与保持刷新：relocate（日志式分配的默认）把段内有效页写到前沿（dedicated 写到条目自己的新段），旧段在下次写第 0 行时才擦除；"
-        "replay（layer_major 默认，第 5.7 节）原地重写第 0 行到最后写入的行，包括无效页和填充页（不得跳跃），需要一段的 HBM 副本。"
+        "replay（第 5.7 节）原地重写第 0 行到最后写入的行，包括无效页和填充页（不得跳跃），需要一段的 HBM 副本。"
         "--refresh-idle evict 时段内的空闲缓存条目直接丢弃（以后重算）。",
         "回收：某分区空闲段少于低水位（默认 2 段 + 一个最大请求的段数）时，选需要搬移的页最少的段（贪心；相同时选数据最老的；"
         "`--victim cost_benefit` 按 (1−u)·age/(1+u) 选段），"
@@ -268,8 +268,6 @@ def _analytic_assumptions():
         "packed：每个新条目（请求或会话）的 prompt 从一行（1,024 页，分区时 64/16 页）的起点开始，平均补 (行宽 − 1)/2 页填充（假设）；"
         "解码页先在 HBM 暂存，攒满一行再写；擦除放大为 1。",
         "dedicated：每个条目独占整段（超级块 1 GiB，分区时 64/16 MiB），擦除放大 = ⌈P/P_seg⌉·P_seg/P。",
-        "layer_major：静态批次波，每波按 phase A 布局（H × B 个 head、波内最长 prompt）整区重写（含保留尾部的填充），"
-        "生成的 KV 留在 HBM；读扰或保持到期时整段原地重放（第 5.7 节），需要一段的 HBM 副本。",
         "hbm_decode：生成的 KV 从不写入 HBF（SK hynix H³ 式，[S]）；HBM 暂存随输出长度增长。",
         "vllm_pool：磨损按 packed 计，但空闲块重用会写入仍有有效数据的块中间，违反第 5.4.1 节，规范下不合法。",
         "时钟：每层估算 est = layer_ns + round_ns × 轮数，轮数 = ⌈κ × 每层读页 / 1,024⌉（分区时取最忙分区）；"

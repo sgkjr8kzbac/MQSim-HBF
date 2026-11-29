@@ -18,7 +18,7 @@ from hbf.backends.rounds.analysis import analyze_trace
 from hbf.device.config import load
 from hbf.frontend.addrtrace import validate, write_trace
 from hbf.frontend.kv.formats import parse_format
-from hbf.frontend.timeline import build_timeline
+from hbf.verify.timeline import build_timeline
 from hbf.frontend.trace.requests import (
     RequestRecord,
     import_mooncake_jsonl,
@@ -30,7 +30,7 @@ from hbf.frontend.trace.requests import (
     write_requests_csv,
 )
 from hbf.lifetime.clock import calibrate
-from hbf.lifetime.counts import compare_block_counts, counts_from_trace, rates_from_counts
+from hbf.verify.counts import compare_block_counts, counts_from_trace, rates_from_counts
 from hbf.lifetime.geometry import Device, Geometry, geometry_for
 from hbf.lifetime.sim import SimOptions, simulate as sim_simulate
 from hbf.models import load_model

@@ -4,7 +4,8 @@ import math
 
 import numpy as np
 
-from ..geometry import region_pages, resolve_prefill_tok_s
+from ...frontend.kv.policy import prefix_key
+from ..geometry import resolve_prefill_tok_s
 from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, CapacityError
 
 
@@ -50,20 +51,13 @@ class _OpsMixin:
     def _admit(self, req):
         """Start a request: prefix and session entries, prefill writes. False when space is short."""
         w = self.workload
+        written_before = self.prefill_arrivals.written.copy() if self.prefill_arrivals is not None else None
         pre_tokens = (req.prefix_tokens or w.prefix_tokens) if req.prefix >= 0 else 0
         start = pre_tokens + req.history + req.input
         end = start + req.output
         sess = self.session_entry.get(req.session, -1) if req.session >= 0 else -1
-        if sess >= 0:
-            part = int(self.e_part[sess])
-            st = part // self.intra_parts
-        elif self.multi_stack and not self.striped_stacks:
-            st = self._choose_stack(req)
-            part = self._partition(stack=st)
-        else:
-            part = self._partition()
-            st = 0
-        per_stack_prefix = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "stack"
+        part = int(self.e_part[sess]) if sess >= 0 else self._partition(req)
+        st = part // self.intra_parts
         cross_global = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
 
         use_block_prefix = self.opt.prefix_mode == "block" and sess < 0
@@ -74,7 +68,7 @@ class _OpsMixin:
             chain = self._req_block_chain(req, pre_tokens, start)
             hit_entries = []
             for chash, _, _ in chain:
-                bkey = (st, chash) if per_stack_prefix else chash
+                bkey = prefix_key(chash, st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
                 be = self.block_prefix_entry.get(bkey, -1)
                 if be < 0:
                     break
@@ -116,7 +110,7 @@ class _OpsMixin:
             for offset_k, ((chash, lo, hi), bp) in enumerate(zip(miss_chain, miss_pages)):
                 be = self._new_entry(PREFIX, part, hi - lo, bucket=pre_bucket, epoch=pre_epoch)
                 self.e_depth[be] = hit_n + offset_k
-                bkey = (st, chash) if per_stack_prefix else chash
+                bkey = prefix_key(chash, st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
                 self.block_prefix_entry[bkey] = be
                 self.e_key[be] = ("block_prefix", bkey)
                 if bp > EPS:
@@ -133,15 +127,8 @@ class _OpsMixin:
             if own > EPS:
                 self._write(e, own, "prefill", align=True)
             self._vllm_write(e, have, start)
-            if self.opt.prefill == "colocated":
-                prefill_toks = start - hit_tokens
-                if prefill_toks > 0:
-                    pf_scale = 1 if self.opt.stack_policy is not None else self.opt.stacks
-                    dt = pf_scale * prefill_toks / resolve_prefill_tok_s(
-                        self.model, self.gpu, hit_tokens + start, prefill_rate=self.opt.prefill_rate)
-                    self.prefill_dt += dt
-                    self.acc["prefill_s"] += dt
             slot = self.free_slots.pop()
+            self._time_prefill(slot, start - hit_tokens, hit_tokens + start, written_before)
             self.sl_on[slot], self.sl_req[slot] = True, req
             self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, -1, part
             self.sl_prefix_blocks[slot] = hit_entries + new_entries
@@ -152,7 +139,7 @@ class _OpsMixin:
             self.n["admitted"] += 1
             return True
 
-        pre_key = (st, req.prefix) if per_stack_prefix else req.prefix
+        pre_key = prefix_key(req.prefix, st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
         pre = self.prefix_entry.get(pre_key, -1) if req.prefix >= 0 else -1
         new_prefix = req.prefix >= 0 and pre < 0
         # A session's history is on HBF up to e_stored (under hbm_decode the last call's output is not:
@@ -211,16 +198,9 @@ class _OpsMixin:
         self.e_tokens[e], self.e_stored[e] = start - pre_tokens, start
         self._write(e, own, "prefill", align=sess < 0)
         self._vllm_write(e, have, start)
-        if self.opt.prefill == "colocated":
-            prefill_toks = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
-            if prefill_toks > 0:
-                cached = start - prefill_toks
-                pf_scale = 1 if self.opt.stack_policy is not None else self.opt.stacks
-                dt = pf_scale * prefill_toks / resolve_prefill_tok_s(
-                    self.model, self.gpu, cached + start, prefill_rate=self.opt.prefill_rate)
-                self.prefill_dt += dt
-                self.acc["prefill_s"] += dt
+        uncached = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
         slot = self.free_slots.pop()
+        self._time_prefill(slot, uncached, 2 * start - uncached, written_before)
         self.sl_on[slot], self.sl_req[slot] = True, req
         self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, pre, part
         self.sl_prefix_blocks[slot] = []
@@ -230,6 +210,22 @@ class _OpsMixin:
         self.n_running += 1
         self.n["admitted"] += 1
         return True
+
+    def _time_prefill(self, slot, uncached, context, written_before):
+        opts = self.opt
+        duration = 0.0
+        if opts.prefill == "colocated" and uncached > 0:
+            scale = 1 if opts.stack_policy is not None else opts.stacks
+            duration = scale * uncached / resolve_prefill_tok_s(
+                self.model, self.gpu, context, prefill_rate=opts.prefill_rate)
+            self.acc["prefill_s"] += duration
+        if self.prefill_arrivals is None:
+            self.prefill_dt += duration
+            return
+        pages = self.prefill_arrivals.written - written_before
+        if opts.prefill == "disaggregated":
+            duration = float(pages.sum()) * (self.dev.page_bytes / 1e9) / opts.prefill_transfer_gb_s
+        self.prefill_arrivals.schedule(slot, self.t, duration, pages)
 
     def _complete(self, slot):
         req, e, pre = self.sl_req[slot], int(self.sl_entry[slot]), int(self.sl_prefix[slot])
@@ -323,12 +319,6 @@ class _OpsMixin:
     def _admit_pending(self):
         self.queue.extend(self.stream.arrived(self.t))
         w = self.workload
-        if self.opt.policy == "layer_major":
-            if not self.n_running:
-                if self.region:
-                    self._end_wave()
-                self._start_wave()
-            return
         if w.arrival == "closed" and not w.sessions:
             while self.n_running + len(self.queue) < self.cap:
                 self.queue.append(self.stream.closed_new(self.t))
@@ -341,80 +331,6 @@ class _OpsMixin:
                 return
             self.queue.pop(0)
         self.blocked = None
-
-    # ---- layer-major waves -------------------------------------------------------------------
-    def _region_span(self, prompt):
-        """Pages a wave writes: phase A's striped layout of H x slots heads at the longest prompt."""
-        if prompt not in self.region_cache:
-            if hasattr(self.geo, "region_span"):
-                span = self.geo.region_span(self.cap, prompt, self.dev.pages_per_block, topology=self.dev.topology)
-            elif self.model is not None:
-                span = region_pages(self.model, self.geo.tensors, self.cap, prompt, self.dev.pages_per_block,
-                                    topology=self.dev.topology)
-            else:  # no model (tests): every per-head stream padded to whole pages
-                per = sum(int(-(-(hi - lo)[0] // tpp)) for spec, tpp in zip(self.geo.hbf, self.geo.tpp)
-                          for lo, hi in [self.geo.window(spec, np.array([prompt]))])
-                span = float(self.cap * self.geo.layers * self.geo.heads * per)
-            self.region_cache[prompt] = span
-        return self.region_cache[prompt]
-
-    def _start_wave(self):
-        w = self.workload
-        reqs = self.queue[:self.cap]
-        del self.queue[:len(reqs)]
-        while len(reqs) < self.cap and w.arrival == "closed" and not w.sessions:
-            reqs.append(self.stream.closed_new(self.t))
-        if not reqs:
-            return
-        prompts = [((r.prefix_tokens or w.prefix_tokens) if r.prefix >= 0 else 0) + r.history + r.input for r in reqs]
-        span = self._region_span(max(prompts))
-        need = math.ceil(span / self.P - 1e-9)
-        if self.free_count[0] < need:
-            self._reclaim(0, force=True, target=lambda: self.free_count[0] >= need)
-        if self.free_count[0] < need:
-            raise CapacityError(f"A wave region of {span:.0f} pages needs {need} segments, "
-                                f"{self.free_count[0]} are free")
-        self.region = [self._take(0) for _ in range(need)]
-        fills, left = [], span
-        for s in self.region:
-            self._erase(s, "wave")
-            self.state[s], self.owner[s] = FULL, -2
-            self.fill[s] = min(float(self.P), left)
-            fills.append(self.fill[s])
-            left -= self.fill[s]
-        real = 0.0
-        for req, prompt in zip(reqs, prompts):
-            pages = self.pages(prompt)
-            real += pages
-            e = self._new_entry(PRIVATE, 0, prompt)
-            for s, f in zip(self.region, fills):
-                k = pages * f / span
-                self.live[s] += k
-                self.part_live[0] += k
-                self.e_pages[e] += k
-                self._row(e, s, k)
-            self.e_readers[e] = 1.0
-            slot = self.free_slots.pop()
-            self.sl_on[slot], self.sl_req[slot], self.sl_entry[slot], self.sl_prefix[slot] = True, req, e, -1
-            self.sl_ctx[slot], self.sl_end[slot], self.sl_gen[slot] = prompt, prompt + req.output, 0
-            self.sl_part[slot], self.sl_staged[slot], self.sl_dead[slot] = 0, 0.0, 0.0
-            self.n_running += 1
-            self.n["admitted"] += 1
-            if self.opt.prefill == "colocated":
-                dt = self.opt.stacks * prompt / resolve_prefill_tok_s(
-                    self.model, self.gpu, prompt, prefill_rate=self.opt.prefill_rate)
-                self.prefill_dt += dt
-                self.acc["prefill_s"] += dt
-        self._program("prefill", real)
-        self._program("padding", span - real)
-        self.stack_programs[0] += span
-        self.n["waves"] += 1
-
-    def _end_wave(self):
-        for s in self.region:
-            self.owner[s] = -1
-            self._release(s)
-        self.region = []
 
     # ---- refresh and reclaim -----------------------------------------------------------------
     def _refresh(self, s, cause):

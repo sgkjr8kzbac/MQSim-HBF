@@ -11,7 +11,7 @@ from hbf.backends.rounds.analysis import analyze_trace
 from hbf.device.config import load
 from hbf.frontend.addrtrace import validate
 from hbf.frontend.kv.formats import parse_format
-from hbf.frontend.timeline import build_timeline
+from hbf.verify.timeline import build_timeline
 from hbf.frontend.trace.requests import (
     RequestRecord,
     Stream,
@@ -25,7 +25,7 @@ from hbf.frontend.trace.requests import (
 )
 from hbf.lifetime.cli import main as lifetime_main
 from hbf.lifetime.clock import ReadTimeClock
-from hbf.lifetime.counts import compare_block_counts, counts_from_trace
+from hbf.verify.counts import compare_block_counts, counts_from_trace
 from hbf.lifetime.geometry import Device, Geometry, geometry_for
 from hbf.lifetime.sim import SimOptions, simulate as sim_simulate
 from hbf.models import load_model

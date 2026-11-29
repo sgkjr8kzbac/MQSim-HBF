@@ -7,10 +7,17 @@ import numpy as np
 GIB = 2 ** 30
 DAY = 86400.0
 CAUSES = ("prefill", "decode", "refresh_rd", "refresh_ret", "compaction", "replay", "wave", "padding")
-POLICIES = ("packed", "dedicated", "layer_major", "hbm_decode", "vllm_pool")
+POLICIES = ("packed", "dedicated", "hbm_decode", "vllm_pool")
 PARTITIONS = {"none": 1024, "channel": 64, "die": 16}  # banks per partition (spec section 4.6 Figure 4)
 F1 = {"layer_ns": 4000.0, "round_ns": 4406.0}  # design-B F1 fit: ocp, HBF command model, tR = 4,096 ns
 HBF_FLAGS = ["--topology", "ocp", "--read-plane-ns", "0", "--coalesce-ns", "1", "--cache-read"]
+
+
+def shared_read_pages(lo, hi, stored_lo, stored_hi, first, tpp):
+    """Count complete stored prefix pages touched by the current attention window."""
+    first_page = np.maximum(stored_lo // tpp, first // tpp)
+    last_page = stored_hi // tpp
+    return np.maximum(0, np.minimum(last_page, -(-hi // tpp)) - np.maximum(first_page, lo // tpp))
 
 
 class Geometry:
@@ -128,6 +135,15 @@ class Geometry:
     def row_pages(self, ctx, role_share=None):
         """Pages one layer senses per step (ceil), summed over requests, scaled per role."""
         return float(self.per_request_row_pages(ctx, role_share).sum())
+
+    def shared_prefix_read_pages(self, ctx, first, end):
+        """Return pages sensed for each shared prefix extent, with one uniform layer row."""
+        pages = np.zeros(len(ctx), dtype=float)
+        for spec, tpp in zip(self.hbf, self.tpp):
+            lo, hi = self.window(spec, ctx)
+            stored_lo, stored_hi = self.window(spec, end)
+            pages += self.heads * shared_read_pages(lo, hi, stored_lo, stored_hi, first, tpp)
+        return pages[None, :]
 
     def hbm_bytes(self, ctx):
         """HBM-tier KV bytes of one request with ``ctx`` tokens (e.g. KIVI's full-precision residual)."""
@@ -316,19 +332,6 @@ def threshold_steps(x, ppb, share=1.0, hot=1.0):
 def erase_amp(pages, segment_pages):
     """Erase amplification of entries that own whole segments: ceil(P / P_seg) P_seg / P."""
     return math.ceil(pages / segment_pages - 1e-9) * segment_pages / pages if pages > 0 else 1.0
-
-
-def region_pages(model, tensors, slots, prompt, pages_per_block=256, layout="striped_contiguous", topology="ocp"):
-    """Pages a layer_major wave writes: phase A's layout of H x slots heads at the prompt length, padding included."""
-    from ..device.config import load
-    from ..frontend.kv.layouts import LAYOUTS
-    from ..frontend.kv.tensors import Shape
-    base = load(topology)
-    blocks = max(1, math.ceil(512 * GIB / (base.units * base.page_bytes * pages_per_block)))
-    cfg = load(topology, pages_per_block=pages_per_block, blocks_per_plane=blocks)
-    lay = LAYOUTS[layout](cfg, Shape(model.layers, model.kv_heads * slots, model.head_dim, int(prompt)),
-                          tensors=tensors)
-    return float(lay.span)
 
 
 def sci(value):

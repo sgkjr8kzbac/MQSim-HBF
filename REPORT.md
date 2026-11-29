@@ -256,6 +256,8 @@ T8 原先只在默认的 64×16 上运行。现在对三种拓扑各跑三档，
 
 ### T-PLANE：真实 die/plane 层级
 
+> R12.0 已从 Python 配置移除 `lockstep` 读规则。涉及该规则的 MQSim 对照是历史结果，C++ 补丁与分析用的联动组估算仍保留。
+
 第 0 阶段用"一个 MQSim chip 当一个 plane"规避了 MQSim multi-plane 的问题。源码核对发现原版 multi-plane 有三处限制：
 
 | 问题 | 位置 | 后果 |
@@ -705,6 +707,8 @@ MQSim 的每层时延约为（分析轮数 + 0.8 至 2.3 轮）× tR，多出的
 
 ## 第 2 阶段 B（一）：多请求放置、写入干扰与寿命估算
 
+> R12.0 已删除 `layer_major` 放置。以下涉及该模式的表格、命令和结果均为历史记录。
+
 这一阶段回答第 3 项（KV 直接存放在 HBF 上的寿命）和第 4 项（压缩带来的寿命收益），以及第 5 项中写路径上的冲突。寿命的结果来自稳态解析模型。逐事件的模拟（排队、保持期刷新、空间回收、前缀共享）放在阶段 B（二），用来核对这里的解析结果。
 
 新增三块能力：
@@ -854,7 +858,7 @@ MQSim 与 `interference.py` 的核对结论与差异来源：
 
 由于真实参数下第一次读干扰刷新需等待 $X / (\text{ppb} \times \text{share})$ 步（$X=10^5$、$\text{ppb}=256$ 时为 390 步），且 MQSim 配置无物理 TPOT 时钟，R6 采用"时间线前端展开 → MQSim 缩小参数核对 → Python 全尺寸外推"的两步法（复现脚本 [scripts/r6_lifetime_verify.py](scripts/r6_lifetime_verify.py)）：
 
-1. **R6b 缩小参数 MQSim 核对（[evidence/r6-mqsim-verify.csv](evidence/r6-mqsim-verify.csv)）**：由 [hbf/frontend/timeline.py](hbf/frontend/timeline.py) 将请求流按页展开为合法地址轨迹（含 prefill、decode flush、释放 `D`、读干扰刷新搬移/重放与回收），在同一组缩小参数（16 bank、`ppb=8`、$X=256$ 即阈值 32 步；`long32k_scaled` 窗口 240 步、`agentic_scaled` 窗口 320 步）下分别跑 MQSim（`T-HBFW1`–`T-HBFW4`）与 Python 段级事件模拟器，由 [hbf/lifetime/counts.py](hbf/lifetime/counts.py) 从 MQSim 每块计数换算速率：
+1. **R6b 缩小参数 MQSim 核对（[evidence/r6-mqsim-verify.csv](evidence/r6-mqsim-verify.csv)）**：由 [hbf/verify/timeline.py](hbf/verify/timeline.py) 将请求流按页展开为合法地址轨迹（含 prefill、decode flush、释放 `D`、读干扰刷新搬移/重放与回收），在同一组缩小参数（16 bank、`ppb=8`、$X=256$ 即阈值 32 步；`long32k_scaled` 窗口 240 步、`agentic_scaled` 窗口 320 步）下分别跑 MQSim（`T-HBFW1`–`T-HBFW4`）与 Python 段级事件模拟器，由 [hbf/verify/counts.py](hbf/verify/counts.py) 从 MQSim 每块计数换算速率：
 
 | 场景 | MQSim vs 前端逐块 `(R, W, E)` | 完成请求（MQSim / Sim） | 读干扰刷新（MQSim / Sim） | 日均 P/E（MQSim 开段口径 / Sim，误差） | 刷新 ÷ KV 写入（MQSim / Sim，误差） |
 |---|---:|---:|---:|---:|---:|
@@ -1093,6 +1097,16 @@ R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交�
 
 各组只在同组内比较。R12.1–R12.4 使用 Llama-3.1-8B BF16、`ocp` 和每块 256 页的寿命模型。合成负载使用固定的基准步长，Mooncake 对照使用 R11.6 的 B200 时钟。R12.5 使用缩小的页级设备和固定的观察时间窗。复跑 `python scripts/r12_placement_eval.py` 可生成全部 22 行数据。[实验脚本](scripts/r12_placement_eval.py) · [结果 CSV](evidence/r12-placement-eval.csv)
 
+### R12.0 精简和去重
+
+快照、寿命和页级验证共用放置决策，分别执行页表、段和地址轨迹操作。两种寿命时钟共用每 stack 的读负载计算。寿命和快照选项各自在 `SimOptions`、`BatchSpec` 定义，命令行参数和配置键由定义生成。[放置决策](hbf/frontend/kv/policy.py) · [选项注册](hbf/config_options.py)
+
+页级时间线、刷新插入和块计数工具集中在 `hbf/verify/`。当前页级时间线的 MQSim 核对支持单 stack、全 bank 分区，收到多 stack 配置会报错。多 stack 的快照、寿命和已有后端回归继续覆盖物理 stack 的读写和放置。[页级验证时间线](hbf/verify/timeline.py)
+
+从审查修正完成时的 `b8c017e` 到 R12.0 实现完成时的 `f241cce`，`hbf/` 下的 Python 源码从 17,747 行降到 17,269 行，净减 478 行。计入 `tests/` 和 `scripts/` 后，从 30,984 行降到 30,466 行，净减 518 行。行数按 Git 跟踪的 `.py` 文件计。
+
+单 stack、旧 `--stacks` 分摊、显式四 stack 通道分区和启用默认校准的单 stack 对照中，寿命表的确定性字段一致，时间序列、段计数和解析后的运行配置相同。汇总对照去掉了主机耗时 `wall_s`，校准输出也逐字节一致。R12 实验脚本生成的 22 行 CSV 逐字节复现。 全量回归 645 项通过、3 项预期失败，包含 MQSim 与 HBFSim 用例。[测试日志](evidence/pytest/r12-cleanup.log)
+
 ### R12.1 请求独占段对照
 
 4 stack、64 GiB/stack、`X=1e5`，闭环并发 8，4,096 token 输入、64 token 输出，基准步长 20 ms，模拟 180 s。两种 `dedicated` 放置都保持请求对段的独占。整个表的搬移事件数均为 0。
@@ -1108,15 +1122,15 @@ R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交�
 
 ### R12.2 寿命分桶写入前沿
 
-单 stack 8 GiB，4,096 token 输入，每 0.12 s 到达一个请求，1/5 的输出长 2,000 token、其余 16 token。每 18.2 s 重放一次 150 条请求，基准步长 10 ms，模拟 180 s。输出长度用 64 和 512 token 分桶，开始时间用 1 s 窗口和 4 个前沿。
+单 stack 8 GiB，4,096 token 输入。100 个请求每 0.30 s 到达一个，1/5 输出 1,200 token，其余输出 16 token。基准步长 10 ms，模拟 46 s 并等全部请求完成。输出长度用 64 和 512 token 分桶，开始时间用 1 s 窗口和 4 个前沿。三组均完成 100 个请求、生成 25,280 个 token。
 
-| 前沿 | 完成请求 | 搬移写入（GB/s） | 编程写放大 |
-|---|---:|---:|---:|
-| 单前沿 | 440 | 4.301 | 3.932 |
-| 按输出长度 | 392 | 2.326 | 2.775 |
-| 按开始时间 | 329 | 1.901 | 2.736 |
+| 前沿 | 搬移写入（GB/s） | 搬移（KiB/输出 token） | 编程写放大 | 平均 P/E / 百万输出 token |
+|---|---:|---:|---:|---:|
+| 单前沿 | 4.031 | 7,163 | 4.256 | 1,117.5 |
+| 按输出长度 | 2.380 | 4,228 | 2.924 | 771.4 |
+| 按开始时间 | 1.293 | 2,297 | 2.045 | 578.5 |
 
-两种分桶都降低了单位主机写入的编程写放大。在这组容量紧张的设置下，分桶也减少了固定时长内完成的请求数。
+在相同输出工作量下，两种分桶都减少了有效页搬移与 P/E。旧的高负载对照在固定窗口内分别完成 440、392、329 个请求。多个前沿各自持有打开的部分填充段，普通回收只能选择已关闭的段。容量紧张时，可用于准入的空闲整段减少，请求排队会降低固定窗口内的完成数。
 
 ### R12.3 准入与回收水位
 
@@ -1129,7 +1143,14 @@ R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交�
 
 准入控制守住了 12 GiB 常驻上限。这组数据中，物理空闲段最低为 3，计数包含已打开但未写满的段对空闲整段数的影响。现有实现的准入容量和空闲整段最低值是两个口径。
 
-水位组为单 stack 20 GiB，16 个不同的 8,192-token 前缀，私有输入 1,024 token、输出 32 token，前缀保留 600 s，启用独立前缀前沿。64 条请求每 0.25 s 到达，每 16.5 s 重放，基准步长 10 ms，模拟 108 s。旧水位与 `evict=0.80`、`compact=0.95` 均完成 419 条请求，驱逐量分别为 494.04 和 494.56 GB。双水位把搬移事件从 460 次降到 0 次。此例旧水位的搬移事件也没有复制有效页，两组搬移写入量均为 0。
+水位组为单 stack 8 GiB，160 个请求每 0.25 s 到达一个。共享前缀为 8 组 4,096 token，私有输入为 2,048–3,072 token，1/5 的请求输出 450 token，其余输出 24 token。保留期 40 s，前缀与私有 KV 共用前沿。基准步长 10 ms，模拟 50 s。两组均完成 160 个请求、生成 17,472 个 token。
+
+| 水位 | 搬移事件 | 有效页搬移（GB/s） | 搬移（KiB/输出 token） | 平均 P/E / 百万输出 token |
+|---|---:|---:|---:|---:|
+| 旧水位 | 139 | 0.887 | 2,480 | 1,030.2 |
+| 驱逐 75%，搬移 90% | 112 | 0.669 | 1,871 | 958.7 |
+
+两组都复制了有效页。分开水位后，写入量降 24.6%，每百万输出 token 的平均 P/E 降 6.9%。驱逐量分别为 105.32 和 105.45 GB。
 
 ### R12.4 前缀块缓存、保留策略与跨 stack 读取
 
@@ -1142,13 +1163,13 @@ R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交�
 | `prefix_scope` | 前缀写入（GB） | 跨 stack 读取（GB） | 日均 P/E | stack P/E 最大 / 最小 | TPOT P90（ms） |
 |---|---:|---:|---:|---:|---:|
 | `stack`（默认） | 1,519.54 | 0 | 99.81 | 1.145 | 18.41 |
-| `global` | 1,016.03 | 219,949.84 | 86.22 | 1.324 | 18.69 |
+| `global` | 1,018.51 | 239,821.86 | 86.31 | 1.439 | 17.70 |
 
-全局只存一份前缀时，这组负载的日均 P/E 下降 13.6%，跨 stack 重复读流量与磨损不均同时增加。跨 stack 字节数累计 prefill 和 decode 访问，此对照未启用共享链路上限，也未另设远端读取时延。
+全局只存一份前缀时，这组负载的日均 P/E 下降 13.5%，跨 stack 读流量与磨损不均同时增加。重跑时，decode 时钟按前缀页实际所在的 stack 计算读轮数。`per_request` 对每个请求计算前缀读取，`coalesced`（旧名 `once`）合并同一前缀的读取，并为每个远端目标 stack 计算一次转发。CSV 的跨 stack 字节数累计 prefill 和 decode 访问。配置共享链路带宽上限时，额外的 decode 转发字节计入链路下限。本表沿用 R11.6 的链路配置，未启用共享上限。
 
 ### R12.5 prefill 到达过程与 M5
 
-[`build_timeline`](hbf/frontend/timeline.py) 支持按未缓存 token 的计算时长（`colocated`，`prefill_rate`）或按新 KV 字节数和链路带宽（`disaggregated`，`prefill_transfer_gb_s`）分散写入。计算或传输资源按 FIFO 服务，写满的页随时间窗推进加入合法地址轨迹。新请求等 prefill 完成才进入 decode。其他已就绪的请求可以继续推进。M5 的 [`interference_arrival_process`](hbf/lifetime/interference.py) 用这些写入区间计算每步 `gaps` 干扰，并用同一观察窗、同一页数计算平均速率对照。
+[`build_timeline`](hbf/verify/timeline.py) 支持按未缓存 token 的计算时长（`colocated`，`prefill_rate`）或按新 KV 字节数和链路带宽（`disaggregated`，`prefill_transfer_gb_s`）分散写入。计算或传输资源按 FIFO 服务，写满的页随时间窗推进加入合法地址轨迹。新请求等 prefill 完成才进入 decode。其他已就绪的请求可以继续推进。M5 的 [`interference_arrival_process`](hbf/lifetime/interference.py) 用这些写入区间计算每步 `gaps` 干扰，并用同一观察窗、同一页数计算平均速率对照。
 
 缩小算例为 1 die × 16 bank，四条 4,096-token 输入、16-token 输出的请求每 25 ms 到达。观察 64 个 2 ms 时间窗，两个层间空隙各 500 µs，`tPROG=100 µs`，背景写入 48 页/步。两种定时方式都完成四条请求，写入 8,192 页 prefill KV，含背景后平均均为 176 页/步。固定步长用于比较 M5，表中额外时延没有反馈到时间线。
 
@@ -1158,6 +1179,8 @@ R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交�
 | 分离，2.097 GB/s | 4 | 17.2% | 1,072 | 690.6 | 5,700.0 | 100.0 |
 
 较快的分离传输把相同页数集中到更少的时间窗。在这个算例中，峰值写压超过层间空隙能吸收的写波数，平均速率对照低估了均值和尾部干扰。
+
+寿命事件模拟默认仍使用 `--prefill-write-model average`。选用 `arrival` 时，分离模式需设置 `--prefill-transfer-gb-s`，同置模式使用 GPU prefill 速率或显式 `--prefill-rate`。模拟器在准入时预留页空间，按计算或传输时段分摊 M5 的编程页，并在 prefill 完成后才让请求进入 decode。每个量子内按各步的实际重叠页数计算 M5，保留一个量子的时延反馈。寿命 CSV 同时记录到达过程和同量子平均速率的均值与单步峰值，两种口径使用相同的编程页总数。纯 prefill 的空闲 decode 时段不计入写读干扰。
 
 ## 规范一致性审查（OCP HBF v0.7.0）
 

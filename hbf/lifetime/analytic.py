@@ -4,7 +4,7 @@ import math
 import numpy as np
 
 from .geometry import (CAUSES, DAY, GIB, POLICIES, Device, erase_amp,
-                       region_pages, sci, threshold_steps)
+                       sci, threshold_steps)
 from .interference import MODES as M5_MODES, hbf_gaps, interference
 
 def _pages(geometry, tokens):
@@ -26,7 +26,7 @@ def _dead(geometry, c0, c1):
 
 def analytic(geometry, clock, workload, device=None, *, policy="packed", x_values=(1e6,), pe_limits=(1e4, 1e5, 1e6),
              share=1.0, hot=1.0, retention_s=86400.0, prefix_reads="per_request", t_prog=100000.0,
-             t_bers=1000000.0, m5="gaps", suspend_ns=None, block_unit="die", stacks=1, align="row", region=None):
+             t_bers=1000000.0, m5="gaps", suspend_ns=None, block_unit="die", stacks=1, align="row"):
     """Steady-state rows per stack, one per X, for a closed-loop or Poisson workload (design-B section 3).
 
     * Rate: closed loop keeps ``concurrency / stacks`` requests (sessions for an agentic workload)
@@ -39,7 +39,6 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
     * Retention: data alive longer than T_ret is rewritten floor(life / T_ret) times.
     * P/E per block per day = programs x erase amplification x 86,400 / C (ideal wear levelling,
       the spec's AVGPEC, section 5.9.2.18).
-    ``region`` (layer_major) is the wave's written pages; default phase A's layout via the clock's model.
     """
     device = device or Device()
     if policy not in POLICIES:
@@ -56,7 +55,7 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
     calls = w.calls if sessions else 1
     h0 = w.history.mean() if sessions and w.history is not None else 0.0
     prefix = w.prefix_tokens if w.prefix_share else 0
-    hbm_out = policy in ("hbm_decode", "layer_major")
+    hbm_out = policy == "hbm_decode"
     if sessions:
         ctx = h0 + n_in + (calls - 1) / 2 * (n_in + n_out) + n_out / 2
     else:
@@ -69,7 +68,6 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         return clock.step(np.full(batch, int(round(ctx))), parts, seg_banks if parts is not None else None,
                           np.full(batch, int(n_out / 2)) if hbm_out else None)
 
-    out_wave = w.output.mean_max(b) if policy == "layer_major" else n_out
     for _ in range(40):
         step = step_of(b)
         tpot = step.tpot_ns / 1e9
@@ -81,10 +79,7 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         if new_b == b:
             break
         b = new_b
-        out_wave = w.output.mean_max(b) if policy == "layer_major" else n_out
-    if policy == "layer_major":
-        calls_per_s = b / (out_wave * tpot)
-    elif active is not None:
+    if active is not None:
         calls_per_s = active / (call_s + w.think_s) if sessions else b / call_s
     else:
         calls_per_s = w.rate / stacks * calls
@@ -121,26 +116,12 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         dead_hit = _dead(geometry, prefix + n_in, prefix + n_in + n_out) if hit else 0.0
         dead_total = hit * dead_hit + (1 - hit) * _dead(geometry, n_in, n_in + n_out)
         life = call_s + w.retain_s
-        if policy == "layer_major":
-            life = out_wave * tpot
         chunks.append((own, "prefill", n_out * rho, life))
         if not hbm_out and dec > 0:
             chunks.append((dec, "decode", n_out * rho, life))
         if hbm_out:
             dead_total = min(dead_total, own)
     host_pages = sum(chunk[0] for chunk in chunks)
-    if policy == "layer_major":
-        if region is None:
-            if hasattr(geometry, "region_span"):
-                region = geometry.region_span(b, max(1, round(w.input.mean_max(b))), ppb, topology=device.topology)
-            else:
-                model = getattr(clock, "model", None)
-                if model is None:
-                    raise ValueError("layer_major needs region= or a Clock with a model")
-                region = region_pages(model, geometry.tensors, b, max(1, round(w.input.mean_max(b))), ppb,
-                                      topology=device.topology)
-        per_request = region / b  # each request's share of the wave's region
-
     rows = []
     for x in x_values:
         rd = ret = numerator = 0.0
@@ -162,21 +143,12 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         rates = dict.fromkeys(CAUSES, 0.0)
         rates["prefill"] = entry_rate * sum(c[0] for c in chunks if c[1] == "prefill")
         rates["decode"] = entry_rate * sum(c[0] for c in chunks if c[1] == "decode")
-        if policy == "layer_major":
-            # The whole region is replayed in place (no skipping) once its blocks reach X reads.
-            rates["padding"] = entry_rate * (per_request - host_pages)
-            rates["replay"] = entry_rate * per_request * (math.floor(n_out * rho / x + 1e-9)
-                                                          + (math.floor(out_wave * tpot / retention_s + 1e-9)
-                                                             if retention_s else 0))
-            amp = erase_amp(region, seg_pages)
-            refreshes = rates["replay"] / (entry_rate * per_request)
-        else:
-            rates["refresh_rd"] = entry_rate * rd + prefix_rd
-            rates["refresh_ret"] = entry_rate * ret + prefix_ret
-            if align == "row" and policy in ("packed", "hbm_decode", "vllm_pool"):
-                rates["padding"] = entry_rate * (seg_banks - 1) / 2  # prompts start on a row
-            amp = erase_amp(host_pages, seg_pages) if policy == "dedicated" else 1.0
-            refreshes = rd / host_pages if host_pages else 0.0
+        rates["refresh_rd"] = entry_rate * rd + prefix_rd
+        rates["refresh_ret"] = entry_rate * ret + prefix_ret
+        if align == "row" and policy in ("packed", "hbm_decode", "vllm_pool"):
+            rates["padding"] = entry_rate * (seg_banks - 1) / 2  # prompts start on a row
+        amp = erase_amp(host_pages, seg_pages) if policy == "dedicated" else 1.0
+        refreshes = rd / host_pages if host_pages else 0.0
         programs = sum(rates.values())
         pe_day = programs * amp * DAY / capacity
         kv = rates["prefill"] + rates["decode"]
@@ -217,14 +189,13 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         for limit in pe_limits:
             row[f"days_to_limit_max@{sci(limit)}"] = limit / pe_day if pe_day else math.inf
         row["pe_per_mtok"] = pe_day / (tokens_per_s * DAY / 1e6) if tokens_per_s else None
-        row["break_even_x"] = numerator * entry_rate / kv if kv and policy != "layer_major" else (
-            n_out * rho if policy == "layer_major" else None)
+        row["break_even_x"] = numerator * entry_rate / kv if kv else None
         partial = geometry.partial_pages() * page
         row["staging_peak_mib"] = (b * partial + seg_banks * page
                                    + (b * n_out * geometry.token_bytes if hbm_out else 0)) / 2 ** 20
         row["pending_units_per_channel"] = b * geometry.partial_pages() / device.effective_host_channels
         row["unit_open_s"] = max(geometry.tpp) * tpot
-        row["replay_buffer_mib"] = seg_pages * page / 2 ** 20 if policy == "layer_major" else 0.0
+        row["replay_buffer_mib"] = 0.0
         row["legal"] = policy != "vllm_pool"
         rows.append(row)
     return rows

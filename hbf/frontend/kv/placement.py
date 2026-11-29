@@ -9,9 +9,6 @@ overlap and order errors, section 11.5.2). This module builds a *snapshot*: B re
 prompts and the tokens generated so far, each request admitted so that all of them end at the
 snapshot step, and places them by one of these allocation policies:
 
-* ``layer_major`` - phase A's emulation: one ``LAYOUTS[intra]`` region per (layer, request, head,
-  tensor), all requests reserved at the largest context. Its history writes each request's own
-  pages, not the layout's padding (phase A's ``--prefill`` writes the whole span in address order).
 * ``dedicated`` - each request takes whole segments (``partition``: superblocks = one block index
   on every bank, or channel blocks / die blocks) and writes its prompt span, then its generated
   pages, in its own segments.
@@ -43,27 +40,25 @@ stays in HBM (staging) and is written when it fills, like every generated page, 
 request's write stream. Snapshot reads cover each request's live full pages; the staged tail (under
 one page per head and tensor) is left out.
 """
-import hashlib
 from dataclasses import dataclass, field, replace
 from random import Random
 
 import numpy as np
 
+from ...config_options import cli_option, comma_ints, validate_choices
 from ...device.address import block_and_page, join_stacks, place
 from ..trace.synthetic import share
 from ..trace.tokens import Access
 from .layouts import LAYOUTS, Layout
+from .policy import PREFIX_SCOPES, STACK_ASSIGNMENTS, STACK_POLICIES, choose_partition, frontier_bucket, prefix_key
 from .tensors import Shape, default_tensors
 
-ALLOCATIONS = ("layer_major", "dedicated", "packed", "vllm_pool")
+ALLOCATIONS = ("dedicated", "packed", "vllm_pool")
 PARTITIONS = ("none", "channel", "die")
 FLUSH_ORDERS = ("layer", "rotate")
 ALIGNS = ("stagger", "row")
 FRONTIERS = ("single", "class", "output_len", "start_time")
 PREFIX_READS = ("coalesced", "per_request")
-PREFIX_SCOPES = ("stack", "global")
-STACK_POLICIES = ("striped", "per_request")
-STACK_ASSIGNMENTS = ("least_loaded", "hash")
 OCP_BANKS_PER_DIE = 16
 OCP_DIES_PER_HOST = 4
 
@@ -83,41 +78,42 @@ class BatchRequest:
 class BatchSpec:
     """B requests across 1 or N stacks and how they are placed (see the module docstring)."""
     requests: tuple
-    allocation: str = "packed"
-    partition: str = "none"
+    allocation: str = cli_option("packed", flag="alloc", cli_default=None, choices=ALLOCATIONS,
+                                 help="KV allocation policy (packed by default for multi-request batches)")
+    partition: str = cli_option("none", choices=PARTITIONS, help="bank grouping for each request")
     intra: str = "striped_contiguous"
-    flush_order: str = "rotate"
-    block_tokens: int | None = None
-    free_order: str = "fresh"
-    align: str = "stagger"
-    frontiers: str = "single"
-    prefix_tokens: int = 0
-    prefix_groups: int = 1
-    prefix_reads: str = "coalesced"
-    prefix_scope: str = "stack"
+    flush_order: str = cli_option("rotate", choices=FLUSH_ORDERS, help="decode flush layer order")
+    block_tokens: int | None = cli_option(None, type=int, help="tokens per vLLM block")
+    free_order: str = cli_option("fresh", help="initial vLLM free queue, fresh or shuffled:<seed>")
+    align: str = cli_option("stagger", choices=ALIGNS, help="write alignment for packed and dedicated entries")
+    frontiers: str = cli_option("single", choices=FRONTIERS, aliases=("ext.kv_terms.frontiers",),
+                                help="separate writes by tensor class or by lifetime bucket")
+    prefix_tokens: int = cli_option(0, type=int, aliases=("ext.kv_terms.prefix_tokens",),
+                                    help="shared prefix tokens per group")
+    prefix_groups: int = cli_option(1, type=int, aliases=("ext.kv_terms.prefix_groups",),
+                                    help="number of shared prefix groups")
+    prefix_reads: str = cli_option("coalesced", choices=PREFIX_READS, aliases=("ext.kv_terms.prefix_reads",),
+                                   help="coalesced or per-request shared prefix reads")
+    prefix_scope: str = cli_option("stack", choices=PREFIX_SCOPES, help="prefix replica scope")
     kv_spec: object | None = None
     stack_policy: str = "striped"
     stack_assign: str = "least_loaded"
-    lifetime_bucket_bounds: tuple = (64, 256, 1024)
-    lifetime_bucket_window: int = 64
+    lifetime_bucket_bounds: tuple = cli_option((64, 256, 1024), parse=comma_ints,
+                                               help="comma-separated output-token bucket thresholds")
+    lifetime_bucket_window: int = cli_option(64, type=int, help="start-time bucket width in decode steps")
 
     def __post_init__(self):
         if not self.requests or any(type(r.prompt) is not int or r.prompt <= 0 or type(r.generated) is not int
                                     or r.generated < 0 for r in self.requests):
             raise ValueError("A batch needs requests with a positive prompt and nonnegative generated tokens")
-        if self.allocation not in ALLOCATIONS or self.partition not in PARTITIONS:
-            raise ValueError(f"allocation must be one of {ALLOCATIONS} and partition one of {PARTITIONS}")
-        if self.flush_order not in FLUSH_ORDERS or self.intra not in LAYOUTS:
-            raise ValueError(f"flush_order must be one of {FLUSH_ORDERS} and intra a layout name")
+        validate_choices(self)
+        if self.intra not in LAYOUTS:
+            raise ValueError("intra must name a layout")
         if self.partition != "none" and self.allocation not in ("dedicated", "packed"):
             raise ValueError("partition applies to the dedicated and packed allocations")
-        if self.align not in ALIGNS:
-            raise ValueError(f"align must be one of {ALIGNS}")
         if not (self.free_order == "fresh" or self.free_order.startswith("shuffled:")
                 and self.free_order[9:].isdigit()):
             raise ValueError("free_order must be fresh or shuffled:<seed>")
-        if self.frontiers not in FRONTIERS:
-            raise ValueError(f"frontiers must be one of {FRONTIERS}")
         if self.frontiers != "single" and self.allocation not in ("dedicated", "packed"):
             raise ValueError(f"frontiers={self.frontiers!r} applies to the dedicated and packed allocations")
         if type(self.lifetime_bucket_window) is not int or self.lifetime_bucket_window < 1:
@@ -126,36 +122,12 @@ class BatchSpec:
             raise ValueError("prefix_tokens must be a nonnegative integer")
         if type(self.prefix_groups) is not int or self.prefix_groups < 1:
             raise ValueError("prefix_groups must be a positive integer")
-        if self.prefix_reads not in PREFIX_READS:
-            raise ValueError(f"prefix_reads must be one of {PREFIX_READS}")
-        if self.prefix_scope not in PREFIX_SCOPES:
-            raise ValueError(f"prefix_scope must be one of {PREFIX_SCOPES}")
-        if self.stack_policy not in STACK_POLICIES:
-            raise ValueError(f"stack_policy must be one of {STACK_POLICIES}")
-        if self.stack_assign not in STACK_ASSIGNMENTS:
-            raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")
-
+        if self.stack_policy not in STACK_POLICIES or self.stack_assign not in STACK_ASSIGNMENTS:
+            raise ValueError(f"stack_policy must be one of {STACK_POLICIES} and stack_assign one of {STACK_ASSIGNMENTS}")
         if self.frontiers == "class" or self.prefix_tokens > 0 or self.kv_spec is not None:
             from ...registry import REGISTRY
             REGISTRY.get_hook("placement_k7", required=True).validate_spec(self)
 
-    @property
-    def default(self):
-        """Phase A's ``--batch`` emulation: layer-major, all requests at one context, nothing generated."""
-        return (self.allocation == "layer_major" and len({r.context for r in self.requests}) == 1
-                and all(r.generated == 0 for r in self.requests)
-                and self.frontiers == "single" and self.prefix_tokens == 0
-                and self.kv_spec is None and self.stack_policy == "striped")
-
-
-def _hash_stack(key, stacks):
-    """Deterministic stack index in ``[0, stacks)`` from a request/conversation key."""
-    if isinstance(key, int):
-        raw = str(key).encode("utf-8")
-    else:
-        raw = str(key).encode("utf-8")
-    digest = hashlib.blake2b(raw, digest_size=8).digest()
-    return int.from_bytes(digest, "little") % stacks
 
 
 def partition_geometry(cfg, partition, stack_policy="striped"):
@@ -421,8 +393,6 @@ class PageTableLayout(Layout):
 
     def __init__(self, cfg, shape, spec, tensors=None):
         """``shape`` is one request's (layers, KV heads, head_dim); its context is ignored."""
-        if spec.default:
-            raise ValueError("Use the layout directly for phase A's layer-major batch")
         self.spec, self.heads = spec, shape.kv_heads
         self._per_request_shape = shape
         contexts = [r.context for r in spec.requests]
@@ -671,7 +641,7 @@ def _flush_keys(event, heads):
 
 def place_batch(cfg, shape, spec, tensors, tokens_per_page, *, meta=None):
     """Page table and write history of ``spec`` (one or N stacks)."""
-    if cfg.stacks > 1 and spec.allocation in ("layer_major", "vllm_pool"):
+    if cfg.stacks > 1 and spec.allocation == "vllm_pool":
         raise ValueError(
             f"Multi-stack snapshot placement (stacks={cfg.stacks}) does not support "
             f"allocation={spec.allocation!r}; use packed or dedicated"
@@ -718,7 +688,7 @@ def place_batch(cfg, shape, spec, tensors, tokens_per_page, *, meta=None):
     timeline += [(event[0], 2, event[1], event) for event in
                  death_events(spec, tokens_per_page, prompt_ranges, final_ranges, tensors, meta=meta)]
     timeline.sort(key=lambda item: item[:3])
-    placer = {"layer_major": LayerMajor, "vllm_pool": VllmPool}.get(spec.allocation, Segments)
+    placer = VllmPool if spec.allocation == "vllm_pool" else Segments
     placer(cfg, shape, spec, tensors, tokens_per_page, snapshot, prompt_ranges, final_ranges, meta).run(timeline)
     dead_lpas = snapshot.dead_lpas()
     if len(dead_lpas):
@@ -834,107 +804,6 @@ class Placer:
             self.snapshot.table[r, np.ix_(read, heads)[0], np.ix_(read, heads)[1], t, block] = -1
 
 
-class LayerMajor(Placer):
-    """Phase A's regions: request r's head h is KV head r * H + h of one layout at the largest context."""
-
-    def run(self, timeline):
-        self._simple = (self.spec.kv_spec is None
-                        and not any(m.short_lived for m in self.meta))
-        if self._simple:
-            self.region = LAYOUTS[self.spec.intra](self.cfg, Shape(
-                self.shape.layers, self.shape.kv_heads * len(self.spec.requests), self.shape.head_dim,
-                max(r.context for r in self.spec.requests)), tensors=self.tensors)
-        else:
-            self._build_grouped_starts()
-        self._prefix_owner = {}
-        if self.spec.prefix_tokens > 0:
-            for g in range(self.spec.prefix_groups):
-                members = [idx for idx in range(len(self.spec.requests)) if idx % self.spec.prefix_groups == g]
-                if members:
-                    self._prefix_owner[g] = max(members, key=lambda idx: self.spec.requests[idx].prompt)
-        super().run(timeline)
-
-    def _build_grouped_starts(self):
-        count = len(self.spec.requests)
-        total_heads = self.shape.kv_heads * count
-        starts = np.full((self.shape.layers, len(self.tensors), total_heads), -1, dtype=np.int64)
-        min_lo = [min((self.prompt_ranges[r, t][0] for r in range(count)), default=0)
-                  for t in range(len(self.tensors))]
-        max_hi = [max((self.final_ranges[r, t][1] for r in range(count)), default=0)
-                  for t in range(len(self.tensors))]
-        counts = [max(0, hi - lo) for lo, hi in zip(min_lo, max_hi)]
-        cursor = 0
-        for layer in range(self.shape.layers):
-            entries = [(t, r * self.shape.kv_heads + h)
-                       for t, m in enumerate(self.meta) if layer in m.stored_layers and counts[t] > 0
-                       for r in range(count) for h in m.heads]
-            if not entries:
-                continue
-            striped = self.spec.intra == "striped_contiguous"
-            gap = _striped_gap(self.cfg.units, [counts[t] for t, _ in entries]) if striped else 0
-            if striped:
-                cursor += -cursor % self.cfg.units
-            for n, (t, head) in enumerate(entries):
-                start = cursor + (gap if n else 0)
-                starts[layer, t, head] = start
-                cursor = start + counts[t]
-        self._starts = starts
-        self._min_lo = np.asarray(min_lo, dtype=np.int64)
-
-    def lpas(self, r, layer, head, t, block):
-        if self._simple:
-            out = np.empty(len(layer), dtype=np.int64)
-            for value in np.unique(layer):
-                mask = layer == value
-                out[mask] = self.region.lpa_array(int(value), r * self.shape.kv_heads + head[mask], t[mask], block[mask])
-            return out
-        return self._starts[layer, t, r * self.shape.kv_heads + head] + (block - self._min_lo[t])
-
-    def _write_prefix(self, r, g):
-        if g in self.prefix_table or g not in self.group_prefix:
-            return
-        counts = self.group_prefix[g]
-        active = [t for t, n in enumerate(counts) if n > 0]
-        if not active:
-            self.prefix_table[g] = {}
-            return
-        starts = {t: 0 for t in active}
-        ends = {t: counts[t] for t in active}
-        owner_r = self._prefix_owner.get(g, r)
-        layer, head, t, block = self.prompt_keys(owner_r, tensors=active, block_starts=starts, block_ends=ends)
-        lpa = self.lpas(owner_r, layer, head, t, block)
-        pref = {tv: np.full((self.shape.layers, self.shape.kv_heads, counts[tv]), -1, dtype=np.int32) for tv in active}
-        for tv in active:
-            mask = t == tv
-            pref[tv][layer[mask], head[mask], block[mask]] = lpa[mask]
-        self.prefix_table[g] = pref
-        self.snapshot.prefix_pages += len(lpa)
-        self.snapshot.write(np.sort(lpa), "prefill")
-
-    def admit(self, r):
-        if self.spec.prefix_tokens > 0:
-            g = r % self.spec.prefix_groups
-            self._write_prefix(r, g)
-            self._alias_prefix_to_request(r, g)
-            starts = {t: max(self.prompt_ranges[r, t][0], int(self.snapshot.prefix_blocks[r, t]))
-                      for t in range(len(self.tensors))}
-            ends = {t: self.prompt_ranges[r, t][1] for t in range(len(self.tensors))}
-            layer, head, t, block = self.prompt_keys(r, block_starts=starts, block_ends=ends)
-        else:
-            layer, head, t, block = self.prompt_keys(r)
-        if not len(layer):
-            return
-        lpa = self.lpas(r, layer, head, t, block)
-        self.record(r, layer, head, t, block, lpa)
-        self.snapshot.write(np.sort(lpa), "prefill")
-
-    def flush(self, r, t, block, layer, head):
-        t_arr, b_arr = np.full(len(layer), t, dtype=np.int64), np.full(len(layer), block, dtype=np.int64)
-        lpa = self.lpas(r, layer, head, t_arr, b_arr)
-        self.record(r, layer, head, t_arr, b_arr, lpa)
-        self.snapshot.write(lpa, "decode")
-
-
 class _PartitionCfg:
     """View of a Config restricted to one partition's banks for intra-request striping and alignment."""
 
@@ -966,27 +835,13 @@ class Segments(Placer):
         super().run(timeline)
 
     def _choose_partition(self, r):
-        """Select partition ``p`` for request ``r`` (stack-first for ``per_request``, least-loaded intra-partition)."""
-        if self.cfg.stacks > 1 and self.spec.stack_policy == "per_request":
-            if self.spec.stack_assign == "hash":
-                req = self.spec.requests[r]
-                if req.key is not None:
-                    key = req.key
-                elif self.spec.prefix_tokens > 0:
-                    key = r % self.spec.prefix_groups
-                else:
-                    key = r
-                st = _hash_stack(key, self.cfg.stacks)
-            else:
-                stack_loads = [
-                    sum(self.load[s * self.intra_parts:(s + 1) * self.intra_parts])
-                    for s in range(self.cfg.stacks)
-                ]
-                st = min(range(self.cfg.stacks), key=lambda s: (stack_loads[s], s))
-            lo = st * self.intra_parts
-            hi = lo + self.intra_parts
-            return min(range(lo, hi), key=lambda q: (self.load[q], q))
-        return min(range(self.parts), key=lambda q: (self.load[q], q))
+        spec = self.spec
+        stacks = self.cfg.stacks if spec.stack_policy == "per_request" else 1
+        key = None
+        if stacks > 1 and spec.stack_assign == "hash":
+            req = spec.requests[r]
+            key = req.key if req.key is not None else (r % spec.prefix_groups if spec.prefix_tokens else r)
+        return choose_partition(self.load, stacks=stacks, stack_policy=spec.stack_policy, hash_key=key)
 
     def _class_of(self, t):
         if self.spec.frontiers != "class":
@@ -994,14 +849,13 @@ class Segments(Placer):
         return "short" if self.meta[t].short_lived else "long"
 
     def _bucket_of(self, r):
-        if self.spec.frontiers == "output_len":
-            gen = self.spec.requests[r].generated
-            return sum(1 for b in self.spec.lifetime_bucket_bounds if gen > b)
-        if self.spec.frontiers == "start_time":
-            longest = max(req.generated for req in self.spec.requests)
-            admitted = longest - self.spec.requests[r].generated
-            return admitted // self.spec.lifetime_bucket_window
-        return 0
+        request = self.spec.requests[r]
+        longest = max(req.generated for req in self.spec.requests) if self.spec.frontiers == "start_time" else 0
+        bucket, _ = frontier_bucket(
+            self.spec.frontiers, start=longest - request.generated, output=request.generated,
+            bounds=self.spec.lifetime_bucket_bounds, window=self.spec.lifetime_bucket_window,
+        )
+        return bucket
 
     def _frontier_key(self, r, cls):
         if self.spec.allocation == "packed":
@@ -1136,7 +990,7 @@ class Segments(Placer):
             req_st = p // self.intra_parts
             if self.spec.prefix_tokens > 0:
                 g = r % self.spec.prefix_groups
-                pref_key = (req_st, g) if self.spec.prefix_scope == "stack" else g
+                pref_key = prefix_key(g, req_st, self.cfg.stacks, self.spec.stack_policy, self.spec.prefix_scope)
                 self._write_prefix(r, g, p=p, pref_key=pref_key)
                 self._alias_prefix_to_request(r, g, pref_key=pref_key, req_stack=req_st)
         else:

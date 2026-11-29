@@ -63,36 +63,17 @@ def test_partitions_confine_a_request():
     assert row["pages"] == 2 * 2048 and row["rounds"] == 2048 // 64 and row["active_planes"] == 128
 
 
-def test_layer_major_snapshot_equals_the_phase_a_layout():
-    cfg = load("ocp")
-    region = LAYOUTS["layer_contiguous"](cfg, Shape(2, 3 * 8, 128, 2048))
-    spec = batch("layer_major", [(2048, 0)] * 3, intra="layer_contiguous")
-    snapshot = place_batch(cfg, Shape(2, 8, 128, 1), spec, region.tensors, region.tokens_per_page)
-    for r in range(3):
-        for layer in range(2):
-            for h in range(8):
-                for t in range(2):
-                    blocks = np.arange(128)
-                    assert (snapshot.table[r, layer, h, t] == region.lpa_array(
-                        layer, np.full(128, r * 8 + h), np.full(128, t), blocks)).all()
-    # Written request by request, the regions of one block belong to different requests (request 0
-    # holds rows 0, 3, 6, ... of every bank), so the per-block order breaks; written as one prefill in
-    # address order (phase A's --prefill) the same pages are legal.
-    assert not check_write_order(cfg, snapshot.written())["legal"]
-    assert check_write_order(cfg, np.sort(snapshot.written()))["legal"]
-
-
-def test_appends_break_reserved_and_pooled_layouts_only():
+def test_appends_break_pooled_layout_only():
     cfg = load("ocp", pages_per_block=4)
     requests = [(1024, 256), (512, 64), (768, 0)]
     verdicts = {}
-    for allocation in ("layer_major", "vllm_pool", "dedicated", "packed"):
+    for allocation in ("vllm_pool", "dedicated", "packed"):
         spec = batch(allocation, requests, intra="layer_contiguous")
         snapshot = place_batch(cfg, Shape(2, 4, 128, 1), spec, LAYOUTS["layer_contiguous"](
             cfg, Shape(1, 1, 128, 64)).tensors, (16, 16))
         verdicts[allocation] = check_write_order(cfg, snapshot.written())
         assert snapshot.kinds["decode"] == 2 * 4 * 2 * (256 // 16 + 64 // 16)
-    assert not verdicts["layer_major"]["legal"] and not verdicts["vllm_pool"]["legal"]
+    assert not verdicts["vllm_pool"]["legal"]
     assert verdicts["dedicated"]["legal"] and verdicts["packed"]["legal"]
 
 
@@ -139,15 +120,11 @@ def test_placement_flags_in_the_pipeline(tmp_path):
     meta = json.loads((out / "meta.json").read_text())
     assert meta["batch"]["allocation"] == "packed" and meta["batch"]["requests"] == [[2048, 64], [1024, 64], [512, 64]]
     assert meta["batch"]["write_check"]["legal"] and "写入顺序检查" in (out / "report.md").read_text()
-    # Default multi-request placement is packed (legal write order); explicit layer_major is illegal.
+    # Default multi-request placement is packed and preserves write order.
     main(HBF_FLAGS + ["--layers", "2", "--context", "2048", "--batch", "3", "--check-writes",
                       "--output", str(tmp_path / "default_packed")])
     default_check = json.loads((tmp_path / "default_packed" / "meta.json").read_text())["batch"]
     assert default_check["allocation"] == "packed" and default_check["write_check"]["legal"]
-    main(HBF_FLAGS + ["--layers", "2", "--context", "2048", "--batch", "3", "--alloc", "layer_major",
-                      "--check-writes", "--output", str(tmp_path / "static")])
-    static = json.loads((tmp_path / "static" / "meta.json").read_text())["batch"]["write_check"]
-    assert not static["legal"] and static["kinds"]["decode"] == 0
     for index, extra in enumerate((["--alloc", "packed", "--mode", "uniform_pages"],
                                    ["--contexts", "1,2"], ["--alloc", "dedicated", "--partition", "die",
                                                            "--topology", "64x16"])):
@@ -170,7 +147,7 @@ def test_windowed_tensors_flush_after_admission():
     cfg = load("ocp")
     from hbf.frontend.kv.formats import parse_format
     tensors = parse_format("kivi2", 128).tensors
-    for allocation in ("packed", "dedicated", "vllm_pool", "layer_major"):
+    for allocation in ("packed", "dedicated", "vllm_pool"):
         layout = PageTableLayout(cfg, Shape(1, 2, 128, 1), batch(allocation, [(4000, 128), (3000, 300)]),
                                  tensors=tensors)
         full = layout.snapshot.full_pages
@@ -333,7 +310,7 @@ def test_k7_shared_prefix_aliasing_and_reads():
     # when coalesced.
     cfg = load("ocp")
     shape = Shape(1, 8, 128, 1)
-    for allocation in ("packed", "dedicated", "layer_major", "vllm_pool"):
+    for allocation in ("packed", "dedicated", "vllm_pool"):
         spec = batch(allocation, [(8192, 0)] * 4, intra="layer_contiguous", align="row",
                      prefix_tokens=8192, prefix_groups=1, prefix_reads="coalesced")
         layout = PageTableLayout(cfg, shape, spec)
@@ -373,7 +350,7 @@ def test_k7_shared_prefix_aliasing_and_reads():
     assert row_g2["pages"] == 16384
 
     # Prefix + suffix + decode + unequal prompts across allocations.
-    for allocation in ("packed", "dedicated", "vllm_pool", "layer_major"):
+    for allocation in ("packed", "dedicated", "vllm_pool"):
         mixed = PageTableLayout(cfg, shape, batch(allocation, [(4096, 256), (10240, 128)],
                                                   intra="layer_contiguous", align="row",
                                                   prefix_tokens=8192, prefix_groups=1))
@@ -443,16 +420,8 @@ def test_k7_sliding_age_ladder_and_grouped_presets():
 
 
 def test_k7_batch_spec_defaults_and_validation():
-    from hbf.ext.kv_terms.kvspec import parse_kvspec
-    assert batch("layer_major", [(2048, 0)] * 2).default
-    assert not batch("layer_major", [(2048, 0)] * 2, prefix_tokens=512).default
-    assert not batch("packed", [(2048, 0)], frontiers="class").default
-    kv = parse_kvspec("hybrid:pattern=LG,window=256,local_tier=hbf", 2, 8, 2048)
-    assert not batch("layer_major", [(2048, 0)], kv_spec=kv).default
-
     for kwargs in (
         {"allocation": "packed", "frontiers": "invalid"},
-        {"allocation": "layer_major", "frontiers": "class"},
         {"allocation": "vllm_pool", "frontiers": "class"},
         {"allocation": "packed", "prefix_tokens": -1},
         {"allocation": "packed", "prefix_groups": 0},

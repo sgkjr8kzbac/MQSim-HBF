@@ -110,7 +110,7 @@ flowchart TB
 
 ### 3.2 调度（时间线）
 
-调度回答“什么时候读写什么”。`frontend/timeline.py`（逐页）和 `lifetime/sim/`（按段）使用同一套规则。
+调度回答“什么时候读写什么”。`verify/timeline.py`（逐页）和 `lifetime/sim/`（按段）使用同一套规则。
 
 | 环节 | 做法 | 来源 |
 |---|---|---|
@@ -145,7 +145,7 @@ LPA（主机地址）
 |---|---|---|---|
 | ① 格式 | `bf16`、`fp8`、`int4`/`int2`、`kivi4`/`kivi2`、`think`、`quest`；扩展里还有 `mla`、`loki`、`sparq` | 【借鉴】KIVI（ICML 2024）、ThinK（ICLR 2025）、Quest（ICML 2024）、DeepSeek-V2 MLA 等 | `frontend/kv/formats.py`、`tensors.py` |
 | ② 布局 | `layer_contiguous`（按层、张量、头分区连续存放）、`vllm_interleaved`（vLLM 式块表）、`striped_contiguous`（分区间留间隔，起点错开 bank）、`striped_staggered`（间隔取奇数，错开 host 通道） | 【借鉴】条带化来自 SPLASH，块表来自 vLLM；其余【本项目】 | `frontend/kv/layouts.py` |
-| ③ 放置 | `packed`（默认，单一写入前沿，所有写入顺序追加）、`dedicated`（每个请求独占整段）、`layer_major`（第 1 阶段的批量写法）、`hbm_decode`（decode 生成的 KV 留在 HBM）、`vllm_pool`（vLLM 式固定块池） | 只能顺序追加写来自【规范】§5.4.1；日志式追加写【借鉴】SSD 和日志结构文件系统；`vllm_pool`【借鉴】vLLM PagedAttention，按规范它不合法，用于研究问题 5 | `frontend/kv/placement.py`、`frontend/timeline.py` |
+| ③ 放置 | `packed`（默认，单一写入前沿，所有写入顺序追加）、`dedicated`（每个请求独占整段）、`hbm_decode`（decode 生成的 KV 留在 HBM）、`vllm_pool`（vLLM 式固定块池） | 只能顺序追加写来自【规范】§5.4.1；日志式追加写【借鉴】SSD 和日志结构文件系统；`vllm_pool`【借鉴】vLLM PagedAttention，按规范它不合法，用于研究问题 5 | `frontend/kv/placement.py`、`verify/timeline.py` |
 | ③ 细节 | decode 新 token 先暂存在 HBM，凑满一页再写；共享前缀只写一次；可按寿命长短分开写入前沿（`--separate-prefix`、`frontiers="class"`） | 【本项目】，暂存是因为闪存一页只能编程一次 | 同上 |
 | ④ 静态映射 | 连续的 LPA 依次轮转到 host 通道、bank、die，高位决定块内偏移。规范 §11.4 规定器件不做垃圾回收、不搬移有效数据；磨损均衡只能重映射地址，可以由 base die 自己做（厂商自定），也可以由主机按 zone 做（zone 内数据须已失效），两种都只改变后续写入的物理位置。本项目不模拟这两种重映射，磨损均衡由主机选段（`wear=dynamic`）承担 | 【规范】§4.6、图 4、§11.4 | `device/address.py` |
 
@@ -166,7 +166,7 @@ LPA（主机地址）
 | 后端与机制 | 做法 | 来源 |
 |---|---|---|
 | **MQSim-HBF** | CMU SAFARI 的 SSD 模拟器，逐命令事件模拟；共 14 个补丁，见 `hbf/patches/series` | 【借鉴】MQSim（FAST 2018） |
-| `T-PLANE` | 扩展到每 die 64 个 plane；多 plane 读可选 `independent`（任意块和页）或 `lockstep`（块号和页号都相同）；写和擦除始终要求同块号、同页号 | 写和擦除的同页约束来自【规范】§11.2.2；读的两种规则是【本项目】的对照 |
+| `T-PLANE` | 扩展到每 die 64 个 plane；Python 侧的多 plane 读规则为 `independent`（任意块和页）；写和擦除始终要求同块号、同页号 | 写和擦除的同页约束来自【规范】§11.2.2；历史对照的 `lockstep` 仍保留在 C++ 补丁中 |
 | `T-CMD` | 多 plane 读命令的开销为单 plane 命令加 (n−1)·δ，而不是按 ONFI 逐页累加；同一时间窗内到达的读合并成一条命令 | 【本项目】；δ 没有公开数据，是【假设】，按敏感性参数扫描 |
 | `T-CACHE` | 读的感测和传输可以重叠（双缓冲） | 【规范】§5.3.1 |
 | `T-HBFW1`–`T-HBFW4` | 静态地址映射（不再由 MQSim 的 FTL 重新映射）；page 0 自动擦除；写入调度 `read_first` 或 `fifo`；关闭 MQSim 自带的垃圾回收；导出每块读、写、擦除计数 | 【规范】§4.6、§5.4.1、§11.5 |
@@ -340,7 +340,7 @@ overlap = "serial"
 
 | 选项 | 含义 |
 |---|---|
-| `--alloc` | 放置策略：`packed`、`dedicated`、`layer_major`、`hbm_decode`、`vllm_pool` |
+| `--alloc` | 放置策略：`packed`、`dedicated`、`hbm_decode`、`vllm_pool` |
 | `--partition` | 段大小：`none`（1,024 bank）、`channel`（64）、`die`（16） |
 | `--prefill` | `disaggregated`（默认）或 `colocated` |
 | `--reclaim`、`--victim` | 回收方式（`evict`、`compact`）和选段规则（`greedy`、`cost_benefit`） |

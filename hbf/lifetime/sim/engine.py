@@ -6,11 +6,13 @@ import time
 import numpy as np
 
 from ...frontend.trace.requests import Stream
-from ..geometry import CAUSES, DAY, GIB, Device, region_pages, sci, threshold_steps
+from ..clock import ReadPlacement
+from ..geometry import CAUSES, DAY, GIB, Device, sci, threshold_steps
 from ..interference import hbf_gaps, interference
 from .ops import _OpsMixin
 from .options import (ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION,
                       CapacityError, SimOptions)
+from .prefill import PrefillArrivals
 from .storage import _StorageMixin
 from .vllm import VllmTracker
 
@@ -23,7 +25,7 @@ class Simulator(_StorageMixin, _OpsMixin):
     in a segment puts n / banks pages in each of its blocks and segment-level counts are exact.
 
     State (struct of arrays): segments (fill, live, pec, block reads since erase x hot, state,
-    owner: a dedicated entry or -2 for a wave region, erases per cause); entries (a request's own
+    owner: a dedicated entry, erases per cause); entries (a request's own
     KV, a shared prefix or a session history: pages, readers, active or idle, idle deadline);
     occupancy rows (entry, segment, pages, oldest write time) in COO arrays; running requests in
     slot arrays (context, end context, staged decode pages, entry, prefix entry, partition).
@@ -41,16 +43,13 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.opt = o = options or SimOptions()
         self.model = model if model is not None else getattr(clock, "model", None)
         self.gpu = gpu if gpu is not None else getattr(clock, "gpu", None)
-        if o.policy in ("layer_major", "vllm_pool") and d.partition != "none":
+        if o.policy == "vllm_pool" and d.partition != "none":
             raise ValueError(f"{o.policy} uses the whole device (no partition)")
         if o.prefill == "colocated" and o.prefill_rate is None and (self.model is None or self.gpu is None):
             raise ValueError("prefill='colocated' needs prefill_rate, or model and gpu (from Clock or arguments)")
-        if o.refresh == "auto":
-            self.refresh = "replay" if o.policy == "layer_major" else "relocate"
-        else:
-            self.refresh = o.refresh
+        self.refresh = "relocate" if o.refresh == "auto" else o.refresh
         self.writes_decode = o.policy in ("packed", "dedicated", "vllm_pool")
-        self.hbm_out = o.policy in ("hbm_decode", "layer_major")
+        self.hbm_out = o.policy == "hbm_decode"
         self.multi_stack = o.stack_policy is not None and o.stacks > 1
         self.n_stacks = o.stacks if o.stack_policy is not None else 1
         self.striped_stacks = self.multi_stack and o.stack_policy == "striped"
@@ -122,7 +121,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.n_running = 0
         self.queue = []
         self.stream = Stream(workload, stagger=o.stagger)
-        self.region, self.region_cache = [], {}
+        self.prefill_arrivals = PrefillArrivals(cap, self.n_stacks) if o.prefill_write_model == "arrival" else None
         # vLLM free-list tracker (runs alongside packed wear when policy == "vllm_pool")
         self.vllm = None
         self.block_tokens = 0
@@ -164,6 +163,8 @@ class Simulator(_StorageMixin, _OpsMixin):
                                 "prefix_write_pages", "cross_stack_read_pages",
                                 "prefix_blocks_hit", "prefix_blocks_miss"), 0.0)
         self.prefill_dt = 0.0
+        if self.prefill_arrivals is not None:
+            self.acc.update(m5_average_s=0.0, prefill_decode_pages=0.0)
         self.guard = False
         self.pending_reads = False
         self.drops = 0  # bumps whenever live data dies or moves (retry point of a stalled admission)
@@ -205,22 +206,80 @@ class Simulator(_StorageMixin, _OpsMixin):
         idle = self.e_state == IDLE
         return float(self.e_ttl[idle].min()) if idle.any() else math.inf
 
-    def _stack_imbalance(self, on):
+    def _decode_slots(self):
+        if self.prefill_arrivals is None:
+            return np.flatnonzero(self.sl_on)
+        return np.flatnonzero(self.sl_on & (self.prefill_arrivals.ready_s <= self.t + 1e-12))
+
+    def _next_prefill_ready(self):
+        if self.prefill_arrivals is None:
+            return math.inf
+        ready = self.prefill_arrivals.ready_s
+        return float(ready[self.sl_on & (ready > self.t + 1e-12)].min(initial=math.inf))
+
+    def _global_prefix_placement(self, on):
+        if not (self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"):
+            return None
+        reads = []
+        for reader, slot in enumerate(on):
+            group = int(self.sl_prefix[slot])
+            if group >= 0:
+                reads.append((reader, group, 0, int(self.e_tokens[group])))
+            for i, entry in enumerate(self.sl_prefix_blocks[slot]):
+                end = (i + 1) * self.opt.prefix_block_tokens
+                reads.append((reader, entry, end - self.opt.prefix_block_tokens, end))
+        if not reads:
+            return None
+        reader, entry, first, end = np.array(reads, dtype=np.int64).T
+        parts = self.sl_part[on]
+        source = self.e_part[entry]
+        ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
+        prefix = self.geo.shared_prefix_read_pages(ctx[reader], first, end)
+        full = (self.geo.per_request_layer_row_pages(ctx) if hasattr(self.geo, "per_request_layer_row_pages")
+                else self.geo.per_request_row_pages(ctx)[None, :])
+        partition_pages = np.empty((len(full), self.parts))
+        remote_pages = np.empty(len(full))
+        destinations = parts[reader] // self.intra_parts
+        remote = destinations != source // self.intra_parts
+        coalesced = self.opt.prefix_reads != "per_request"
+        if coalesced:
+            _, local_idx, local_inv = np.unique(entry, return_index=True, return_inverse=True)
+            _, remote_inv = np.unique(entry[remote] * self.n_stacks + destinations[remote], return_inverse=True)
+        for layer, (total, pages) in enumerate(zip(full, prefix)):
+            private = np.maximum(0, total - np.bincount(reader, weights=pages, minlength=len(on)))
+            loads = np.bincount(parts, weights=private, minlength=self.parts)
+            if coalesced:
+                sensed = np.zeros(len(local_idx))
+                forwarded = np.zeros(int(remote_inv.max()) + 1 if remote_inv.size else 0)
+                np.maximum.at(sensed, local_inv, pages)
+                np.maximum.at(forwarded, remote_inv, pages[remote])
+                loads += np.bincount(source[local_idx], weights=sensed, minlength=self.parts)
+                remote_pages[layer] = forwarded.sum()
+            else:
+                loads += np.bincount(source, weights=pages, minlength=self.parts)
+                remote_pages[layer] = pages[remote].sum()
+            partition_pages[layer] = loads
+        return ReadPlacement(partition_pages, remote_pages)
+
+    def _stack_imbalance(self, on, read_placement=None):
         """Instantaneous max/mean HBF read-load ratio across all N stacks for the running set."""
         if not self.multi_stack or self.striped_stacks or not len(on):
             return 1.0
-        hbf_ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
-        if hasattr(self.geo, "per_request_layer_row_pages"):
-            per_req = self.geo.per_request_layer_row_pages(hbf_ctx).mean(axis=0)
+        if read_placement is not None:
+            loads = read_placement.stack_pages(self.n_stacks).mean(axis=0)
         else:
-            per_req = self.geo.per_request_row_pages(hbf_ctx)
-        st = self.sl_part[on] // self.intra_parts
-        loads = np.bincount(st, weights=per_req, minlength=self.n_stacks)
+            hbf_ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
+            per_req = (self.geo.per_request_layer_row_pages(hbf_ctx).mean(axis=0)
+                       if hasattr(self.geo, "per_request_layer_row_pages") else self.geo.per_request_row_pages(hbf_ctx))
+            st = self.sl_part[on] // self.intra_parts
+            loads = np.bincount(st, weights=per_req, minlength=self.n_stacks)
         mean_l = float(loads.mean())
         return float(loads.max() / mean_l) if mean_l > 0 else 1.0
 
-    def _clock_step(self):
-        on = np.flatnonzero(self.sl_on)
+    def _clock_step(self, on=None, read_placement=None):
+        if on is None:
+            on = self._decode_slots()
+            read_placement = self._global_prefix_placement(on)
         hbm = self.sl_gen[on] if self.hbm_out else None
         if not self.multi_stack:
             parts = self.sl_part[on] if self.parts > 1 else None
@@ -234,6 +293,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             hbm,
             req_stacks=req_stacks,
             stack_policy=self.opt.stack_policy,
+            **({"read_placement": read_placement} if read_placement is not None else {}),
         )
 
     def _limit(self, n, T, horizon, warm):
@@ -329,16 +389,18 @@ class Simulator(_StorageMixin, _OpsMixin):
     def _quantum(self, n, T, stop=math.inf):
         """Run n decode steps of length T; requests complete and arrive at their exact step. Returns steps run."""
         t0, done, prefill_q = self.t, 0, 0.0
-        splits = self.opt.policy != "layer_major"
         while done < n:
-            on = np.flatnonzero(self.sl_on)
+            on = self._decode_slots()
             if not len(on):
                 break
             k = max(1, min(n - done, int((self.sl_end[on] - self.sl_ctx[on]).min())))
-            if splits and self.free_slots and self.blocked != self.drops:
+            if self.free_slots and self.blocked != self.drops:
                 arrival = self.stream.next_time()
                 if arrival < t0 + n * T + prefill_q:
                     k = min(k, max(1, math.ceil((arrival - t0 - prefill_q) / T - 1e-9) - done))
+            ready = self._next_prefill_ready()
+            if ready < t0 + n * T:
+                k = min(k, max(1, math.ceil((ready - t0) / T - 1e-9) - done))
             self._advance(on, k, T)
             done += k
             self.t = t0 + done * T + prefill_q
@@ -350,6 +412,9 @@ class Simulator(_StorageMixin, _OpsMixin):
                 prefill_q += self._consume_prefill()
                 if self.t >= stop - 1e-9:
                     break
+            if self.prefill_arrivals is not None and (len(finished) or ready <= self.t + 1e-12
+                                                       or len(self._decode_slots()) != len(on)):
+                break
         return done
 
     def _flush_decode(self):
@@ -406,22 +471,21 @@ class Simulator(_StorageMixin, _OpsMixin):
             for s in np.unique(self.c_s[:n][due]).tolist():
                 if self.live[s] > EPS:
                     self._refresh(s, "refresh_ret")
-        if o.policy != "layer_major":
-            if self.evict_free_wm is not None:
-                for part in range(self.parts):
-                    occ = self.part_live[part] / (self.part_segs * self.P)
-                    if self.free_count[part] < self.evict_free_wm or occ > o.evict_watermark + 1e-12:
-                        self._evict_idle(part, target_free=self.evict_free_wm, target_occ=o.evict_watermark)
-            need = [part for part in range(self.parts)
-                    if self.free_count[part] < self.compact_free_wm and self.reclaim_blocked[part] != self.part_ver[part]]
-            if need:
-                state = self._victim_state()
-                for part in need:
-                    if self.free_count[part] < self.compact_free_wm:
-                        if state is None:
-                            state = self._victim_state()
-                        if self._reclaim(part, state=state, target_free=self.compact_free_wm):
-                            state = None
+        if self.evict_free_wm is not None:
+            for part in range(self.parts):
+                occ = self.part_live[part] / (self.part_segs * self.P)
+                if self.free_count[part] < self.evict_free_wm or occ > o.evict_watermark + 1e-12:
+                    self._evict_idle(part, target_free=self.evict_free_wm, target_occ=o.evict_watermark)
+        need = [part for part in range(self.parts)
+                if self.free_count[part] < self.compact_free_wm and self.reclaim_blocked[part] != self.part_ver[part]]
+        if need:
+            state = self._victim_state()
+            for part in need:
+                if self.free_count[part] < self.compact_free_wm:
+                    if state is None:
+                        state = self._victim_state()
+                    if self._reclaim(part, state=state, target_free=self.compact_free_wm):
+                        state = None
 
     def _m5(self, step, steps):
         programs, erases = float(self.programs.sum()), self.m5_erases
@@ -501,6 +565,7 @@ class Simulator(_StorageMixin, _OpsMixin):
     def run(self):
         """Simulate ``hours``; returns the summary row (rates over the time after the warm-up)."""
         o = self.opt
+        timed = self.prefill_arrivals
         wall = time.perf_counter()
         horizon, warm = o.hours * 3600, o.warmup_h * 3600
         next_report, step, stuck = 0.0, None, 0
@@ -514,11 +579,14 @@ class Simulator(_StorageMixin, _OpsMixin):
             if self.t >= next_report - 1e-9:
                 self._record(step)
                 next_report = (math.floor(self.t / o.report_s + 1e-9) + 1) * o.report_s
-            if not self.n_running:
-                if self.queue and self.blocked == self.drops and self._next_ttl() == math.inf:
+            on_now = self._decode_slots()
+            if not len(on_now):
+                if not self.n_running and self.queue and self.blocked == self.drops and self._next_ttl() == math.inf:
                     raise CapacityError(f"The next request does not fit even after reclaim (t = {self.t:.1f} s, "
                                         f"{self.S} segments of {self.P} pages); raise --capacity-gib")
                 events = [self.stream.next_time(), horizon, next_report, self._next_retention(), self._next_ttl()]
+                if timed is not None:
+                    events.append(self._next_prefill_ready())
                 if self.warm is None:
                     events.append(warm)
                 before = self.t
@@ -527,18 +595,23 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self._housekeeping()
                 self.m5_mark = (float(self.programs.sum()), self.m5_erases)
                 self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
+                if timed is not None:
+                    timed.mark = timed.written.copy()
+                    self.m5_extra = self.m5_extra_die = self.m5_extra_bank = 0.0
                 self._admit_pending()
                 self._consume_prefill()
                 stuck = stuck + 1 if self.t <= before and not self.n_running else 0
                 if stuck > 1000:
                     raise RuntimeError(f"The simulation makes no progress at t = {self.t:.3f} s")
                 continue
-            on_now = np.flatnonzero(self.sl_on)
-            imb_now = self._stack_imbalance(on_now)
-            step = self._clock_step()
+            placement = self._global_prefix_placement(on_now)
+            imb_now = self._stack_imbalance(on_now, placement)
+            step = self._clock_step(on_now, placement)
             T = (step.tpot_ns + self.m5_extra) / 1e9
             n = self._limit(max(1, int(o.quantum_s / T + 1e-9)), T, horizon, warm)
             stop = min(horizon, warm) if self.warm is None else horizon
+            start = self.t
+            reader_stacks = self.sl_part[on_now] // self.intra_parts if timed is not None else None
             steps = self._quantum(n, T, stop)
             self.n["quanta"] += 1
             self._staging()
@@ -549,15 +622,25 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self.acc["steps"] += steps
                 self.acc["decode_s"] += steps * T
                 self.acc["tpot_s"] += steps * step.tpot_ns / 1e9
+                if timed is not None:
+                    timed.interference(self, step, start, steps, reader_stacks)
+                    self.m5_mark = (float(self.programs.sum()), self.m5_erases)
+                    self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
+                    self.acc["m5_average_s"] += steps * timed.mean_control / 1e9
                 self.acc["m5_s"] += steps * self.m5_extra / 1e9
                 self.acc["m5_die_s"] += steps * self.m5_extra_die / 1e9
                 self.acc["m5_bank_s"] += steps * self.m5_extra_bank / 1e9
-                self._m5(step, steps)
+                if timed is None:
+                    self._m5(step, steps)
                 self.acc["m5_affected_s"] += steps * T * self.m5_affected_frac
                 if self.m5_any_write:
-                    self.acc["m5_active_s"] += steps * T
+                    self.acc["m5_active_s"] += steps * T * (1.0 if timed is None else timed.write_step_fraction)
                 if self.warm is not None:
-                    self.tpot_samples.append(((step.tpot_ns + self.m5_extra) / 1e6, float(steps)))
+                    if timed is None:
+                        self.tpot_samples.append(((step.tpot_ns + self.m5_extra) / 1e6, float(steps)))
+                    else:
+                        times, counts = np.unique(timed.samples, return_counts=True)
+                        self.tpot_samples.extend(zip((step.tpot_ns + times) / 1e6, counts.astype(float)))
                     self.imb_samples.append((imb_now, float(steps)))
             self._admit_pending()
             self._consume_prefill()
@@ -574,7 +657,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                 "vllm": dict(self.vllm.counts) if self.vllm is not None else {}}
 
     def _record(self, step):
-        page, on = self.dev.page_bytes, np.flatnonzero(self.sl_on)
+        page, on = self.dev.page_bytes, self._decode_slots()
         idle = float(self.e_pages[self.e_state == IDLE].sum())
         stranded_frac = 0.0
         stranded_pages = 0.0
@@ -690,6 +773,12 @@ class Simulator(_StorageMixin, _OpsMixin):
                 "violations_live_erase": int(vllm.get("live_erase", 0)),
                 "legalize_gb": vllm.get("legalize_pages", 0) * page * self.geo.layers / 1e9,
                 "prefill_s": acc["prefill_s"], "quanta": int(self.n["quanta"]), "wall_s": self.wall_s}
+        if self.prefill_arrivals is not None:
+            row.update(prefill_write_model=o.prefill_write_model, prefill_transfer_gb_s=o.prefill_transfer_gb_s,
+                       prefill_decode_pages=acc["prefill_decode_pages"],
+                       m5_arrival_extra_ms=acc["m5_s"] / steps * 1e3 if steps else None,
+                       m5_average_extra_ms=acc["m5_average_s"] / steps * 1e3 if steps else None,
+                       max_step_extra_average_ms=self.prefill_arrivals.max_control / 1e6)
         return row
 
     def segment_rows(self):

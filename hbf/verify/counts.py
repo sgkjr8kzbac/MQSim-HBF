@@ -3,7 +3,7 @@ from collections import Counter
 import math
 
 from ..device.address import device_lpa
-from .geometry import DAY, sci
+from ..lifetime.geometry import DAY, sci
 
 
 def _phys_block(cfg, lpa):

@@ -18,7 +18,7 @@ from hbf.ext.system.gpu import load_gpu
 from hbf.frontend.kv.formats import parse_format
 from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout
 from hbf.frontend.kv.tensors import Shape
-from hbf.frontend.timeline import build_timeline
+from hbf.verify.timeline import build_timeline
 from hbf.frontend.trace.requests import Workload, load_requests, scripted, workload_from_requests
 from hbf.lifetime.clock import ConstantClock
 from hbf.lifetime.geometry import GIB, Device, Geometry, geometry_for
@@ -35,14 +35,20 @@ LIFETIME_METRICS = (
 )
 
 
-def lifetime_row(item, case, geo, workload, clock, capacity_gib, hours, **options):
+def lifetime_row(item, case, geo, workload, clock, capacity_gib, hours, *, normalize=False, **options):
     device = Device(topology="ocp", capacity_gib=capacity_gib, pages_per_block=256)
     opts = SimOptions(**({"x": 1e9, "hours": hours, "warmup_h": 0.0} | options))
     sim = simulate(geo, clock, workload, device, opts)
-    return {
+    result = sim.result
+    row = {
         "item": item, "case": case, "stacks": opts.stacks, "capacity_gib_per_stack": capacity_gib,
         "horizon_s": hours * 3600.0, "final_resident_gib": float(sim.live.sum()) * device.page_bytes / GIB,
-    } | {key: sim.result[key] for key in LIFETIME_METRICS}
+    } | {key: result[key] for key in LIFETIME_METRICS}
+    if normalize:
+        row.update(output_tokens=round(result["tokens_per_s"] * result["measured_h"] * 3600),
+                   compaction_kib_per_output_token=result["compaction_gb_s"] * 1e9 / 1024 / result["tokens_per_s"],
+                   pe_per_million_output_tokens=result["pe_per_mtok"])
+    return row
 
 
 def placement_and_reclaim(geo):
@@ -56,11 +62,11 @@ def placement_and_reclaim(geo):
                                stacks=4, stack_policy=placement, policy=policy, x=1e5)
 
     workload = scripted([
-        {"arrival": i * 0.12, "input": 4096, "output": 2000 if i % 5 == 0 else 16}
-        for i in range(150)
-    ], max_batch=32, script_loop_s=18.2)
+        {"arrival": i * 0.3, "input": 4096, "output": 1200 if i % 5 == 0 else 16}
+        for i in range(100)
+    ], max_batch=32)
     for bucket in ("none", "output_len", "start_time"):
-        yield lifetime_row("R12.2", bucket, geo, workload, clock_10ms, 8, 0.05,
+        yield lifetime_row("R12.2", bucket, geo, workload, clock_10ms, 8, 46 / 3600, normalize=True,
                            quantum_s=0.1, lifetime_bucket=bucket, lifetime_bucket_bounds=(64, 512),
                            lifetime_bucket_count=4, lifetime_bucket_window_s=1.0)
 
@@ -70,12 +76,14 @@ def placement_and_reclaim(geo):
                            low_watermark=4, admission_cap=cap)
 
     workload = scripted([
-        {"arrival": i * 0.25, "input": 1024, "output": 32, "prefix": i % 16, "prefix_tokens": 8192}
-        for i in range(64)
-    ], prefix_groups=16, prefix_tokens=8192, retain_s=600.0, max_batch=16, script_loop_s=16.5)
-    yield lifetime_row("R12.3", "legacy_watermark", geo, workload, clock_10ms, 20, 0.03, separate_prefix=True)
-    yield lifetime_row("R12.3", "evict80_compact95", geo, workload, clock_10ms, 20, 0.03, separate_prefix=True,
-                       evict_watermark=0.8, compact_watermark=0.95)
+        {"arrival": i * 0.25, "input": 2048 + 512 * (i % 3), "output": 450 if i % 5 == 0 else 24,
+         "prefix": i % 8, "prefix_tokens": 4096}
+        for i in range(160)
+    ], prefix_groups=8, prefix_tokens=4096, retain_s=40.0, max_batch=32)
+    yield lifetime_row("R12.3", "legacy_watermark", geo, workload, clock_10ms, 8, 50 / 3600,
+                       normalize=True, quantum_s=0.1)
+    yield lifetime_row("R12.3", "evict75_compact90", geo, workload, clock_10ms, 8, 50 / 3600,
+                       normalize=True, quantum_s=0.1, evict_watermark=0.75, compact_watermark=0.90)
 
 
 def prefix_controls(model, geo, mooncake):

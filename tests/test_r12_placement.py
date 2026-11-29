@@ -5,7 +5,7 @@ import pytest
 
 from hbf.device.config import load
 from hbf.frontend.kv.formats import parse_format
-from hbf.frontend.timeline import build_timeline
+from hbf.verify.timeline import build_timeline
 from hbf.frontend.trace.requests import Workload, scripted
 from hbf.lifetime.clock import ConstantClock
 from hbf.lifetime.geometry import Device, Geometry, geometry_for
@@ -419,3 +419,121 @@ def test_r12_5_transfers_share_link_and_stop_at_trace_horizon(prefill_geometry):
     m5 = interference_arrival_process(stats["prefill_events"], stats["duration_s"], 0.1,
                                       load_step, "gaps", 100_000, 1_000_000, dies=1, banks_per_die=4)
     assert m5["prefill_programs_total"] == pytest.approx(stats["programs_by_cause"]["prefill"])
+
+
+@pytest.mark.parametrize("prefix_mode", ("group", "block"))
+@pytest.mark.parametrize("prefix_reads,reads_at_source", (("per_request", 4), ("coalesced", 1)))
+def test_global_prefix_reads_use_source_stack_and_shared_link(prefix_mode, prefix_reads, reads_at_source):
+    from hbf.ext.system.clock import Clock
+    from hbf.ext.system.gpu import load_gpu
+    from hbf.lifetime.clock import ReadTimeClock
+    from hbf.lifetime.sim import Simulator
+
+    model = load_model("llama-3.1-8b")
+    geo, _ = geometry_for(model, "bf16")
+    device = Device(topology="ocp", capacity_gib=16)
+    workload = scripted([
+        {"arrival": 0, "input": 512, "output": 2, "prefix": 0, "prefix_tokens": 4096}
+        for _ in range(4)
+    ], prefix_groups=1, prefix_tokens=4096)
+    options = SimOptions(stacks=4, stack_policy="per_request", prefix_scope="global",
+                         prefix_mode=prefix_mode, prefix_reads=prefix_reads)
+    core_clock = ReadTimeClock(geo, model.layers, stacks=4)
+    sim = Simulator(geo, core_clock, workload, device, options)
+    sim._admit_pending()
+    slots = np.flatnonzero(sim.sl_on)
+    assert sorted(sim.sl_part[slots]) == [0, 1, 2, 3]
+    placement = sim._global_prefix_placement(slots)
+    private, prefix = geo.per_request_row_pages(np.array([512, 4096]))
+    expected_loads = np.array([private + reads_at_source * prefix, private, private, private])
+    assert placement.stack_pages(4)[0] == pytest.approx(expected_loads)
+    assert placement.remote_pages[0] == pytest.approx(3 * prefix)
+    rounds = math.ceil(expected_loads[0] / device.banks)
+    assert sim._clock_step().rounds == rounds
+
+    cap = 1.0  # GB/s makes the shared-link floor dominate the rounds model.
+    for clock in (ReadTimeClock(geo, model.layers, stacks=4, shared_link_gb_s=cap),
+                  Clock(model, load_gpu("b200"), geo, stacks=4, shared_link_gb_s=cap)):
+        sim.clock = clock
+        step = sim._clock_step()
+        assert step.rounds == rounds
+        assert step.h_ns == pytest.approx((expected_loads.sum() + 3 * prefix) * geo.page_bytes / cap)
+
+
+@pytest.mark.parametrize(("mode", "rate"), [
+    ("colocated", {"prefill_rate": 409_600}),
+    ("disaggregated", {"prefill_transfer_gb_s": 0.2097152}),
+])
+def test_lifetime_arrival_prefill_only_charges_pages_in_decode_windows(mode, rate):
+    geo = Geometry(1, 1, parse_format("bf16", 128).tensors)
+    device = Device(banks=16, pages_per_block=32, capacity_gib=0.0625)
+    clock = ConstantClock(1e6, layers=1, idle_share=0.1)
+    workload = scripted([
+        {"arrival": 0, "input": 32, "output": 180},
+        {"arrival": 0.03, "input": 4096, "output": 8},
+        {"arrival": 0.075, "input": 4096, "output": 8},
+    ], max_batch=4)
+    sim = simulate(geo, clock, workload, device, SimOptions(
+        prefill=mode, prefill_write_model="arrival", hours=0.0001, warmup_h=0, quantum_s=0.05, **rate,
+    ))
+    result = sim.result
+    assert result["completed"] == 3
+    prefill = geo.stored_pages(np.array([32, 4096]))
+    assert result["prefill_decode_pages"] == pytest.approx(2 * prefill[1])
+    assert result["prefill_decode_pages"] < prefill[0] + 2 * prefill[1]
+    assert result["m5_arrival_extra_ms"] > 2 * result["m5_average_extra_ms"]
+    assert result["max_step_extra_ms"] > result["max_step_extra_average_ms"]
+    assert sim.prefill_arrivals.ready_s[0] == pytest.approx(32 / 409_600)
+
+
+def test_lifetime_cli_accepts_timed_prefill_and_rejects_missing_link():
+    from hbf.lifetime.cli import build_parser
+
+    parsed = build_parser().parse_args([
+        "--prefill-write-model", "arrival", "--prefill-transfer-gb-s", "0.25", "--prefill-rate", "409600",
+    ])
+    assert (parsed.prefill_write_model, parsed.prefill_transfer_gb_s, parsed.prefill_rate) == (
+        "arrival", .25, 409_600)
+    with pytest.raises(ValueError, match="prefill_transfer_gb_s"):
+        SimOptions(prefill_write_model="arrival")
+
+
+def test_verification_timeline_uses_bucketed_frontiers_and_requires_one_stack(prefill_geometry):
+    from dataclasses import replace
+
+    cfg, geo = prefill_geometry
+    workload = scripted([
+        {"arrival": 0, "input": 64, "output": 2},
+        {"arrival": 0, "input": 64, "output": 16},
+    ], max_batch=2)
+    for bucket, expected in (("none", 1), ("output_len", 2)):
+        trace, _ = build_timeline(cfg, geo, workload, steps=2, step_s=.01,
+                                  lifetime_bucket=bucket, lifetime_bucket_bounds=(4,))
+        segment_size = cfg.units * cfg.pages_per_block
+        segments = {int(page) // segment_size for chunk in trace.chunks
+                    for page in chunk.lpa[(chunk.op == "W") & (chunk.cls == "prefill")]}
+        assert len(segments) == expected
+
+    with pytest.raises(ValueError, match="one stack only"):
+        build_timeline(replace(cfg, stacks=2), geo, workload, steps=2, step_s=.01)
+
+
+def test_r12_options_reach_cli_from_structured_config():
+    from hbf.cli import batch_spec, build_run_parser
+    from hbf.lifetime.cli import build_parser, configure
+    from hbf.run import config_to_lifetime_argv, config_to_run_argv
+
+    run_config = {"placement": {"alloc": "packed", "prefix_scope": "global", "frontiers": "output_len",
+                                "lifetime_bucket_bounds": [32, 128]}}
+    batch, _ = batch_spec(build_run_parser().parse_args(config_to_run_argv(run_config)), 1)
+    assert (batch.prefix_scope, batch.frontiers, batch.lifetime_bucket_bounds) == ("global", "output_len", (32, 128))
+
+    lifetime = {"lifetime": {"hours": 2, "prefix_scope": "global", "prefill_write_model": "arrival",
+                             "prefill_transfer_gb_s": .125, "lifetime_bucket": "output_len",
+                             "lifetime_bucket_bounds": [32, 128], "evict_watermark": .75,
+                             "compact_watermark": .90, "admission_cap": True}}
+    parsed = configure(build_parser().parse_args(config_to_lifetime_argv(lifetime)))
+    assert (parsed["prefix_scope"], parsed["prefill_write_model"], parsed["prefill_transfer_gb_s"]) == (
+        "global", "arrival", .125)
+    assert (parsed["lifetime_bucket"], parsed["lifetime_bucket_bounds"]) == ("output_len", (32, 128))
+    assert (parsed["evict_watermark"], parsed["compact_watermark"], parsed["admission_cap"]) == (.75, .90, True)

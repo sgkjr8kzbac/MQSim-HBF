@@ -278,21 +278,11 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
             "busy_ns": k * t_prog + m * t_bers, "idle_ns": float(gaps.sum()), "overflow_ns": overflow}
 
 
-def interference_arrival_process(prefill_events, duration_s, step_s, step_inputs, mode, t_prog, t_bers,
-                                 suspend_ns=None, dies=64, banks_per_die=16, block_unit="die",
-                                 *, bg_programs_per_step=0.0, erases_per_step=0.0):
-    """Evaluate exact step-by-step arrival-process M5 interference vs steady-state average control.
-
-    ``prefill_events`` is an iterable of ``(start_s, end_s, pages)`` intervals (as emitted by
-    ``timeline.build_timeline(..., prefill_mode='colocated'|'disaggregated')``). Pages of each
-    interval are distributed uniformly across the steps overlapping ``[start_s, end_s)`` and
-    clipped to the observation window. The average-rate control uses the same observed pages.
-    """
+def prefill_step_pages(prefill_events, duration_s, step_s, *, steps=None):
+    """Clip the interval stream to the observation window and accumulate pages in decode steps."""
     if not (math.isfinite(duration_s) and math.isfinite(step_s) and duration_s > 0 and step_s > 0):
         raise ValueError("duration_s and step_s must be finite and positive")
-    if not all(math.isfinite(value) and value >= 0 for value in (bg_programs_per_step, erases_per_step)):
-        raise ValueError("background programs and erases must be finite and non-negative")
-    n_steps = max(1, math.ceil(math.nextafter(duration_s / step_s, -math.inf)))
+    n_steps = steps if steps is not None else max(1, math.ceil(math.nextafter(duration_s / step_s, -math.inf)))
     prefill_per_step = np.zeros(n_steps)
     for start_s, end_s, pages in prefill_events:
         if not all(math.isfinite(value) for value in (start_s, end_s, pages)) or end_s < start_s or pages < 0:
@@ -312,35 +302,56 @@ def interference_arrival_process(prefill_events, duration_s, step_s, step_inputs
             b = min(end, (i + 1) * step_s)
             if b > a:
                 prefill_per_step[i] += pages * ((b - a) / (end_s - start_s))
+    return prefill_per_step
+
+
+# Columns used by the lifetime and page-level summaries. The first three are expected delays.
+STEP_DELAY_KEYS = (
+    "extra_step_ns", "extra_step_die_ns", "extra_step_bank_ns",
+    "max_step_extra_ns", "max_step_extra_die_ns", "max_step_extra_bank_ns",
+)
+
+
+def interference_step_series(programs, step_inputs, mode, t_prog, t_bers, suspend_ns=None,
+                             dies=64, banks_per_die=16, block_unit="die"):
+    """Return per-step M5 delays and the equivalent constant-rate control."""
+    unique, inverse = np.unique(programs, return_inverse=True)
+    args = (mode, t_prog, t_bers, suspend_ns, dies, banks_per_die, block_unit)
+    rows = [interference(dict(step_inputs, programs=pages), *args) for pages in unique]
+    values = np.array([[row[key] for key in STEP_DELAY_KEYS] for row in rows])
+    average = interference(dict(step_inputs, programs=float(np.mean(programs))), *args)
+    return values[inverse, :], average
+
+
+def interference_arrival_process(prefill_events, duration_s, step_s, step_inputs, mode, t_prog, t_bers,
+                                 suspend_ns=None, dies=64, banks_per_die=16, block_unit="die",
+                                 *, bg_programs_per_step=0.0, erases_per_step=0.0):
+    """Evaluate timed prefill writes against a control with the same observed page count.
+
+    The event bounds are half-open intervals (start, end, pages) from the page-level timeline.
+    """
+    if not all(math.isfinite(value) and value >= 0 for value in (bg_programs_per_step, erases_per_step)):
+        raise ValueError("background programs and erases must be finite and non-negative")
+    prefill_per_step = prefill_step_pages(prefill_events, duration_s, step_s)
     per_step = prefill_per_step + bg_programs_per_step
     load = {"step_ns": step_s * 1e9} | dict(step_inputs) | {"erases": erases_per_step}
-    extras, extras_die, extras_bank = [], [], []
-    max_ex = max_die = max_bank = 0.0
-    for p_step in per_step.tolist():
-        inp = load | {"programs": p_step}
-        r = interference(inp, mode, t_prog, t_bers, suspend_ns, dies, banks_per_die, block_unit)
-        extras.append(r["extra_step_ns"])
-        extras_die.append(r["extra_step_die_ns"])
-        extras_bank.append(r["extra_step_bank_ns"])
-        max_ex = max(max_ex, r["max_step_extra_ns"])
-        max_die = max(max_die, r["max_step_extra_die_ns"])
-        max_bank = max(max_bank, r["max_step_extra_bank_ns"])
-    avg_inp = load | {"programs": float(per_step.mean())}
-    avg_res = interference(avg_inp, mode, t_prog, t_bers, suspend_ns, dies, banks_per_die, block_unit)
+    values, average = interference_step_series(per_step, load, mode, t_prog, t_bers, suspend_ns,
+                                               dies, banks_per_die, block_unit)
+    extra = values[:, 0]
     return {
-        "steps": n_steps,
-        "extra_step_ns": float(np.mean(extras)),
-        "p90_step_extra_ns": float(np.percentile(extras, 90)),
-        "p99_step_extra_ns": float(np.percentile(extras, 99)),
-        "max_step_extra_ns": max_ex,
-        "extra_step_die_ns": float(np.mean(extras_die)),
-        "max_step_extra_die_ns": max_die,
-        "extra_step_bank_ns": float(np.mean(extras_bank)),
-        "max_step_extra_bank_ns": max_bank,
-        "average_extra_step_ns": avg_res["extra_step_ns"],
-        "average_extra_step_die_ns": avg_res["extra_step_die_ns"],
-        "average_extra_step_bank_ns": avg_res["extra_step_bank_ns"],
-        "active_step_frac": float(np.count_nonzero(prefill_per_step > 1e-12)) / n_steps,
+        "steps": len(values),
+        "extra_step_ns": float(extra.mean()),
+        "p90_step_extra_ns": float(np.percentile(extra, 90)),
+        "p99_step_extra_ns": float(np.percentile(extra, 99)),
+        "max_step_extra_ns": float(values[:, 3].max()),
+        "extra_step_die_ns": float(values[:, 1].mean()),
+        "max_step_extra_die_ns": float(values[:, 4].max()),
+        "extra_step_bank_ns": float(values[:, 2].mean()),
+        "max_step_extra_bank_ns": float(values[:, 5].max()),
+        "average_extra_step_ns": average["extra_step_ns"],
+        "average_extra_step_die_ns": average["extra_step_die_ns"],
+        "average_extra_step_bank_ns": average["extra_step_bank_ns"],
+        "active_step_frac": float(np.count_nonzero(prefill_per_step > 1e-12)) / len(values),
         "prefill_programs_total": float(prefill_per_step.sum()),
         "mean_programs_per_step": float(per_step.mean()),
         "peak_programs_per_step": float(per_step.max()),

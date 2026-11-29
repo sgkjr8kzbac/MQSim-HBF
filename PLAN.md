@@ -101,7 +101,7 @@
 | `place`、`device_lpa`、`block_page`、`block_ids` | `hbf/device/address.py` | §4.6 与 CWDP 静态物理地址映射唯一实现 |
 | `read_requests_csv`、`import_mooncake_jsonl`、`workload_from_requests` | `hbf/frontend/trace/requests.py` | 统一请求级轨迹与 Mooncake 导入，构建 `Workload`/`Stream` |
 | `iter_trace`、`write_trace`、`read_trace`、`validate` | `hbf/frontend/addrtrace.py` | 前后端唯一接口（`addr.npz`/`layers.npz`/`addr.json`）及规范校验 |
-| `build_timeline`、`insert_refreshes` | `hbf/frontend/timeline.py`、`refresh.py` | 请求流按时间展开为 LPA 级读写/释放/刷新地址轨迹 |
+| `build_timeline`、`insert_refreshes` | `hbf/verify/timeline.py`、`refresh.py` | 请求流按时间展开为 LPA 级读写/释放/刷新地址轨迹 |
 | `simulate`、`batches_from_trace`、`block_counts` | `hbf/backends/mqsim/` | MQSim 后端执行、地址轨迹转批与 `T-HBFW4` 每块计数解析 |
 | `analyze_trace`、`estimate_ns` | `hbf/backends/rounds/` | 轮数与机制分析、读时间估算与主机协议约束 |
 | `build`、`convert_trace`、`simulate_trace`、`HbfSimSession` | `hbf/backends/hbfsim/` | HBFSim 第二独立后端构建、地址转换与 `raw-physical` 执行 |
