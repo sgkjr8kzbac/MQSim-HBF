@@ -171,5 +171,6 @@
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。
 - **到 G9 为止（`8a63e9a`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
+- **最终提交（`3a5a3e6`，含全部代码改动）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。
 - **B11：** 21 组运行（含 `--read-burst` 等协议参数）、6 组 TPOT 时钟运行逐字节相同。
 - **不涉及 MQSim 的 13 个测试文件**（system、sweep、batch、kvspec、selection、formats、imports、core_without_ext、packaging、engine、endurance、timing、interference）：387 passed。
