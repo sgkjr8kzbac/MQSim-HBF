@@ -93,7 +93,7 @@ class _StorageMixin:
                   ("e_ttl", float, math.inf), ("e_kind", np.int8, 0), ("e_part", np.int64, 0),
                   ("e_dseg", np.int64, -1), ("e_tokens", float, 0), ("e_steps", float, 0),
                   ("e_stored", np.int64, 0), ("e_bucket", np.int64, 0),
-                  ("e_epoch", np.int64, -1))  # e_stored: context position up to which the entry is on HBF
+                  ("e_epoch", np.int64, -1), ("e_last_used", float, 0.0))  # e_stored: context position up to which the entry is on HBF
         old = self.e_cap
         for name, kind, fill in fields:
             grown = np.full(new, fill, dtype=kind)
@@ -110,7 +110,7 @@ class _StorageMixin:
         self.e_pages[e] = self.e_readers[e] = self.e_steps[e] = 0.0
         self.e_state[e], self.e_ttl[e], self.e_kind[e] = ACTIVE, math.inf, kind
         self.e_part[e], self.e_dseg[e], self.e_tokens[e], self.e_stored[e] = part, -1, tokens, 0
-        self.e_bucket[e], self.e_epoch[e] = int(bucket), int(epoch)
+        self.e_bucket[e], self.e_epoch[e], self.e_last_used[e] = int(bucket), int(epoch), self.t
         self.e_rows[e], self.e_owned[e] = {}, []
         return e
 
@@ -311,6 +311,9 @@ class _StorageMixin:
             self.fill[s] += k
             self.live[s] += k
             self.part_live[self.part_of[s]] += k
+            tot_live = float(self.part_live.sum())
+            if tot_live > self.peak_live_pages:
+                self.peak_live_pages = tot_live
             self.e_pages[e] += k
             self._row(e, s, k)
             self._program(cause, k)
@@ -544,15 +547,37 @@ class _StorageMixin:
         reserve = self.low_wm - 1
         if self.n_buckets > 1 and self.opt.policy != "dedicated":
             out_b = self._outstanding_by_bucket(part)
+            out_total = sum(out_b)
             need_fn = lambda: self._segs_needed(
                 part, need, prefix_need, bucket=bucket,
                 outstanding_by_bucket=out_b, req_epoch=req_epoch, pre_bucket=pre_bucket,
             )
         else:
-            want = need + self._outstanding(part)
+            out_total = self._outstanding(part)
+            want = need + out_total
             need_fn = lambda: self._segs_needed(part, want, prefix_need, bucket=bucket)
+        if self.opt.admission_cap:
+            usable_pages = max(0, self.part_segs - self.low_wm) * self.P
+            add_pages = need + prefix_need + out_total
+            if self.part_live[part] + add_pages > usable_pages + EPS:
+                self._evict_idle(part, target_live=max(0.0, usable_pages - add_pages))
+                if self.part_live[part] + add_pages > usable_pages + EPS:
+                    return False
+            if self.free_count[part] >= need_fn() + reserve:
+                return True
+            if self.evict_free_wm is not None:
+                self._evict_idle(part, target_free=need_fn() + reserve)
+                if self.free_count[part] >= need_fn() + reserve:
+                    return True
+            self._reclaim(part, force=True, target=lambda: self.free_count[part] >= need_fn() + reserve)
+            return (self.free_count[part] >= need_fn() + reserve
+                    and self.part_live[part] + add_pages <= usable_pages + EPS)
         if self.free_count[part] >= need_fn() + reserve:
             return True
+        if self.evict_free_wm is not None:
+            self._evict_idle(part, target_free=need_fn() + reserve)
+            if self.free_count[part] >= need_fn() + reserve:
+                return True
         self._reclaim(part, force=True, target=lambda: self.free_count[part] >= need_fn() + reserve)
         return self.free_count[part] >= need_fn()
 

@@ -136,3 +136,60 @@ def test_r12_2_snapshot_lifetime_frontiers_separate_segments():
         segs_long = set(segment_ids(cfg, "none", lay.snapshot.table[1][lay.snapshot.table[1] >= 0]).tolist())
         assert segs_short.isdisjoint(segs_long)
 
+
+# ---- R12.3: admission cap and split evict / compact watermarks -------------------------------
+
+def test_r12_3_admission_cap_preserves_reserve_under_tight_capacity():
+    """R12.3: admission_cap=True caps resident KV to (capacity - low_wm) and prevents forced reclaim eating reserve."""
+    model = load_model("llama-3.1-8b")
+    geo, _ = geometry_for(model, "bf16")
+    # 16 segments of 1 GiB each; with low_wm=4, usable cap is 12 GiB (12 segments).
+    dev = Device(topology="ocp", capacity_gib=16.0, pages_per_block=256)
+    clock = ConstantClock(20e6, layers=model.layers)
+    # High arrival rate of 8K-prompt requests (~1 GiB each) so memory saturates.
+    w = Workload(input="fixed:8192", output="fixed:128", concurrency=20, arrival="closed")
+
+    sim_old = simulate(geo, clock, w, dev, SimOptions(
+        policy="packed", x=1e9, hours=0.02, warmup_h=0.0, low_watermark=4, admission_cap=False,
+    ))
+    sim_cap = simulate(geo, clock, w, dev, SimOptions(
+        policy="packed", x=1e9, hours=0.02, warmup_h=0.0, low_watermark=4, admission_cap=True,
+    ))
+    assert sim_old.result["completed"] > 0 and sim_cap.result["completed"] > 0
+    # Old behavior eats into the 4-segment reserve (resident > 12 GiB, free_min < 3).
+    assert sim_old.result["peak_resident_gib"] > 12.1
+    assert sim_old.result["free_segments_min"] < 3
+    # With admission_cap=True, peak resident stays <= 12 GiB and reserve segments remain protected.
+    assert sim_cap.result["peak_resident_gib"] <= 12.0 + 1e-3
+    assert sim_cap.result["free_segments_min"] >= 3
+    assert sim_cap.result["stalls"] > 0
+
+
+def test_r12_3_split_evict_and_compact_watermarks():
+    """R12.3: evict_watermark evicts idle prefixes before compact_watermark triggers live-page compaction."""
+    model = load_model("llama-3.1-8b")
+    geo, _ = geometry_for(model, "bf16")
+    dev = Device(topology="ocp", capacity_gib=20.0, pages_per_block=256)
+    clock = ConstantClock(10e6, layers=model.layers)
+    # 16 distinct 8K prefixes (~1 GiB each) retained 600 s with separate_prefix=True -> fills idle prefix segments.
+    items = [
+        {"arrival": i * 0.25, "input": 1024, "output": 32, "prefix": i % 16, "prefix_tokens": 8192}
+        for i in range(64)
+    ]
+    w = scripted(items, prefix_groups=16, prefix_tokens=8192, retain_s=600.0, max_batch=16, script_loop_s=16.5)
+
+    sim_split = simulate(geo, clock, w, dev, SimOptions(
+        policy="packed", x=1e9, hours=0.03, warmup_h=0.0, separate_prefix=True,
+        evict_watermark=0.80, compact_watermark=0.95,
+    ))
+    assert sim_split.result["completed"] > 30
+    # Idle prefix eviction at 80% keeps capacity clean without needing compaction at 95%.
+    assert sim_split.result["evicted_gb"] > 0
+    assert sim_split.result["compaction_events"] == 0
+
+    with pytest.raises(ValueError, match="evict_watermark"):
+        SimOptions(evict_watermark=0.95, compact_watermark=0.90)
+    with pytest.raises(ValueError, match="evict_watermark"):
+        SimOptions(evict_watermark=1.0)
+
+

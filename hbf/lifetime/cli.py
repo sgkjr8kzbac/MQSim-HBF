@@ -191,6 +191,12 @@ def build_parser():
                      help="vllm_pool: freed block-id reuse order (fifo default, or lifo)")
     sim.add_argument("--low-watermark", type=int,
                      help="free segments per partition kept by reclaim (default 2 + one maximal request)")
+    sim.add_argument("--admission-cap", action="store_true",
+                     help="queue admissions exceeding (capacity - low_watermark reserve); forced reclaim preserves reserve")
+    sim.add_argument("--evict-watermark", type=float,
+                     help="occupancy fraction in (0, 1) to start evicting idle entries without compaction (e.g. 0.90)")
+    sim.add_argument("--compact-watermark", type=float,
+                     help="occupancy fraction in (0, 1) to start active-page compaction (e.g. 0.95)")
     sim.add_argument("--report-s", type=float, default=60.0, help="timeseries interval, simulated s (default 60)")
     sim.add_argument("--quantum-s", type=float, default=1.0, help="longest quantum in seconds (default 1)")
     sim.add_argument("--rd-slack", type=float, default=.01,
@@ -343,7 +349,11 @@ def configure(args):
             "lifetime_bucket_bounds": tuple(_list(args.lifetime_bucket_bounds, int, "lifetime-bucket-bounds")),
             "block_tokens": args.block_tokens,
             "free_order": args.free_order, "vllm_reuse": args.vllm_reuse,
-            "low_watermark": args.low_watermark, "report_s": args.report_s, "quantum_s": args.quantum_s,
+            "low_watermark": args.low_watermark,
+            "admission_cap": args.admission_cap,
+            "evict_watermark": args.evict_watermark,
+            "compact_watermark": args.compact_watermark,
+            "report_s": args.report_s, "quantum_s": args.quantum_s,
             "rd_slack": args.rd_slack, "slots": args.slots, "align": args.align, "stagger": not args.no_stagger}
 
 
@@ -492,7 +502,11 @@ def _simulation_run(directory, config):
                 lifetime_bucket_bounds=tuple(config.get("lifetime_bucket_bounds", (64, 256, 1024))),
                 block_tokens=config.get("block_tokens"), free_order=config.get("free_order", "fresh"),
                 vllm_reuse=config.get("vllm_reuse", "fifo"),
-                low_watermark=config["low_watermark"], align=config["align"],
+                low_watermark=config["low_watermark"],
+                admission_cap=config.get("admission_cap", False),
+                evict_watermark=config.get("evict_watermark"),
+                compact_watermark=config.get("compact_watermark"),
+                align=config["align"],
                 slots=config["slots"], stagger=config["stagger"], stacks=config["stacks"],
                 stack_policy=stack_policy, stack_assign=config.get("stack_assign", "least_loaded"),
                 stack_hash_key=config.get("stack_hash_key", "session"),

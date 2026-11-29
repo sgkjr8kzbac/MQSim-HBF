@@ -62,7 +62,7 @@ class _OpsMixin:
                 self.prefix_entry[pre_key], self.e_key[pre] = pre, ("prefix", pre_key)
                 self._write(pre, self.pages(pre_tokens), "prefill", align=True)
                 self._vllm_write(pre, 0, pre_tokens)
-            self.e_state[pre], self.e_ttl[pre] = ACTIVE, math.inf
+            self.e_state[pre], self.e_ttl[pre], self.e_last_used[pre] = ACTIVE, math.inf, self.t
             self.e_readers[pre] += 1
         if sess >= 0:
             e = sess
@@ -131,7 +131,7 @@ class _OpsMixin:
         self.stream.call_done(req, self.t)
 
     def _idle(self, e, ttl):
-        self.e_state[e], self.e_readers[e], self.e_ttl[e] = IDLE, 0.0, ttl
+        self.e_state[e], self.e_readers[e], self.e_ttl[e], self.e_last_used[e] = IDLE, 0.0, ttl, self.t
         self.part_ver[self.e_part[e]] += 1
 
     def _kill(self, e, evicted=False):
@@ -425,13 +425,46 @@ class _OpsMixin:
             least = least[np.argsort(oldest[least], kind="stable")]
         return int(least[0])
 
-    def _reclaim(self, part, force=False, target=None, state=None):
-        """Free segments of ``part``: while fewer than the low watermark, or (forced) until ``target`` holds.
+    def _evict_idle(self, part, *, target_free=None, target_occ=None, target_live=None):
+        """Logically evict oldest (LRU) idle entries in ``part`` without copying active pages.
+        Returns True if any idle entry was evicted."""
+        idle_mask = self.e_state == IDLE
+        if not idle_mask.any():
+            return False
+        if self.striped_stacks:
+            lp = part % self.intra_parts
+            cands = [e for e in np.flatnonzero(idle_mask & ((self.e_part % self.intra_parts) == lp)).tolist()
+                     if e not in self.protected]
+        else:
+            cands = [e for e in np.flatnonzero(idle_mask & (self.e_part == part)).tolist()
+                     if e not in self.protected]
+        if not cands:
+            return False
+        cands.sort(key=lambda e: (float(self.e_last_used[e]), e))
+        evicted = False
+        max_live = (target_occ * self.part_segs * self.P) if target_occ is not None else None
+        for e in cands:
+            done_free = target_free is None or self.free_count[part] >= target_free
+            done_occ = max_live is None or self.part_live[part] <= max_live + EPS
+            done_live = target_live is None or self.part_live[part] <= target_live + EPS
+            if target_occ is not None and target_free is not None:
+                if done_free and done_occ:
+                    break
+            elif done_free and done_occ and done_live:
+                break
+            if self.e_state[e] == IDLE:
+                self._kill(e, evicted=True)
+                evicted = True
+        return evicted
+
+    def _reclaim(self, part, force=False, target=None, state=None, target_free=None):
+        """Free segments of ``part``: while fewer than ``target_free`` (default ``low_wm``), or (forced) until ``target`` holds.
         Returns True if any segment was reclaimed."""
         if self.guard:
             return False
         if not force and not self.protected and self.reclaim_blocked[part] == self.part_ver[part]:
             return False
+        goal = self.low_wm if target_free is None else target_free
         self.guard = True
         changed = False
         try:
@@ -439,7 +472,7 @@ class _OpsMixin:
                 if force:
                     if target is not None and (target() if callable(target) else self._room(part) >= target):
                         break
-                elif self.free_count[part] >= self.low_wm:
+                elif self.free_count[part] >= goal:
                     break
                 victim = self._victim(part, state)
                 if victim < 0:

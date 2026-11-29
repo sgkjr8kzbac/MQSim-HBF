@@ -51,6 +51,9 @@ class SimOptions:
     lifetime_bucket_window_s: float = 10.0  # start_time: admission window per frontier epoch (seconds)
     lifetime_bucket_bounds: tuple = (64, 256, 1024)  # output_len: upper token boundaries between buckets
     low_watermark: int | None = None  # free segments per partition kept by reclaim (default 2 + one request)
+    admission_cap: bool = False  # if True, queue admissions exceeding (capacity - low_wm reserve); forced reclaim never eats reserve
+    evict_watermark: float | None = None  # optional occupancy fraction in (0, 1) to start evicting idle entries (e.g. 0.90)
+    compact_watermark: float | None = None  # optional occupancy fraction in (0, 1) to start active-page compaction (e.g. 0.95)
     align: str = "row"  # packed: a new entry starts on a row
     slots: int | None = None  # running requests at most (layer_major: slots per wave)
     stagger: bool = True
@@ -93,6 +96,13 @@ class SimOptions:
             raise ValueError("retention_s must be >= 0 and rd_slack in [0, 1)")
         if self.low_watermark is not None and self.low_watermark < 1:
             raise ValueError("low_watermark must be at least 1 segment")
+        if self.evict_watermark is not None and not (0.0 < self.evict_watermark < 1.0):
+            raise ValueError("evict_watermark must be in (0, 1)")
+        if self.compact_watermark is not None and not (0.0 < self.compact_watermark < 1.0):
+            raise ValueError("compact_watermark must be in (0, 1)")
+        if (self.evict_watermark is not None and self.compact_watermark is not None
+                and self.evict_watermark > self.compact_watermark):
+            raise ValueError("evict_watermark must be <= compact_watermark")
         if self.slots is not None and self.slots < 1:
             raise ValueError("slots must be positive")
         if self.policy == "layer_major" and self.refresh == "relocate":

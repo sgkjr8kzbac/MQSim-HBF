@@ -176,8 +176,15 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.warm = None
         self.timeseries = []
         max_req_p = self._max_request_pages() / (self.n_stacks if self.striped_stacks else 1)
+        part_segs = S // self.parts
+        self.part_segs = part_segs
         self.low_wm = o.low_watermark or min(2 + math.ceil(max_req_p / self.P - 1e-9),
-                                             max(1, S // self.parts // 2))
+                                             max(1, part_segs // 2))
+        self.evict_free_wm = (max(1, math.ceil((1.0 - o.evict_watermark) * part_segs - 1e-9))
+                              if o.evict_watermark is not None else None)
+        self.compact_free_wm = (max(1, math.ceil((1.0 - o.compact_watermark) * part_segs - 1e-9))
+                                if o.compact_watermark is not None else self.low_wm)
+        self.peak_live_pages = 0.0
         self.wall_s = 0.0
 
     # ---- helpers ---------------------------------------------------------------------------
@@ -367,15 +374,20 @@ class Simulator(_StorageMixin, _OpsMixin):
                 if self.live[s] > EPS:
                     self._refresh(s, "refresh_ret")
         if o.policy != "layer_major":
+            if self.evict_free_wm is not None:
+                for part in range(self.parts):
+                    occ = self.part_live[part] / (self.part_segs * self.P)
+                    if self.free_count[part] < self.evict_free_wm or occ > o.evict_watermark + 1e-12:
+                        self._evict_idle(part, target_free=self.evict_free_wm, target_occ=o.evict_watermark)
             need = [part for part in range(self.parts)
-                    if self.free_count[part] < self.low_wm and self.reclaim_blocked[part] != self.part_ver[part]]
+                    if self.free_count[part] < self.compact_free_wm and self.reclaim_blocked[part] != self.part_ver[part]]
             if need:
                 state = self._victim_state()
                 for part in need:
-                    if self.free_count[part] < self.low_wm:
+                    if self.free_count[part] < self.compact_free_wm:
                         if state is None:
                             state = self._victim_state()
-                        if self._reclaim(part, state=state):
+                        if self._reclaim(part, state=state, target_free=self.compact_free_wm):
                             state = None
 
     def _m5(self, step, steps):
@@ -451,6 +463,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         pages = float(self.sl_staged[on].sum()) + len(on) * self.geo.partial_pages()
         held = float(self.sl_gen[on].sum()) * self.geo.hbf_token_bytes if self.hbm_out else 0.0
         self.staging_peak = max(self.staging_peak, pages * self.dev.page_bytes + held)
+        self.peak_live_pages = max(self.peak_live_pages, float(self.live.sum()))
 
     def run(self):
         """Simulate ``hours``; returns the summary row (rates over the time after the warm-up)."""
@@ -627,7 +640,9 @@ class Simulator(_StorageMixin, _OpsMixin):
                 "refresh_events_rd": int(n["refresh_rd"]), "refresh_events_ret": int(n["refresh_ret"]),
                 "compaction_events": int(n["compaction"]), "waves": int(n["waves"]),
                 "segment_erases": int((self.seg_erases - w0["seg_erases"]).sum()),
-                "free_segments_min": self.free_min, "evicted_gb": n["evicted_pages"] * page / 1e9,
+                "free_segments_min": self.free_min,
+                "peak_resident_gib": self.peak_live_pages * page / GIB,
+                "evicted_gb": n["evicted_pages"] * page / 1e9,
                 "recompute_tokens": n["recompute_tokens"], "stalls": int(n["stalls"]),
                 "stranded_frac": acc["stranded_s"] / span if self.vllm is not None else 0.0,
                 "violations_skip": int(vllm.get("skip", 0)),
