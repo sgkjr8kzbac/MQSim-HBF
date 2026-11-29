@@ -35,14 +35,20 @@ LIFETIME_METRICS = (
 )
 
 
-def lifetime_row(item, case, geo, workload, clock, capacity_gib, hours, **options):
+def lifetime_row(item, case, geo, workload, clock, capacity_gib, hours, *, normalize=False, **options):
     device = Device(topology="ocp", capacity_gib=capacity_gib, pages_per_block=256)
     opts = SimOptions(**({"x": 1e9, "hours": hours, "warmup_h": 0.0} | options))
     sim = simulate(geo, clock, workload, device, opts)
-    return {
+    result = sim.result
+    row = {
         "item": item, "case": case, "stacks": opts.stacks, "capacity_gib_per_stack": capacity_gib,
         "horizon_s": hours * 3600.0, "final_resident_gib": float(sim.live.sum()) * device.page_bytes / GIB,
-    } | {key: sim.result[key] for key in LIFETIME_METRICS}
+    } | {key: result[key] for key in LIFETIME_METRICS}
+    if normalize:
+        row.update(output_tokens=round(result["tokens_per_s"] * result["measured_h"] * 3600),
+                   compaction_kib_per_output_token=result["compaction_gb_s"] * 1e9 / 1024 / result["tokens_per_s"],
+                   pe_per_million_output_tokens=result["pe_per_mtok"])
+    return row
 
 
 def placement_and_reclaim(geo):
@@ -56,11 +62,11 @@ def placement_and_reclaim(geo):
                                stacks=4, stack_policy=placement, policy=policy, x=1e5)
 
     workload = scripted([
-        {"arrival": i * 0.12, "input": 4096, "output": 2000 if i % 5 == 0 else 16}
-        for i in range(150)
-    ], max_batch=32, script_loop_s=18.2)
+        {"arrival": i * 0.3, "input": 4096, "output": 1200 if i % 5 == 0 else 16}
+        for i in range(100)
+    ], max_batch=32)
     for bucket in ("none", "output_len", "start_time"):
-        yield lifetime_row("R12.2", bucket, geo, workload, clock_10ms, 8, 0.05,
+        yield lifetime_row("R12.2", bucket, geo, workload, clock_10ms, 8, 46 / 3600, normalize=True,
                            quantum_s=0.1, lifetime_bucket=bucket, lifetime_bucket_bounds=(64, 512),
                            lifetime_bucket_count=4, lifetime_bucket_window_s=1.0)
 
