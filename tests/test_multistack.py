@@ -222,6 +222,53 @@ def test_frontend_placement_striped_vs_per_request():
     assert stacks_h[0] == stacks_h[2]
 
 
+@pytest.mark.parametrize("partition", ("channel", "die"))
+@pytest.mark.parametrize("allocation", ("packed", "dedicated"))
+def test_frontend_placement_multistack_partition_channel_and_die(partition, allocation):
+    """R11 review fix 2a: channel/die partitions distribute across stacks for striped and per_request."""
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, check_write_order
+    from hbf.frontend.kv.tensors import Shape
+
+    cfg = load("ocp", stacks=4, stack_interleave="page", blocks_per_plane=16)
+    shape = Shape(2, 4, 128, 2048)
+    reqs = tuple(BatchRequest(2048, 0) for _ in range(4))
+
+    # 1. striped: each request spans ~1/4 on every stack, on the same intra-stack channel/die partition.
+    spec_s = BatchSpec(reqs, allocation=allocation, partition=partition, stack_policy="striped")
+    lay_s = PageTableLayout(cfg, shape, spec_s)
+    assert check_write_order(cfg, lay_s.snapshot)["legal"]
+    intra_parts_seen = []
+    for r in range(4):
+        lpas = lay_s.snapshot.table[r]
+        lpas = lpas[lpas >= 0]
+        placed = place(cfg, lpas)
+        counts = np.bincount(placed.stack, minlength=4)
+        assert counts.min() > 0 and counts.max() / counts.mean() < 1.05
+        # All pages of request r across all 4 stacks stay in the same intra-stack partition.
+        intra = placed.host if partition == "channel" else placed.die
+        unique_intra = set(intra.tolist())
+        assert len(unique_intra) == 1
+        intra_parts_seen.append(next(iter(unique_intra)))
+    assert len(set(intra_parts_seen)) == 4
+
+    # 2. per_request (least_loaded): picks least-loaded stack first, so 4 requests land on 4 distinct stacks.
+    spec_pr = BatchSpec(reqs, allocation=allocation, partition=partition,
+                        stack_policy="per_request", stack_assign="least_loaded")
+    lay_pr = PageTableLayout(cfg, shape, spec_pr)
+    assert check_write_order(cfg, lay_pr.snapshot)["legal"]
+    assigned_stacks = []
+    for r in range(4):
+        lpas = lay_pr.snapshot.table[r]
+        lpas = lpas[lpas >= 0]
+        placed = place(cfg, lpas)
+        unique_st = set(placed.stack.tolist())
+        assert len(unique_st) == 1
+        assigned_stacks.append(next(iter(unique_st)))
+        intra = placed.host if partition == "channel" else placed.die
+        assert len(set(intra.tolist())) == 1
+    assert sorted(assigned_stacks) == [0, 1, 2, 3]
+
+
 def test_lifetime_sim_multistack_per_request_vs_striped():
     """R11.2: lifetime Simulator divides erase segments per stack and models 1/N striped frontiers vs per_request."""
     from hbf.frontend.trace.requests import Workload, scripted

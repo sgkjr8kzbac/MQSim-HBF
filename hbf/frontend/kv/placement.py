@@ -156,12 +156,12 @@ def partition_geometry(cfg, partition, stack_policy="striped"):
     the partition is its banks once each.
 
     With ``cfg.stacks > 1``:
-    * ``stack_policy == 'striped'`` (and ``partition == 'none'``): one global partition spanning
-      all ``cfg.total_units`` banks, striping across stacks per ``cfg.stack_interleave`` (or
-      round-robin across stacks when ``stack_interleave == 'request'``).
-    * ``stack_policy == 'per_request'`` (or partitioned multi-stack): ``cfg.stacks * intra_parts``
-      partitions, where partition ``p = stack * intra_parts + local_p`` maps strictly onto
-      ``stack`` via ``join_stacks``.
+    * ``stack_policy == 'striped'``: ``intra_parts`` partitions (1 for ``none``, ``host_channels``
+      for ``channel``, ``hbf_dies`` for ``die``), each spanning ``cfg.stacks * intra_banks`` banks
+      by striping across the same intra-stack partition on every stack (matching lifetime
+      ``storage.py``'s 1/N striped write).
+    * ``stack_policy == 'per_request'``: ``cfg.stacks * intra_parts`` partitions, where partition
+      ``p = stack * intra_parts + local_p`` maps strictly onto ``stack`` via ``join_stacks``.
     """
     units = cfg.units
     if partition == "none":
@@ -186,10 +186,14 @@ def partition_geometry(cfg, partition, stack_policy="striped"):
     if cfg.stacks == 1:
         return intra_parts, intra_banks, local_to_lpa
 
-    if stack_policy == "striped" and partition == "none":
-        if cfg.stack_interleave in ("page", "row"):
+    if stack_policy == "striped":
+        if partition == "none" and cfg.stack_interleave in ("page", "row"):
             return 1, cfg.total_units, (lambda p, k: k)
-        return 1, cfg.total_units, (lambda p, k: join_stacks(cfg, k % cfg.stacks, k // cfg.stacks))
+
+        def striped_lpa(p, k):
+            return join_stacks(cfg, k % cfg.stacks, local_to_lpa(p, k // cfg.stacks))
+
+        return intra_parts, cfg.stacks * intra_banks, striped_lpa
 
     def stacked_lpa(p, k):
         stack, lp = divmod(p, intra_parts)
@@ -930,7 +934,7 @@ class Segments(Placer):
             self.cfg, self.spec.partition, stack_policy=self.spec.stack_policy
         )
         self.intra_parts = self.parts // self.cfg.stacks if (
-            self.cfg.stacks > 1 and (self.spec.stack_policy == "per_request" or self.spec.partition != "none")
+            self.cfg.stacks > 1 and self.spec.stack_policy == "per_request"
         ) else self.parts
         self.intra_cfg = self.cfg if self.banks == self.cfg.units else _PartitionCfg(self.cfg, self.banks)
         self.segment = self.banks * self.cfg.pages_per_block
@@ -941,16 +945,23 @@ class Segments(Placer):
         super().run(timeline)
 
     def _choose_partition(self, r):
-        """Select partition ``p`` for request ``r`` (least-loaded or hash-assigned stack)."""
-        if self.cfg.stacks > 1 and self.spec.stack_policy == "per_request" and self.spec.stack_assign == "hash":
-            req = self.spec.requests[r]
-            if req.key is not None:
-                key = req.key
-            elif self.spec.prefix_tokens > 0:
-                key = r % self.spec.prefix_groups
+        """Select partition ``p`` for request ``r`` (stack-first for ``per_request``, least-loaded intra-partition)."""
+        if self.cfg.stacks > 1 and self.spec.stack_policy == "per_request":
+            if self.spec.stack_assign == "hash":
+                req = self.spec.requests[r]
+                if req.key is not None:
+                    key = req.key
+                elif self.spec.prefix_tokens > 0:
+                    key = r % self.spec.prefix_groups
+                else:
+                    key = r
+                st = _hash_stack(key, self.cfg.stacks)
             else:
-                key = r
-            st = _hash_stack(key, self.cfg.stacks)
+                stack_loads = [
+                    sum(self.load[s * self.intra_parts:(s + 1) * self.intra_parts])
+                    for s in range(self.cfg.stacks)
+                ]
+                st = min(range(self.cfg.stacks), key=lambda s: (stack_loads[s], s))
             lo = st * self.intra_parts
             hi = lo + self.intra_parts
             return min(range(lo, hi), key=lambda q: (self.load[q], q))
