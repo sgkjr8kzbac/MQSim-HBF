@@ -19,7 +19,7 @@ import numpy as np
 
 from ..device.address import block_and_page, join_stack, place, split_stacks, stack_block_page
 from ..util import dump
-from .pages import LayerPages, iter_layer_pages, prefill_batches, schedule
+from .pages import LayerPages, check_prefill_base, iter_layer_pages, schedule
 
 VALID_OPS = frozenset(("R", "W", "D"))
 
@@ -367,7 +367,7 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
         elif prefill:
             if any(a.op == "W" for a in accesses):
                 raise ValueError("--prefill writes the whole layout; the accesses must not contain writes")
-            p_batches = prefill_batches(cfg, layout)
+            check_prefill_base(cfg, layout)
             lpas = np.arange(layout.base, layout.base + layout.span, dtype=np.int64)
             n = len(lpas)
             yield LayerChunk(
@@ -381,7 +381,6 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
                 burst_runs=np.ones(n, dtype=np.int64),
                 cls=np.full(n, "prefill", dtype="U8"),
             )
-            del p_batches
 
         # 2. Explicit writes (e.g. write_then_read at step -1), scheduled via schedule().
         write_accesses = [a for a in accesses if a.op == "W"]

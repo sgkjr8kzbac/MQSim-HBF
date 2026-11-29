@@ -23,7 +23,7 @@
 | I5 | `pipeline` 里的改名和重复判断 | `8e00da3` |
 | M | `attach_weights` 按层缓存权重 LPA（G6） | `344b341` |
 
-- **结果：** 共改 37 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 38 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 171 行（+344、−515；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 
@@ -87,6 +87,7 @@
 | G1 | `ext/system/aic.py` 的 `query_context_attention_ms`、`query_generation_attention_ms` | “按 lane 顺序找第一个有该键的网格”的循环写了两遍 | 抽成 `_first_lane_grid` | 已改（E 批） |
 | G2 | `verify/timeline.py` 的 `build_timeline` | 一个函数 786 行，靠几十个嵌套闭包共享状态，相当于一个页级模拟器，难读、难测 | 建议改写成类（像 `lifetime/sim` 的 `Simulator` 那样拆成方法）。改动近 800 行，只有 R6、R7、R12 的校验测试用它，本分支不改 | 未改，记录 |
 | G6 | `frontend/weights.py` 的 `attach_weights` | 性能：每个 (step, 层) 都重新生成该层权重的 LPA 数组，多 stack 时还要再切出 stack 0 的部分；每个 step 读的是同样的页。70B、`--weights hbf --stacks 4`、4 个 step 的运行里这部分约占 18%（剖析值） | 按层缓存。这组运行从 17.5 s 降到 16.3 s，step 越多省得越多。空 chunk 时多个 step 会共用同一个数组，现有代码里 LM head 的数组本来就这样共用，且查过没有原地修改 `lpa` 的代码 | 已改（M 批） |
+| G7 | `frontend/addrtrace.py` 的 `iter_trace`（`--prefill`） | 调用 `prefill_batches` 只为了它开头的基址对齐检查，却为布局的每一页建一个 `Request` 对象，随即 `del` 掉 | 把对齐检查抽成 `pages.check_prefill_base`，`iter_trace` 只调它。8B、32K、`--prefill` 的运行从 7.6 s 降到 6.7 s，所有输出逐字节相同；布局越大省得越多 | 已改（N 批） |
 | G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 | G4 | `ext/system/clock.py` 的 `Clock.step` | “按层几何”和“统一几何”两个分支各写一遍组装 `evaluate` 的元数据、调用 `evaluate`、计算各层空闲间隙（约 40 行重复） | 抽成 `_evaluate`、`_gaps` 两个方法 | 已改（E 批） |
 | G5 | `lifetime/sim/storage.py` 的 `_written` | 性能：对 1 小时的 lifetime 事件模拟（8B、B200、chat、TPOT 时钟）做剖析，`geometry.written_pages` 被调用约 15.7 万次，占约 21% 的时间，主要是 `_written` 对单个请求的标量调用，NumPy 的固定开销远大于计算本身 | 像旁边的 `pages()` 一样按 `(c0, c1)` 缓存；命中率约 45%，这组运行从 6.9 s 降到 6.2 s（约 10%）。缓存满 65536 条就清空，长跑时内存有界 | 已改（K 批） |
