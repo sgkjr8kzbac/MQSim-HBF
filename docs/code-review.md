@@ -28,7 +28,7 @@
 | J | 文档里的过时分支和状态 | `7d60224`、`c342171` |
 | 第三轮 | G2：`build_timeline` 改写成类；G12、G13：lifetime 模拟器的初始化和准入；E5：`evaluate()` 的线性层时间；I6：`cli.configure` | `d2fa7ed`、`d5720db`、`f798a76`、`0e6d7eb`、`eaba56f` |
 
-- **结果：** 共改 51 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 52 项（含 J1、J2 两处文档）；G3、G10、G11、G14、L4 记录但不改（理由见表）；F1、F2、F3 三项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 151 行（+1129、−1280）。G2 把闭包改写成类，多了很多 `self.`，所以净减少的行数比前两轮之后少；但最长的函数从 786 行降到 318 行（`evaluate()`），超过 100 行的函数从 20 个降到 18 个，`build_timeline`、`Simulator.__init__`、`_admit`、`evaluate()`、`cli.configure` 都明显变短。`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -136,6 +136,7 @@
 | I5 | `cli.py` 的 `pipeline` | `fmt = kv_format` 只是改名，`weights != "hbm"` 判断写了两次（另一次存成 `has_weights`） | 直接用 `kv_format`；`has_weights` 提前定义、两处共用 | 已改（I 批之后） |
 | I6 | `cli.py` 的 `configure`（168 行，第三轮） | KV 格式解析（含 MLA 必须走扩展、没有扩展时按 GQA 比例解析）和 `--query-groups` 解析两段自成一体，夹在中间 | 抽成 `_resolve_kv_format`、`_resolve_query_groups`；报错信息不变 | 已改（第三轮） |
 | I7 | `cli.py` 的 `pipeline`（第四轮） | 按请求放置、KV 分组、普通布局三种情况建布局并生成访问的约 20 行夹在 `pipeline` 开头 | 抽成 `_layout_and_accesses`；`pipeline` 后面另外 3 处重复的 `isinstance(requests, BatchSpec)` 改用已经算好的 `placed` | 已改（第四轮） |
+| I8 | `frontend/trace/requests.py` 的 `import_mooncake_jsonl`（139 行，第四轮） | 按 `hash_ids` 给请求分前缀组和会话的约 35 行夹在读文件和组装记录之间 | 原样抽成纯函数 `_mooncake_prefix_keys`（输入每个请求的 `hash_ids`，输出前缀组键和会话键） | 已改（第四轮） |
 
 ### L. 测试代码
 
@@ -159,6 +160,7 @@
 |---|---|---|---|
 | F1 | `evaluate()` 里 `link_bytes_l` | 权重在轨迹里（`weights_in_trace`）时，共享链路下限按 `burst_bytes × stacks` 计算，其中的 KV 部分乘的是 stacks；权重不在轨迹里时，KV 乘的是 `scale = B / ceil(B/N)`。B 能被 N 整除时两者相等；不能整除时，前者把 KV 多算了一点 | 只在同时满足“设了 `--shared-link-gb-s`、`--weights hbf/split`、B 不能被 stacks 整除”时出现，结果偏保守。要改的话写成 `kv_burst_l × scale + 该层权重总字节` |
 | F2 | `lifetime/analytic.py` 的 `analytic` | 批大小用不动点迭代求（最多 40 轮）。若 40 轮内不收敛（例如在两个值之间来回跳），循环结束时 `b` 已更新为新值，而 `step`、`tpot` 仍是按上一轮的 `b` 算的，两者对不上 | 只在迭代不收敛时出现，没有遇到过。要改的话可以在不收敛时取最后两轮的较大值并重算一次 `step`，或者报警告 |
+| F3 | `frontend/trace/requests.py` 的 Mooncake 前缀分组（第四轮发现） | “所有请求共享的根块”（系统提示词）用全部请求数 `n` 判断。只要有请求没有 `hash_ids`，根块的计数就永远小于 `n`，根块认不出来，所有请求都被分进同一个前缀组和同一个会话：合成轨迹（3000 个请求，10% 没有 `hash_ids`）只分出 1 组，同一轨迹去掉这 10% 后分出 353 组 | 只在轨迹里有空 `hash_ids` 的请求时出现。改法：分母改用有 `hash_ids` 的请求数（没有 `hash_ids` 的请求本来就不参与前缀分组，与 docstring 的意图一致） |
 
 ### D. 审查覆盖范围
 
@@ -191,6 +193,7 @@
 - **E5：** 默认选项 144 组、权重 576 组、AIC 432 组（3 种 GPU × 8B/70B/Qwen3-32B × 8K/64K × 两组 batch/stacks × 全 HBM/权重全放 HBF/拆分一半 × cascade/replace × 两种 overlap，其中 288 组带回退记录）共 1152 组 `evaluate()` 结果与改前相同；21 组运行逐字节相同。
 - **I6：** 21 组运行逐字节相同；DeepSeek-V2-Lite（MLA）和 8B 加 `--format mla` 两组运行与改前逐字节相同；`--query-groups` 的三种非法输入报错信息不变。
 - **A7、I7：** 21 组运行逐字节相同；`test_batch`、`test_r12_placement`、`test_kvspec`、`test_hbf_write`、`test_quickstart`（含请求放置在 MQSim 上的路径）通过。
+- **I8：** 两份合成 Mooncake 轨迹（3000 个请求，带共享根块、逐轮变长并分叉的会话；一份有 10% 请求没有 `hash_ids`）× 3 种前缀模式 × 7 组参数（`min_prefix_count`、`block_tokens`、`max_requests`、时间窗口、`shift_start`）导出的记录与改前完全相同；`test_r7_requests`、`test_multistack` 中的导入测试通过。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。
