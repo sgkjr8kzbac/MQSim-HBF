@@ -1,0 +1,410 @@
+"""Resident model weights on HBF: placement split and FLINT-style deterministic striping (R14)."""
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from ..device.address import join_stacks, split_stacks
+from .addrtrace import AddressTrace, LayerChunk
+
+WEIGHT_MODES = ("hbm", "hbf", "split")
+
+
+@dataclass(frozen=True)
+class WeightSplit:
+    """Resolved per-layer and embedding/LM-head weight split between HBM and HBF."""
+
+    mode: str
+    layer_hbf_frac: tuple[float, ...]
+    lm_head_hbf_frac: float
+    embed_hbf_frac: float
+    layer_hbf_pre_bytes: tuple[float, ...]
+    layer_hbf_post_bytes: tuple[float, ...]
+    layer_hbm_pre_bytes: tuple[float, ...]
+    layer_hbm_post_bytes: tuple[float, ...]
+    layer_hbf_bytes: tuple[float, ...]
+    lm_head_hbf_bytes: float
+    lm_head_hbm_bytes: float
+    total_hbf_bytes: float
+    total_hbm_bytes: float
+    hbf_frac: float
+    hbm_frac: float
+    decode_hbf_bytes: float
+
+    @property
+    def has_hbf_weights(self) -> bool:
+        return self.total_hbf_bytes > 0.0
+
+
+def validate_weight_options(weights: str = "hbm", *, weight_hbf_frac: float | None = None,
+                            weight_hbf_layers: int | None = None) -> None:
+    """Validate ``weights`` mode and split parameters independently of a model."""
+    if weights not in WEIGHT_MODES:
+        raise ValueError(f"weights must be one of {', '.join(WEIGHT_MODES)}, got {weights!r}")
+    if weight_hbf_frac is not None:
+        if (type(weight_hbf_frac) not in (int, float)
+                or not math.isfinite(weight_hbf_frac)
+                or not (0.0 < float(weight_hbf_frac) < 1.0)):
+            raise ValueError(f"weight_hbf_frac must be a finite number in (0, 1), got {weight_hbf_frac!r}")
+    if weight_hbf_layers is not None:
+        if type(weight_hbf_layers) is not int or weight_hbf_layers < 1:
+            raise ValueError(f"weight_hbf_layers must be a positive integer, got {weight_hbf_layers!r}")
+    if weights != "split":
+        if weight_hbf_frac is not None or weight_hbf_layers is not None:
+            raise ValueError(
+                f"weight_hbf_frac / weight_hbf_layers require weights='split', got weights={weights!r}"
+            )
+    elif weight_hbf_frac is not None and weight_hbf_layers is not None:
+        raise ValueError("Specify at most one of weight_hbf_frac or weight_hbf_layers for weights='split'")
+
+
+def resolve_weight_split(model, weights: str = "hbm", *, weight_hbf_frac: float | None = None,
+                         weight_hbf_layers: int | None = None) -> WeightSplit:
+    """Resolve HBM vs HBF byte placement for every layer and embedding/LM head of ``model``."""
+    validate_weight_options(weights, weight_hbf_frac=weight_hbf_frac, weight_hbf_layers=weight_hbf_layers)
+    if weights != "hbm" and getattr(model, "experts", 0) > 0:
+        raise ValueError(
+            f"Weights on HBF (weights={weights!r}) currently support dense models only; "
+            f"MoE model {model.name!r} requires routed-expert distribution (deferred per R14.7)"
+        )
+    layers = model.layers
+    wb = model.weight_bytes
+    total_model_bytes = float(model.weights_bytes)
+    pre_all = tuple(float(model.layer_pre_params(l)) * wb for l in range(layers))
+    post_all = tuple(float(model.layer_post_params(l)) * wb for l in range(layers))
+    lm_head_all = float(model.vocab * model.hidden) * wb
+
+    if weights == "hbm":
+        layer_fracs = (0.0,) * layers
+        lm_frac = 0.0
+        emb_frac = 0.0
+        total_hbf = 0.0
+        total_hbm = total_model_bytes
+    elif weights == "hbf":
+        layer_fracs = (1.0,) * layers
+        lm_frac = 1.0
+        emb_frac = 1.0
+        total_hbf = total_model_bytes
+        total_hbm = 0.0
+    else:  # split
+        if weight_hbf_layers is not None:
+            if weight_hbf_layers > layers:
+                raise ValueError(
+                    f"weight_hbf_layers ({weight_hbf_layers}) exceeds model {model.name} layers ({layers})"
+                )
+            layer_fracs = tuple(1.0 if l < weight_hbf_layers else 0.0 for l in range(layers))
+            lm_frac = 0.0
+            emb_frac = 0.0
+            total_hbf = sum((pre_all[l] + post_all[l]) * layer_fracs[l] for l in range(layers))
+            total_hbf = min(total_hbf, total_model_bytes)
+            total_hbm = max(0.0, total_model_bytes - total_hbf)
+        else:
+            frac = 0.5 if weight_hbf_frac is None else float(weight_hbf_frac)
+            layer_fracs = (frac,) * layers
+            lm_frac = frac
+            emb_frac = frac
+            total_hbf = total_model_bytes * frac
+            total_hbm = total_model_bytes * (1.0 - frac)
+
+    hbf_pre = tuple(p * f for p, f in zip(pre_all, layer_fracs))
+    hbf_post = tuple(q * f for q, f in zip(post_all, layer_fracs))
+    hbm_pre = tuple(p * (1.0 - f) for p, f in zip(pre_all, layer_fracs))
+    hbm_post = tuple(q * (1.0 - f) for q, f in zip(post_all, layer_fracs))
+    layer_hbf = tuple(p + q for p, q in zip(hbf_pre, hbf_post))
+    lm_hbf = lm_head_all * lm_frac
+    lm_hbm = lm_head_all * (1.0 - lm_frac)
+    hbf_frac = (total_hbf / total_model_bytes) if total_model_bytes > 0 else 0.0
+    hbm_frac = (total_hbm / total_model_bytes) if total_model_bytes > 0 else 1.0
+    return WeightSplit(
+        mode=weights,
+        layer_hbf_frac=layer_fracs,
+        lm_head_hbf_frac=lm_frac,
+        embed_hbf_frac=emb_frac,
+        layer_hbf_pre_bytes=hbf_pre,
+        layer_hbf_post_bytes=hbf_post,
+        layer_hbm_pre_bytes=hbm_pre,
+        layer_hbm_post_bytes=hbm_post,
+        layer_hbf_bytes=layer_hbf,
+        lm_head_hbf_bytes=lm_hbf,
+        lm_head_hbm_bytes=lm_hbm,
+        total_hbf_bytes=total_hbf,
+        total_hbm_bytes=total_hbm,
+        hbf_frac=hbf_frac,
+        hbm_frac=hbm_frac,
+        decode_hbf_bytes=sum(layer_hbf) + lm_hbf,
+    )
+
+
+class WeightLayout:
+    """FLINT-style deterministic striping of resident HBF weights across all stacks and banks.
+
+    Every layer's HBF weight pages are laid out contiguously in stack-local LPA order starting at
+    ``base_local`` (aligned to a full erase-segment boundary ``cfg.units * cfg.pages_per_block``
+    by default), cycling evenly across all ``cfg.stacks`` stacks and all ``cfg.units`` banks.
+    """
+
+    def __init__(self, cfg, model, *, weights: str = "hbf", weight_hbf_frac: float | None = None,
+                 weight_hbf_layers: int | None = None, base_local: int = 0, include_lm_head: bool = True):
+        self.cfg = cfg
+        self.model = model
+        self.split = resolve_weight_split(
+            model, weights, weight_hbf_frac=weight_hbf_frac, weight_hbf_layers=weight_hbf_layers,
+        )
+        self.include_lm_head = bool(include_lm_head)
+        if type(base_local) is not int or base_local < 0:
+            raise ValueError(f"base_local must be a non-negative integer, got {base_local!r}")
+        if cfg.stacks > 1 and cfg.stack_interleave == "row" and base_local % cfg.units != 0:
+            raise ValueError(
+                f"base_local ({base_local}) must be a multiple of cfg.units ({cfg.units}) under row stack_interleave"
+            )
+        self.base_local = base_local
+        self.layer_page_counts = tuple(
+            math.ceil(b / cfg.page_bytes) if b > 0 else 0 for b in self.split.layer_hbf_bytes
+        )
+        self.lm_head_page_count = (
+            math.ceil(self.split.lm_head_hbf_bytes / cfg.page_bytes)
+            if (self.include_lm_head and self.split.lm_head_hbf_bytes > 0)
+            else 0
+        )
+        # Assign contiguous cursor ranges [start, end) for each layer and LM head.
+        offsets = []
+        cursor = 0
+        for cnt in self.layer_page_counts:
+            offsets.append((cursor, cursor + cnt))
+            cursor += cnt
+        self._layer_ranges = tuple(offsets)
+        self._lm_head_range = (cursor, cursor + self.lm_head_page_count)
+        cursor += self.lm_head_page_count
+        self.total_pages = cursor
+        self.per_stack_pages = math.ceil(self.total_pages / cfg.stacks) if self.total_pages else 0
+        if self.base_local + self.per_stack_pages > cfg.stack_capacity_pages:
+            raise ValueError(
+                f"Resident HBF weights ({self.total_pages} pages, {self.per_stack_pages} per stack "
+                f"from base_local={self.base_local}) exceed HBF stack capacity ({cfg.stack_capacity_pages} pages)"
+            )
+        self.resident = self._compute_resident()
+
+    def _range_lpas(self, start: int, end: int) -> np.ndarray:
+        n = end - start
+        if n <= 0:
+            return np.zeros(0, dtype=np.int64)
+        idx = np.arange(start, end, dtype=np.int64)
+        cfg = self.cfg
+        if cfg.stacks == 1:
+            return self.base_local + idx
+        if cfg.stack_interleave == "row":
+            u = cfg.units
+            row = idx // u
+            in_row = idx % u
+            st = row % cfg.stacks
+            local = self.base_local + (row // cfg.stacks) * u + in_row
+            return join_stacks(cfg, st, local)
+        # "page" and "request": stripe page-by-page across all stacks, advancing local_lpa sequentially per stack.
+        st = idx % cfg.stacks
+        local = self.base_local + idx // cfg.stacks
+        return join_stacks(cfg, st, local)
+
+    def _compute_resident(self) -> tuple[tuple[int, int], ...]:
+        if self.total_pages == 0:
+            return ()
+        cfg = self.cfg
+        if cfg.stacks == 1:
+            return ((self.base_local, self.base_local + self.total_pages),)
+        if cfg.stack_interleave in ("page", "row"):
+            lo = self.base_local * cfg.stacks
+            return ((lo, lo + self.total_pages),)
+        # "request": one contiguous interval per stack
+        intervals = []
+        cap = cfg.stack_capacity_pages
+        for st in range(cfg.stacks):
+            cnt = (self.total_pages - st + cfg.stacks - 1) // cfg.stacks if st < self.total_pages else 0
+            if cnt > 0:
+                lo = st * cap + self.base_local
+                intervals.append((lo, lo + cnt))
+        return tuple(intervals)
+
+    def layer_lpas(self, layer: int) -> np.ndarray:
+        lo, hi = self._layer_ranges[layer]
+        return self._range_lpas(lo, hi)
+
+    def lm_head_lpas(self) -> np.ndarray:
+        lo, hi = self._lm_head_range
+        return self._range_lpas(lo, hi)
+
+    def all_lpas(self) -> np.ndarray:
+        return self._range_lpas(0, self.total_pages)
+
+    def meta(self) -> dict:
+        return {
+            "mode": self.split.mode,
+            "model": self.model.name,
+            "base_local": self.base_local,
+            "total_pages": self.total_pages,
+            "per_stack_pages": self.per_stack_pages,
+            "total_hbf_bytes": self.split.total_hbf_bytes,
+            "decode_hbf_bytes": self.split.decode_hbf_bytes,
+            "hbf_frac": self.split.hbf_frac,
+            "hbm_frac": self.split.hbm_frac,
+            "include_lm_head": self.include_lm_head,
+            "resident": [[int(a), int(b)] for a, b in self.resident],
+        }
+
+
+def _weight_chunk(cfg, step: int, layer: int, lpas: np.ndarray, *, sb_offset: int = 0) -> LayerChunk:
+    n = len(lpas)
+    if n == 0:
+        return LayerChunk(step=step, layer=layer)
+    limit = cfg.batch_pages
+    return LayerChunk(
+        step=step,
+        layer=layer,
+        subbatch=sb_offset + np.arange(n, dtype=np.int64) // limit,
+        request=np.zeros(n, dtype=np.int64),
+        op=np.full(n, "R", dtype="U1"),
+        lpa=lpas,
+        useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
+        burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
+        burst_runs=np.ones(n, dtype=np.int64),
+        cls=np.full(n, "weight", dtype="U8"),
+    )
+
+
+def weight_chunks(cfg, layout: WeightLayout, steps, *, include_lm_head: bool = True,
+                  prefill_weights: bool = False) -> list[LayerChunk]:
+    """Emit resident weight-read ``LayerChunk``s for each decode step or prefill iteration in ``steps``.
+
+    Every step reads all HBF-resident layer weights (and LM head at ``layer = model.layers`` when
+    ``include_lm_head`` is True and LM head resides on HBF). Set ``prefill_weights=True`` to emit
+    an initial write chunk at ``(step=-2, layer=-1)`` for strict write-before-read MQSim runs.
+    """
+    chunks = []
+    if prefill_weights and layout.total_pages > 0:
+        all_lpas = layout.all_lpas()
+        n = len(all_lpas)
+        chunks.append(LayerChunk(
+            step=-2,
+            layer=-1,
+            subbatch=np.arange(n, dtype=np.int64) // cfg.batch_pages,
+            request=np.zeros(n, dtype=np.int64),
+            op=np.full(n, "W", dtype="U1"),
+            lpa=all_lpas,
+            useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
+            burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
+            burst_runs=np.ones(n, dtype=np.int64),
+            cls=np.full(n, "weight", dtype="U8"),
+        ))
+    for step in steps:
+        for layer in range(layout.model.layers):
+            lpas = layout.layer_lpas(layer)
+            chunks.append(_weight_chunk(cfg, int(step), layer, lpas))
+        if include_lm_head and layout.lm_head_page_count > 0:
+            chunks.append(_weight_chunk(cfg, int(step), layout.model.layers, layout.lm_head_lpas()))
+    return chunks
+
+
+def _max_local_lpa(cfg, trace: AddressTrace) -> int:
+    """Exclusive upper bound on stack-local LPAs used by ``trace`` (resident intervals + chunks)."""
+    top = 0
+    for lo, hi in trace.meta.get("resident", ()):
+        if hi > lo:
+            _, local = split_stacks(cfg, np.array([lo, hi - 1], dtype=np.int64))
+            top = max(top, int(local.max()) + 1)
+    for ch in trace.chunks:
+        if len(ch):
+            _, local = split_stacks(cfg, ch.lpa)
+            top = max(top, int(local.max()) + 1)
+    return top
+
+
+def _merge_chunk(cfg, base: LayerChunk, weight_lpas: np.ndarray) -> LayerChunk:
+    if not len(weight_lpas):
+        return base
+    if not len(base):
+        w = _weight_chunk(cfg, base.step, base.layer, weight_lpas, sb_offset=0)
+        return LayerChunk(
+            step=base.step, layer=base.layer,
+            subbatch=w.subbatch, request=w.request, op=w.op, lpa=w.lpa,
+            useful_bytes=w.useful_bytes, burst_bytes=w.burst_bytes,
+            burst_runs=w.burst_runs, cls=w.cls,
+            hbm_bytes=base.hbm_bytes, attended_tokens=base.attended_tokens,
+            attended_elements=base.attended_elements, hbf_elements=base.hbf_elements,
+            dequant_ops=base.dequant_ops, tensor_tokens=base.tensor_tokens,
+        )
+    sb_off = int(base.subbatch.max()) + 1
+    w = _weight_chunk(cfg, base.step, base.layer, weight_lpas, sb_offset=sb_off)
+    return LayerChunk(
+        step=base.step,
+        layer=base.layer,
+        subbatch=np.concatenate([base.subbatch, w.subbatch]),
+        request=np.concatenate([base.request, w.request]),
+        op=np.concatenate([base.op, w.op]),
+        lpa=np.concatenate([base.lpa, w.lpa]),
+        useful_bytes=np.concatenate([base.useful_bytes, w.useful_bytes]),
+        burst_bytes=np.concatenate([base.burst_bytes, w.burst_bytes]),
+        burst_runs=np.concatenate([base.burst_runs, w.burst_runs]),
+        cls=np.concatenate([base.cls, w.cls]),
+        hbm_bytes=base.hbm_bytes,
+        attended_tokens=base.attended_tokens,
+        attended_elements=base.attended_elements,
+        hbf_elements=base.hbf_elements,
+        dequant_ops=base.dequant_ops,
+        tensor_tokens=base.tensor_tokens,
+    )
+
+
+def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
+                   weight_hbf_frac: float | None = None, weight_hbf_layers: int | None = None,
+                   prefill_iters: int = 0, include_lm_head: bool = True,
+                   prefill_weights: bool = False) -> tuple[AddressTrace, WeightLayout]:
+    """Attach resident FLINT-striped HBF weight reads to an existing KV ``AddressTrace``.
+
+    * Allocates a disjoint resident LPA region aligned to a full erase-segment boundary above any
+      LPA used by ``trace`` so weights and KV never share erase blocks.
+    * Appends ``op='R', cls='weight'`` records to every decode step's ``(step, layer)`` chunk
+      (and an optional ``layer = model.layers`` chunk for LM head weights), plus ``prefill_iters``
+      full-weight read passes emitted as additional steps when requested.
+    """
+    if weights == "hbm":
+        layout = WeightLayout(cfg, model, weights="hbm", include_lm_head=include_lm_head)
+        return trace, layout
+    seg_pages = cfg.units * cfg.pages_per_block
+    kv_top = _max_local_lpa(cfg, trace)
+    base_local = math.ceil(kv_top / seg_pages) * seg_pages if kv_top > 0 else 0
+    layout = WeightLayout(
+        cfg, model, weights=weights, weight_hbf_frac=weight_hbf_frac,
+        weight_hbf_layers=weight_hbf_layers, base_local=base_local,
+        include_lm_head=include_lm_head,
+    )
+    meta = dict(trace.meta)
+    if not prefill_weights:
+        existing_res = list(meta.get("resident", ()))
+        meta["resident"] = existing_res + [[int(a), int(b)] for a, b in layout.resident]
+    meta["weights"] = layout.meta()
+
+    out_chunks = []
+    if prefill_weights and layout.total_pages > 0:
+        out_chunks.extend(weight_chunks(cfg, layout, (), include_lm_head=False, prefill_weights=True))
+
+    decode_steps = sorted({ch.step for ch in trace.chunks if ch.step >= 0})
+    step_last_layer = {}
+    for ch in trace.chunks:
+        if ch.step >= 0 and 0 <= ch.layer < model.layers:
+            w_lpas = layout.layer_lpas(ch.layer)
+            out_chunks.append(_merge_chunk(cfg, ch, w_lpas))
+            step_last_layer[ch.step] = len(out_chunks)
+        else:
+            out_chunks.append(ch)
+    if include_lm_head and layout.lm_head_page_count > 0:
+        # Insert LM head chunk immediately after the last layer of each decode step.
+        inserted = 0
+        lm_lpas = layout.lm_head_lpas()
+        for step in decode_steps:
+            pos = step_last_layer.get(step)
+            if pos is not None:
+                out_chunks.insert(pos + inserted, _weight_chunk(cfg, step, model.layers, lm_lpas))
+                inserted += 1
+    if prefill_iters > 0:
+        next_step = (max(decode_steps) + 1) if decode_steps else 0
+        prefill_steps = range(next_step, next_step + prefill_iters)
+        out_chunks.extend(weight_chunks(cfg, layout, prefill_steps, include_lm_head=include_lm_head))
+    return AddressTrace(meta=meta, chunks=out_chunks), layout

@@ -22,7 +22,7 @@ from ..util import dump
 from .pages import LayerPages, iter_layer_pages, prefill_batches, schedule
 
 VALID_OPS = frozenset(("R", "W", "D"))
-VALID_CLASSES = frozenset(("kv", "prefill", "flush", "refresh", "relocate"))
+VALID_CLASSES = frozenset(("kv", "prefill", "flush", "refresh", "relocate", "weight"))
 
 EMPTY_I64 = np.zeros(0, dtype=np.int64)
 EMPTY_OP = np.zeros(0, dtype="U1")
@@ -154,11 +154,17 @@ class TraceValidator:
             bad = int(lpas[(lpas < 0) | (lpas >= self.cap)][0])
             raise ValueError(f"Address trace LPA {bad} out of range [0, {self.cap})")
         ops = chunk.op
-        # Fast path: pure-read chunk where every LPA lies inside an untouched resident interval.
+        # Fast path: pure-read chunk where every LPA lies inside untouched resident intervals.
         if (ops == "R").all() and not self._blocks and self.resident:
             lo_min, hi_max = int(lpas.min()), int(lpas.max())
             if any(lo <= lo_min and hi_max < hi for lo, hi in self.resident):
                 return
+            if len(self.resident) > 1:
+                covered = np.zeros(n, dtype=bool)
+                for lo, hi in self.resident:
+                    covered |= (lpas >= lo) & (lpas < hi)
+                if covered.all():
+                    return
         # Fast path: pure-write chunk that writes contiguous LPAs starting on block page 0 on clean blocks.
         if (ops == "W").all() and not self.resident and not self._blocks:
             placed = place(self.cfg, lpas)
