@@ -3,6 +3,8 @@ import json
 from dataclasses import asdict, dataclass
 from fractions import Fraction
 
+from ...util import check_fields
+
 
 @dataclass(frozen=True)
 class Shape:
@@ -162,6 +164,8 @@ def parse_tensors(text):
             items = json.load(stream)
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         raise ValueError("Tensor specs must be a JSON list of objects")
+    for item in items:
+        check_fields(TensorSpec, item)
     return tuple(TensorSpec(**item) for item in items)
 
 

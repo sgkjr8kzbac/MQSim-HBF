@@ -1,10 +1,11 @@
 """Transformer and GPU specifications for the decode compute model (hbf/ext/system/evaluate.py)."""
 import json
 import math
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from pathlib import Path
 
 from .device.config import MODELS_JSON as MODELS
+from .util import check_fields
 
 
 def _positive_int(value):
@@ -246,10 +247,9 @@ def _load(cls, value, path):
         if preset not in table:
             raise ValueError(f"Unknown {cls.__name__} preset {preset!r}: presets are {', '.join(table)}")
         value = {"name": preset, **table[preset]} | value
-    unknown = set(value) - {field.name for field in fields(cls)}
-    if unknown:
-        raise ValueError(f"Unknown {cls.__name__} fields: {', '.join(sorted(unknown))}")
+    check_fields(cls, value)
     return cls(**value)
+
 
 
 def load_model(name_or_json):
