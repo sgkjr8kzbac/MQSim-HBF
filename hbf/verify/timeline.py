@@ -20,7 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..device.address import block_page
-from ..frontend.addrtrace import AddressTrace, LayerChunk, make_meta, validate
+from ..frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk, validate
 from ..frontend.kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, frontier_bucket, prefix_key
 from ..frontend.trace.requests import Stream
 
@@ -741,14 +741,7 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
         op = np.concatenate(op_parts)
         lpa = np.concatenate(lpa_parts)
         cls_arr = np.concatenate(cls_parts)
-        n = len(lpa)
-        return LayerChunk(
-            step=step_idx, layer=layer_idx, subbatch=sb,
-            request=np.zeros(n, dtype=np.int64), op=op, lpa=lpa,
-            useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-            burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-            burst_runs=np.ones(n, dtype=np.int64), cls=cls_arr,
-        )
+        return page_chunk(cfg, step_idx, layer_idx, lpa, op, cls_arr, subbatch=sb)
 
     chunks = []
     cur_t = 0.0

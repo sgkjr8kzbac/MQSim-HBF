@@ -6,7 +6,7 @@ import numpy as np
 
 from ..config_options import cli_option
 from ..device.address import join_stacks, split_stacks
-from .addrtrace import AddressTrace, LayerChunk
+from .addrtrace import AddressTrace, LayerChunk, page_chunk
 
 WEIGHT_MODES = ("hbm", "hbf", "split")
 
@@ -286,22 +286,10 @@ class WeightLayout:
 
 
 def _weight_chunk(cfg, step: int, layer: int, lpas: np.ndarray, *, sb_offset: int = 0) -> LayerChunk:
-    n = len(lpas)
-    if n == 0:
+    if not len(lpas):
         return LayerChunk(step=step, layer=layer)
-    limit = cfg.batch_pages
-    return LayerChunk(
-        step=step,
-        layer=layer,
-        subbatch=sb_offset + np.arange(n, dtype=np.int64) // limit,
-        request=np.zeros(n, dtype=np.int64),
-        op=np.full(n, "R", dtype="U1"),
-        lpa=lpas,
-        useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-        burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-        burst_runs=np.ones(n, dtype=np.int64),
-        cls=np.full(n, "weight", dtype="U8"),
-    )
+    return page_chunk(cfg, step, layer, lpas, "R", "weight",
+                      subbatch=sb_offset + np.arange(len(lpas), dtype=np.int64) // cfg.batch_pages)
 
 
 def weight_chunks(cfg, layout: WeightLayout, steps, *, include_lm_head: bool = True,
@@ -314,20 +302,7 @@ def weight_chunks(cfg, layout: WeightLayout, steps, *, include_lm_head: bool = T
     """
     chunks = []
     if prefill_weights and layout.total_pages > 0:
-        all_lpas = layout.all_lpas()
-        n = len(all_lpas)
-        chunks.append(LayerChunk(
-            step=-2,
-            layer=-1,
-            subbatch=np.arange(n, dtype=np.int64) // cfg.batch_pages,
-            request=np.zeros(n, dtype=np.int64),
-            op=np.full(n, "W", dtype="U1"),
-            lpa=all_lpas,
-            useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-            burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-            burst_runs=np.ones(n, dtype=np.int64),
-            cls=np.full(n, "weight", dtype="U8"),
-        ))
+        chunks.append(page_chunk(cfg, -2, -1, layout.all_lpas(), "W", "weight"))
     for step in steps:
         for layer in range(layout.model.layers):
             lpas = layout.layer_lpas(layer)
@@ -449,20 +424,8 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
 
     out_chunks = []
     if prefill_weights and len(all_trace_lpas) > 0:
-        n = len(all_trace_lpas)
-        limit = cfg.batch_pages
-        out_chunks.append(LayerChunk(
-            step=-1,
-            layer=0,
-            subbatch=np.arange(n, dtype=np.int64) // limit,
-            request=np.full(n, -1, dtype=np.int64),
-            op=np.full(n, "W", dtype="U1"),
-            lpa=all_trace_lpas.astype(np.int64, copy=False),
-            useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-            burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-            burst_runs=np.ones(n, dtype=np.int64),
-            cls=np.full(n, "weight", dtype="U8"),
-        ))
+        out_chunks.append(page_chunk(cfg, -1, 0, all_trace_lpas.astype(np.int64, copy=False), "W", "weight",
+                                     request=-1))
 
     decode_steps = sorted({ch.step for ch in trace.chunks if ch.step >= 0})
     step_last_layer = {}

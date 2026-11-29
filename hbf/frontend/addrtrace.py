@@ -70,6 +70,26 @@ class LayerChunk:
         )
 
 
+def page_chunk(cfg, step, layer, lpa, op, cls, *, subbatch=None, request=0):
+    """``LayerChunk`` of whole-page records: useful and burst bytes are one page, one burst run each.
+
+    ``op`` and ``cls`` are one value for every record or per-record arrays; ``subbatch`` defaults to
+    consecutive sub-batches of ``cfg.batch_pages`` records.
+    """
+    n = len(lpa)
+    return LayerChunk(
+        step=step, layer=layer,
+        subbatch=np.arange(n, dtype=np.int64) // cfg.batch_pages if subbatch is None else subbatch,
+        request=np.full(n, request, dtype=np.int64),
+        op=np.full(n, op, dtype="U1") if isinstance(op, str) else op,
+        lpa=lpa,
+        useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
+        burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
+        burst_runs=np.ones(n, dtype=np.int64),
+        cls=np.full(n, cls, dtype="U8") if isinstance(cls, str) else cls,
+    )
+
+
 @dataclass
 class AddressTrace:
     """Complete in-memory address trace (metadata + ordered list of ``LayerChunk``s)."""
@@ -351,36 +371,14 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
                     cls_arr = np.concatenate([w_cls, np.full(n_d, "kv", dtype="U8")])
                 else:
                     lpas, sb, op, cls_arr = w_lpas, w_sb, w_op, w_cls
-                n = len(lpas)
-                yield LayerChunk(
-                    step=-1, layer=-1,
-                    subbatch=sb,
-                    request=np.zeros(n, dtype=np.int64),
-                    op=op,
-                    lpa=lpas,
-                    useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-                    burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-                    burst_runs=np.ones(n, dtype=np.int64),
-                    cls=cls_arr,
-                )
+                yield page_chunk(cfg, -1, -1, lpas, op, cls_arr, subbatch=sb)
         # 1b. Prefill writes at step -1, layer -1 (if requested).
         elif prefill:
             if any(a.op == "W" for a in accesses):
                 raise ValueError("--prefill writes the whole layout; the accesses must not contain writes")
             check_prefill_base(cfg, layout)
-            lpas = np.arange(layout.base, layout.base + layout.span, dtype=np.int64)
-            n = len(lpas)
-            yield LayerChunk(
-                step=-1, layer=-1,
-                subbatch=np.arange(n, dtype=np.int64) // limit,
-                request=np.zeros(n, dtype=np.int64),
-                op=np.full(n, "W", dtype="U1"),
-                lpa=lpas,
-                useful_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-                burst_bytes=np.full(n, cfg.page_bytes, dtype=np.int64),
-                burst_runs=np.ones(n, dtype=np.int64),
-                cls=np.full(n, "prefill", dtype="U8"),
-            )
+            yield page_chunk(cfg, -1, -1, np.arange(layout.base, layout.base + layout.span, dtype=np.int64),
+                             "W", "prefill")
 
         # 2. Explicit writes (e.g. write_then_read at step -1), scheduled via schedule().
         write_accesses = [a for a in accesses if a.op == "W"]
