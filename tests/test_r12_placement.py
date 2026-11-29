@@ -516,3 +516,24 @@ def test_verification_timeline_uses_bucketed_frontiers_and_requires_one_stack(pr
 
     with pytest.raises(ValueError, match="one stack only"):
         build_timeline(replace(cfg, stacks=2), geo, workload, steps=2, step_s=.01)
+
+
+def test_r12_options_reach_cli_from_structured_config():
+    from hbf.cli import batch_spec, build_run_parser
+    from hbf.lifetime.cli import build_parser, configure
+    from hbf.run import config_to_lifetime_argv, config_to_run_argv
+
+    run_config = {"placement": {"alloc": "packed", "prefix_scope": "global", "frontiers": "output_len",
+                                "lifetime_bucket_bounds": [32, 128]}}
+    batch, _ = batch_spec(build_run_parser().parse_args(config_to_run_argv(run_config)), 1)
+    assert (batch.prefix_scope, batch.frontiers, batch.lifetime_bucket_bounds) == ("global", "output_len", (32, 128))
+
+    lifetime = {"lifetime": {"hours": 2, "prefix_scope": "global", "prefill_write_model": "arrival",
+                             "prefill_transfer_gb_s": .125, "lifetime_bucket": "output_len",
+                             "lifetime_bucket_bounds": [32, 128], "evict_watermark": .75,
+                             "compact_watermark": .90, "admission_cap": True}}
+    parsed = configure(build_parser().parse_args(config_to_lifetime_argv(lifetime)))
+    assert (parsed["prefix_scope"], parsed["prefill_write_model"], parsed["prefill_transfer_gb_s"]) == (
+        "global", "arrival", .125)
+    assert (parsed["lifetime_bucket"], parsed["lifetime_bucket_bounds"]) == ("output_len", (32, 128))
+    assert (parsed["evict_watermark"], parsed["compact_watermark"], parsed["admission_cap"]) == (.75, .90, True)

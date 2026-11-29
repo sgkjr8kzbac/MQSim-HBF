@@ -45,6 +45,7 @@ from random import Random
 
 import numpy as np
 
+from ...config_options import cli_option, comma_ints, validate_choices
 from ...device.address import block_and_page, join_stacks, place
 from ..trace.synthetic import share
 from ..trace.tokens import Access
@@ -77,41 +78,42 @@ class BatchRequest:
 class BatchSpec:
     """B requests across 1 or N stacks and how they are placed (see the module docstring)."""
     requests: tuple
-    allocation: str = "packed"
-    partition: str = "none"
+    allocation: str = cli_option("packed", flag="alloc", cli_default=None, choices=ALLOCATIONS,
+                                 help="KV allocation policy (packed by default for multi-request batches)")
+    partition: str = cli_option("none", choices=PARTITIONS, help="bank grouping for each request")
     intra: str = "striped_contiguous"
-    flush_order: str = "rotate"
-    block_tokens: int | None = None
-    free_order: str = "fresh"
-    align: str = "stagger"
-    frontiers: str = "single"
-    prefix_tokens: int = 0
-    prefix_groups: int = 1
-    prefix_reads: str = "coalesced"
-    prefix_scope: str = "stack"
+    flush_order: str = cli_option("rotate", choices=FLUSH_ORDERS, help="decode flush layer order")
+    block_tokens: int | None = cli_option(None, type=int, help="tokens per vLLM block")
+    free_order: str = cli_option("fresh", help="initial vLLM free queue, fresh or shuffled:<seed>")
+    align: str = cli_option("stagger", choices=ALIGNS, help="write alignment for packed and dedicated entries")
+    frontiers: str = cli_option("single", choices=FRONTIERS, aliases=("ext.kv_terms.frontiers",),
+                                help="separate writes by tensor class or by lifetime bucket")
+    prefix_tokens: int = cli_option(0, type=int, aliases=("ext.kv_terms.prefix_tokens",),
+                                    help="shared prefix tokens per group")
+    prefix_groups: int = cli_option(1, type=int, aliases=("ext.kv_terms.prefix_groups",),
+                                    help="number of shared prefix groups")
+    prefix_reads: str = cli_option("coalesced", choices=PREFIX_READS, aliases=("ext.kv_terms.prefix_reads",),
+                                   help="coalesced or per-request shared prefix reads")
+    prefix_scope: str = cli_option("stack", choices=PREFIX_SCOPES, help="prefix replica scope")
     kv_spec: object | None = None
     stack_policy: str = "striped"
     stack_assign: str = "least_loaded"
-    lifetime_bucket_bounds: tuple = (64, 256, 1024)
-    lifetime_bucket_window: int = 64
+    lifetime_bucket_bounds: tuple = cli_option((64, 256, 1024), parse=comma_ints,
+                                               help="comma-separated output-token bucket thresholds")
+    lifetime_bucket_window: int = cli_option(64, type=int, help="start-time bucket width in decode steps")
 
     def __post_init__(self):
         if not self.requests or any(type(r.prompt) is not int or r.prompt <= 0 or type(r.generated) is not int
                                     or r.generated < 0 for r in self.requests):
             raise ValueError("A batch needs requests with a positive prompt and nonnegative generated tokens")
-        if self.allocation not in ALLOCATIONS or self.partition not in PARTITIONS:
-            raise ValueError(f"allocation must be one of {ALLOCATIONS} and partition one of {PARTITIONS}")
-        if self.flush_order not in FLUSH_ORDERS or self.intra not in LAYOUTS:
-            raise ValueError(f"flush_order must be one of {FLUSH_ORDERS} and intra a layout name")
+        validate_choices(self)
+        if self.intra not in LAYOUTS:
+            raise ValueError("intra must name a layout")
         if self.partition != "none" and self.allocation not in ("dedicated", "packed"):
             raise ValueError("partition applies to the dedicated and packed allocations")
-        if self.align not in ALIGNS:
-            raise ValueError(f"align must be one of {ALIGNS}")
         if not (self.free_order == "fresh" or self.free_order.startswith("shuffled:")
                 and self.free_order[9:].isdigit()):
             raise ValueError("free_order must be fresh or shuffled:<seed>")
-        if self.frontiers not in FRONTIERS:
-            raise ValueError(f"frontiers must be one of {FRONTIERS}")
         if self.frontiers != "single" and self.allocation not in ("dedicated", "packed"):
             raise ValueError(f"frontiers={self.frontiers!r} applies to the dedicated and packed allocations")
         if type(self.lifetime_bucket_window) is not int or self.lifetime_bucket_window < 1:
@@ -120,15 +122,8 @@ class BatchSpec:
             raise ValueError("prefix_tokens must be a nonnegative integer")
         if type(self.prefix_groups) is not int or self.prefix_groups < 1:
             raise ValueError("prefix_groups must be a positive integer")
-        if self.prefix_reads not in PREFIX_READS:
-            raise ValueError(f"prefix_reads must be one of {PREFIX_READS}")
-        if self.prefix_scope not in PREFIX_SCOPES:
-            raise ValueError(f"prefix_scope must be one of {PREFIX_SCOPES}")
-        if self.stack_policy not in STACK_POLICIES:
-            raise ValueError(f"stack_policy must be one of {STACK_POLICIES}")
-        if self.stack_assign not in STACK_ASSIGNMENTS:
-            raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")
-
+        if self.stack_policy not in STACK_POLICIES or self.stack_assign not in STACK_ASSIGNMENTS:
+            raise ValueError(f"stack_policy must be one of {STACK_POLICIES} and stack_assign one of {STACK_ASSIGNMENTS}")
         if self.frontiers == "class" or self.prefix_tokens > 0 or self.kv_spec is not None:
             from ...registry import REGISTRY
             REGISTRY.get_hook("placement_k7", required=True).validate_spec(self)

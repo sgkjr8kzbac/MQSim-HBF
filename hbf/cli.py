@@ -11,6 +11,7 @@ from .backends.mqsim.run import simulate
 from .backends.mqsim.schedule import batches_from_trace, unwritten_reads
 from .backends.rounds.analysis import (GROUP_SENSES, HOST_ORDERS, READ_UNITS, Protocol, analyze_trace, check_group,
                                        check_protocol, plane_geometry)
+from .config_options import add_options, option_values
 from .device.config import MAX_BATCH_PAGES, load, topology_name as _topology_name
 from .frontend.addrtrace import TraceValidator, iter_trace, write_trace
 from .frontend.kv.layouts import LAYOUTS
@@ -471,34 +472,13 @@ def build_run_parser(prog="python -m hbf run"):
     parser.add_argument("--write-order", choices=("read_first", "fifo"),
                         help="HBF write/read chip service order under T-HBFW2 (read_first default, or fifo)")
     batch = parser.add_argument_group("request placement (multi-request KV placement)")
-    batch.add_argument("--alloc", choices=("dedicated", "packed", "vllm_pool"), default=None,
-                       help="how each request's KV is placed: packed (default for multi-request batches), "
-                            "dedicated segments, or vLLM-style block pools")
-    batch.add_argument("--partition", choices=("none", "channel", "die"), default="none",
-                       help="dedicated/packed: stripe each request over all banks, or keep it in one host "
-                            "channel (64 banks) or one die (16 banks)")
+    from .frontend.kv.placement import BatchSpec
+    add_options(batch, BatchSpec)
     batch.add_argument("--contexts", help="prompt tokens of each request of a stack, comma separated "
                                           "(default: --context for every request)")
     batch.add_argument("--generated", default="0",
                        help="tokens generated so far by each request (one value or a comma separated list); "
                             "full pages are flushed to HBF, the partial page stays in HBM")
-    batch.add_argument("--flush-order", choices=("rotate", "layer"), default="rotate",
-                       help="page order of a decode flush: start at layer (flush mod L) or always at layer 0")
-    batch.add_argument("--align", choices=("stagger", "row"), default="stagger",
-                       help="dedicated/packed: start the k-th request k * banks / n pages into its row (stagger) "
-                            "or at bank 0 of a row")
-    batch.add_argument("--block-tokens", type=int, help="vllm_pool: tokens per vLLM block (default: largest "
-                                                        "tokens per page)")
-    batch.add_argument("--free-order", default="fresh", help="vllm_pool: fresh (ascending ids) or shuffled:<seed>")
-    batch.add_argument("--frontiers", choices=("single", "class"), default="single",
-                       help="dedicated/packed: single write frontier, or class (separate frontiers for short-lived "
-                            "sliding-window tensors, long-lived tensors, and shared prefixes)")
-    batch.add_argument("--prefix-tokens", type=int, default=0,
-                       help="shared prefix tokens per prefix group written once and aliased across sharing requests")
-    batch.add_argument("--prefix-groups", type=int, default=1,
-                       help="number of distinct shared-prefix groups (request r joins group r mod prefix_groups)")
-    batch.add_argument("--prefix-reads", choices=("coalesced", "per_request"), default="coalesced",
-                       help="shared prefix read model: coalesced (once per step, default) or per_request")
     batch.add_argument("--check-writes", action="store_true",
                        help="check the batch's write history against the per-block write order of OCP section "
                             "5.4.1 and report skips, overlaps and erases of live blocks")
@@ -530,9 +510,8 @@ def batch_spec(args, per_stack, *, default_alloc=None):
                           or args.frontiers != "single" or args.prefix_tokens != 0 or args.check_writes)
     if alloc is None and not requires_placement:
         return None, max(prompts)
-    spec = BatchSpec(tuple(BatchRequest(p, g) for p, g in zip(prompts, generated)), alloc or "packed", args.partition,
-                     args.layout, args.flush_order, args.block_tokens, args.free_order, args.align,
-                     args.frontiers, args.prefix_tokens, args.prefix_groups, args.prefix_reads)
+    options = option_values(args, BatchSpec) | {"allocation": alloc or "packed", "intra": args.layout}
+    spec = BatchSpec(tuple(BatchRequest(p, g) for p, g in zip(prompts, generated)), **options)
     return spec, max(prompts)
 
 
