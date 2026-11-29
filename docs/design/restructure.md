@@ -4,7 +4,7 @@
 > 起点：分支 `claude/hbf-kv-terms`，提交 `bd3b91c` 之后的文档提交。第一版经子代理对照代码审查后修订（第七节）。
 > 本文件取代 PLAN.md 里所有尚未开始的功能任务。R0–R8 完成前，不再增加新的研究功能。
 > 进度：R0–R9 已在 `refactor/modular` 上全部完成（579 项通过、3 项 xfail）。
-> 下一阶段（R10–R14）见 [phase5-plan.md](phase5-plan.md)。
+> 下一阶段（R10–R13）见 [phase5-plan.md](phase5-plan.md)。
 
 ## 一、已经定下的决定
 

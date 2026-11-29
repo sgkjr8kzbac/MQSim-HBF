@@ -2,7 +2,7 @@
 
 本文件记录研究目标、阶段安排、各模块状态和后续可认领的任务，供人与 agent 协作时使用。实验结果写在 [REPORT.md](REPORT.md)，用法写在 [README.md](README.md)，设计讨论记录在 [docs/design/](docs/design/)，参数来源在 [docs/research/params.md](docs/research/params.md)。
 
-最后更新：第 4 阶段整理与重构（[docs/design/restructure.md](docs/design/restructure.md) 的 **R0–R9**）已在 `refactor/modular` 分支全部完成（含 R7 Mooncake 公共请求级轨迹、R9 HBFSim 第二后端评估与 R8 文档收尾）。后端分工：MQSim-HBF 是单 stack 读干扰、刷新与寿命的主验证后端；轮数模型负责 MOCS、协议约束与参数扫描；HBFSim 是独立的交叉核对后端，第 5 阶段打补丁放宽其单 stack 几何限制后，用来核对多 stack。多 stack 的主力是轮数模型与寿命模型。下一阶段（R10–R14）见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md)。本地批量运行方法见 [docs/local-runs.md](docs/local-runs.md)。
+最后更新：第 4 阶段整理与重构（[docs/design/restructure.md](docs/design/restructure.md) 的 **R0–R9**）已在 `refactor/modular` 分支全部完成（含 R7 Mooncake 公共请求级轨迹、R9 HBFSim 第二后端评估与 R8 文档收尾）。后端分工：MQSim-HBF 是单 stack 读干扰、刷新与寿命的主验证后端；轮数模型负责 MOCS、协议约束与参数扫描；HBFSim 是独立的交叉核对后端，第 5 阶段打补丁放宽其单 stack 几何限制后，用来核对多 stack。多 stack 的主力是轮数模型与寿命模型。下一阶段（R10–R13）见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md)。本地批量运行方法见 [docs/local-runs.md](docs/local-runs.md)。
 
 ---
 
@@ -30,7 +30,7 @@
 | 2B | 写路径与寿命：请求放置与写序检查（M2）、写入干扰（M5）、寿命解析与事件模拟（M4）、R5 MQSim 写补丁核对、R6 时间线与全尺寸外推 | ✅ 核心完成（vLLM 空闲链表事件模拟与部分扫描实验待按需补全） |
 | 3 | 按 KV 大小公式逐项压缩（MLA、kvspec 分组、K4–K7、Loki/SparQ）；已在 R4 抽离为可选扩展 `hbf/ext/kv_terms/` | ✅ 代码完成并迁入 `hbf/ext/kv_terms/`（独立实验与报告待按需跑） |
 | 4 | 整理与重构（R0–R9）：基线冻结（`baseline-pre-refactor`）、R1 正确性修复与 `T-PERF`、R2 规范行为作默认、R3 分包与地址轨迹唯一接口、R4 微内核与扩展分离、R5 MQSim HBF 写补丁（`T-HBFW1`–`T-HBFW4`）、R6 寿命 MQSim 核对与全尺寸外推、R7 Mooncake 请求级轨迹接入、R9 HBFSim 第二独立后端评估、R8 文档重写 | ✅ **全部完成**（`579 passed, 3 xfailed`） |
-| 5 | R10 基础（prefill 计时修正、两种阻塞口径、几何可配置、HBFSim 补丁）；R11 多 stack（每请求一个 stack 与跨 stack 条带）；R12 放置与回收（`dedicated`、寿命分组、准入水位、前缀按块、prefill 写入到达过程）；R13 GPU 实测算子表计时；R14 五项实验方案。见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md) | ⏳ 进行中 |
+| 5 | R10 基础（prefill 计时修正、两种阻塞口径、几何可配置、HBFSim 补丁）；R11 多 stack（每请求一个 stack 与跨 stack 条带）；R12 放置与回收（`dedicated`、寿命分组、准入水位、前缀按块、prefill 写入到达过程）；R13 GPU 实测算子表计时；代码完成后再与用户讨论实验方案。见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md) | ⏳ 进行中 |
 | 2C / 后续 | GPU 真实模型 `access.csv` 导出（`hbf/frontend/trace/capture/`）与计时校准；HBM–HBF 动态分层；HBFSim 链路与 HBM 详细模拟 | ⏳ 以后需要时 |
 
 ### 重构后核心模块状态
