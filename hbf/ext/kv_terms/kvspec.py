@@ -24,6 +24,7 @@ from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 
 from ...frontend.kv.layouts import Layout
+from ...frontend.kv.placement import _peak_live_owners, _striped_gap
 from ...frontend.kv.tensors import TensorSpec
 from ...lifetime.geometry import shared_read_pages
 
@@ -331,38 +332,6 @@ def combine(own, group, context):
     (a, b), (c, d) = _absolute(own, context), _absolute(group, context)
     lo, hi = max(a, c), min(b, d)
     return (lo, hi) if lo < hi else EMPTY
-
-
-def _peak_live_owners(alias):
-    """Peak number of simultaneously live aliased owners during layer-by-layer execution."""
-    spans = {}
-    for consumer, owner in alias:
-        lo, hi = spans.get(owner, (owner, owner))
-        spans[owner] = (min(lo, consumer), max(hi, consumer))
-    return max((sum(lo <= point <= hi for lo, hi in spans.values()) for point, _ in spans.values()), default=0)
-
-
-def _striped_gap(units, counts):
-    """Inter-region gap for striped placement of one layer without bank collisions."""
-    if sum(counts) <= units:
-        return 0
-    base = max(units // len(counts), 1)
-    target = min(len(counts), units)
-
-    def distinct(gap):
-        pos, seen = 0, set()
-        for n, count in enumerate(counts):
-            pos += gap if n else 0
-            seen.add(pos % units)
-            pos += count
-        return len(seen)
-
-    if distinct(base) == target:
-        return base
-    for candidate in (0, base + 1, max(base - 1, 1)):
-        if distinct(candidate) == target:
-            return candidate
-    return max((0, base, base + 1), key=distinct)
 
 
 class GroupedLayout(Layout):

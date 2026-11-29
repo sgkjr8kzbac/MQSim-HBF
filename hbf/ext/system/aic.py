@@ -136,6 +136,15 @@ def _generation_attn_sol_ms(
 # Generic 3-axis Grid resolver (context & generation attention)
 # ---------------------------------------------------------------------------
 
+def _first_lane_grid(lanes, grids, key):
+    """The grid for ``key`` in the first lane (kernel source) that has one, or None."""
+    for lane in lanes:
+        grid = grids.get(lane, {}).get(key)
+        if grid is not None:
+            return grid
+    return None
+
+
 class _GridMiss(Exception):
     pass
 
@@ -672,11 +681,7 @@ class AicTableSet:
         lanes, grids = self._load_context_attention()
         nkv_lookup = 0 if num_heads == num_kv_heads else int(num_kv_heads)
         skey = (kv_dtype, fmha_dtype, nkv_lookup, int(head_dim), int(window_size))
-        grid = None
-        for lane in lanes:
-            grid = grids.get(lane, {}).get(skey)
-            if grid is not None:
-                break
+        grid = _first_lane_grid(lanes, grids, skey)
         if grid is None:
             return None
 
@@ -710,11 +715,7 @@ class AicTableSet:
         lanes, grids = self._load_generation_attention()
         nkv_lookup = 0 if num_heads == num_kv_heads else int(num_kv_heads)
         skey = (kv_dtype, nkv_lookup, int(head_dim), int(window_size))
-        grid = None
-        for lane in lanes:
-            grid = grids.get(lane, {}).get(skey)
-            if grid is not None:
-                break
+        grid = _first_lane_grid(lanes, grids, skey)
         if grid is None:
             return None
 

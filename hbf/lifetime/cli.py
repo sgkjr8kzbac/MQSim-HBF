@@ -6,9 +6,7 @@ import json
 import math
 import sys
 from dataclasses import fields
-from datetime import datetime, timezone
 from pathlib import Path
-from uuid import uuid4
 
 from ..config_options import add_options, has_non_default, option_values
 from ..device.config import PARAMETERS, load as load_device_cfg
@@ -482,26 +480,14 @@ def summarize_run(directory, head_dim=None):
 
 
 
-def _parse_lifetime_argv(parser, argv):
-    """Parse optional CONFIG file + ``--set`` overrides, then apply explicit CLI flags."""
-    from ..run import apply_overrides, config_to_lifetime_argv, load_config, split_config_and_overrides
-    tokens = list(sys.argv[1:] if argv is None else argv)
-    config_path, overrides, rest = split_config_and_overrides(tokens)
-    if config_path is None and not overrides:
-        return parser.parse_args(tokens)
-    cfg_dict = load_config(config_path) if config_path is not None else {}
-    cfg_dict = apply_overrides(cfg_dict, overrides)
-    return parser.parse_args(config_to_lifetime_argv(cfg_dict) + rest)
-
-
 def main(argv=None):
+    from ..run import config_to_lifetime_argv, default_run_dir, parse_config_and_flags
     parser = build_parser()
     try:
-        args = _parse_lifetime_argv(parser, argv)
+        args = parse_config_and_flags(parser, argv, config_to_lifetime_argv)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    directory = args.output or Path("runs") / f"endurance-{now}-{uuid4().hex[:8]}"
+    directory = args.output or default_run_dir("endurance-")
     try:
         config = configure(args)
         run(directory, **config)

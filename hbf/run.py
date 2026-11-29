@@ -1,136 +1,54 @@
 """Unified configuration loading (TOML/JSON), ``--set`` overrides, and run/check helpers."""
 import csv
 import json
+import sys
 import tomllib
+from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from .config_options import config_keys, tuple_flags
 from .frontend.kv.placement import BatchSpec
 from .frontend.weights import WeightOptions
 from .lifetime.sim.options import SimOptions
 
+
+def _section_keys(section, names):
+    """Config keys ``<section>.<name>`` that map to the CLI option of the same name."""
+    return {f"{section}.{name}": name for name in names.split()}
+
+
 SECTIONS = ("device", "trace", "kv", "placement", "backend", "lifetime", "ext")
 
-# Mapping from dotted config key -> hbf run option key (underscore form of long CLI flag).
+# Dotted config key -> hbf run option key (underscore form of the long CLI flag).
 RUN_KEY_MAP = {
-    # [device]
-    "device.topology": "topology",
-    "device.aggregate_gb_s": "aggregate_gb_s",
-    "device.planes": "planes",
-    "device.plane_rule": "plane_rule",
-    "device.read_plane_ns": "read_plane_ns",
-    "device.coalesce_ns": "coalesce_ns",
-    "device.cache_read": "cache_read",
-    "device.read_ns": "read_ns",
-    "device.program_ns": "program_ns",
-    "device.erase_ns": "erase_ns",
-    "device.pages_per_block": "pages_per_block",
-    "device.blocks_per_plane": "blocks_per_plane",
-    "device.batch_pages": "batch_pages",
-    # [trace]
-    "trace.mode": "mode",
-    "trace.steps": "steps",
-    "trace.seed": "seed",
-    "trace.fraction": "fraction",
-    "trace.count": "count",
-    "trace.unit": "unit",
-    "trace.hot_fraction": "hot_fraction",
-    "trace.hot_units": "hot_units",
-    "trace.select_tokens": "select_tokens",
-    "trace.access_csv": "access_csv",
-    "trace.physical": "physical",
-    "trace.prefill": "prefill",
-    "trace.plane_group": "plane_group",
+    **_section_keys("device", "topology aggregate_gb_s planes plane_rule read_plane_ns coalesce_ns cache_read read_ns "
+                    "program_ns erase_ns pages_per_block blocks_per_plane batch_pages"),
+    **_section_keys("trace", "mode steps seed fraction count unit hot_fraction hot_units select_tokens access_csv "
+                    "physical prefill plane_group mocs read_burst read_unit host_order ucie_grade group_sense"),
     "trace.plane_groups": "plane_group",
-    "trace.mocs": "mocs",
-    "trace.read_burst": "read_burst",
-    "trace.read_unit": "read_unit",
-    "trace.host_order": "host_order",
-    "trace.ucie_grade": "ucie_grade",
-    "trace.group_sense": "group_sense",
-    # [kv]
-    "kv.model": "model",
-    "kv.layers": "layers",
-    "kv.heads": "heads",
-    "kv.head_dim": "head_dim",
-    "kv.context": "context",
-    "kv.format": "format",
-    "kv.tensors": "tensors",
-    "kv.layout": "layout",
-    "kv.density": "density",
-    # [placement]
-    "placement.batch": "batch",
-    "placement.stacks": "stacks",
-    "placement.contexts": "contexts",
-    "placement.generated": "generated",
-    "placement.check_writes": "check_writes",
-    # [backend]
-    "backend.analysis_only": "analysis_only",
-    "backend.hbf_write": "hbf_write",
-    "backend.write_order": "write_order",
-    # [ext.system]
-    "ext.system.gpu": "gpu",
-    "ext.system.selection": "selection",
-    # [ext.kv_terms]
-    "ext.kv_terms.kv_spec": "kv_spec",
-    "ext.kv_terms.select_static": "select_static",
-    "ext.kv_terms.reuse": "reuse",
-    "ext.kv_terms.query_groups": "query_groups",
-    "ext.kv_terms.full_tensors": "full_tensors",
+    **_section_keys("kv", "model layers heads head_dim context format tensors layout density"),
+    **_section_keys("placement", "batch stacks contexts generated check_writes"),
+    **_section_keys("backend", "analysis_only hbf_write write_order"),
+    **_section_keys("ext.system", "gpu selection"),
+    **_section_keys("ext.kv_terms", "kv_spec select_static reuse query_groups full_tensors"),
     **config_keys(BatchSpec, "placement"),
     **config_keys(WeightOptions, "ext.system"),
 }
 
-# Mapping from dotted config key -> hbf lifetime option key.
+# Dotted config key -> hbf lifetime option key.
 LIFETIME_KEY_MAP = {
-    # [device]
-    "device.topology": "topology",
-    "device.pages_per_block": "pages_per_block",
-    "device.capacity_gib": "capacity_gib",
-    "device.ucie_grade": "ucie_grade",
-    "device.shared_link_gb_s": "shared_link_gb_s",
-    "device.read_ns": "read_ns",
-    "device.aggregate_gb_s": "aggregate_gb_s",
-    # [kv]
-    "kv.model": "model",
-    "kv.format": "format",
-    # [trace]
-    "trace.mode": "mode",
-    "trace.fraction": "fraction",
-    "trace.select_tokens": "select_tokens",
-    "trace.count": "count",
-    "trace.seed": "seed",
-    "trace.requests_csv": "requests_csv",
-    "trace.requests_format": "requests_format",
-    "trace.requests_retain_s": "requests_retain_s",
-    "trace.requests_prefix_mode": "requests_prefix_mode",
-    "trace.requests_max": "requests_max",
-    "trace.requests_no_loop": "requests_no_loop",
-    # [placement]
-    "placement.partition": "partition",
-    # [lifetime]
-    "lifetime.analytic": "analytic",
-    "lifetime.workload": "workload",
-    "lifetime.concurrency": "concurrency",
-    "lifetime.rate": "rate",
-    "lifetime.max_batch": "max_batch",
-    "lifetime.input_len": "input_len",
-    "lifetime.output_len": "output_len",
-    "lifetime.history": "history",
-    "lifetime.calls": "calls",
-    "lifetime.think_s": "think_s",
-    "lifetime.prefix_groups": "prefix_groups",
-    "lifetime.prefix_tokens": "prefix_tokens",
-    "lifetime.prefix_share": "prefix_share",
-    "lifetime.zipf": "zipf",
-    "lifetime.retain_s": "retain_s",
-    "lifetime.no_calibrate": "no_calibrate",
-    "lifetime.calibration_dir": "calibration_dir",
-    "lifetime.calib_context": "calib_context",
-    # [ext.system]
-    "ext.system.gpu": "gpu",
-    # [ext.kv_terms]
-    "ext.kv_terms.kv_spec": "kv_spec",
+    **_section_keys("device", "topology pages_per_block capacity_gib ucie_grade shared_link_gb_s read_ns "
+                    "aggregate_gb_s"),
+    **_section_keys("kv", "model format"),
+    **_section_keys("trace", "mode fraction select_tokens count seed requests_csv requests_format requests_retain_s "
+                    "requests_prefix_mode requests_max requests_no_loop"),
+    **_section_keys("placement", "partition"),
+    **_section_keys("lifetime", "analytic workload concurrency rate max_batch input_len output_len history calls "
+                    "think_s prefix_groups prefix_tokens prefix_share zipf retain_s no_calibrate calibration_dir "
+                    "calib_context"),
+    **_section_keys("ext.system", "gpu"),
+    **_section_keys("ext.kv_terms", "kv_spec"),
     **config_keys(SimOptions, "lifetime"),
     **config_keys(WeightOptions, "ext.system"),
 }
@@ -287,19 +205,23 @@ def config_to_lifetime_argv(config):
     return argv
 
 
-def _resolved_system_ext(gpu_name, options, *, selection=None):
-    """Serialize ``ext.system`` options; keep default dicts byte-identical to pre-R13."""
-    if options is None:
-        return None
-    out = {"gpu": gpu_name, "overlap": options.overlap, "kv_consume": options.kv_consume}
-    if selection is not None:
-        out["selection"] = selection
-    if options.weights != "hbm":
-        out["weights"] = options.weights
-        if options.weight_hbf_frac is not None:
-            out["weight_hbf_frac"] = options.weight_hbf_frac
-        if options.weight_hbf_layers is not None:
-            out["weight_hbf_layers"] = options.weight_hbf_layers
+def system_option_extras(options, weights=None, *, weights_in_trace=False):
+    """Non-default ``ext.system`` options (weights, timing, packaging) in their serialized order.
+
+    Default options give an empty dict, so default ``config.json`` and ``meta.json`` stay as they
+    were before R13. ``weights`` (a ``WeightOptions``) replaces the weight fields of ``options``;
+    ``weights_in_trace`` adds the ``weights_in_trace`` flag that ``meta.json`` carries.
+    """
+    w = options if weights is None else weights
+    out = {}
+    if w.weights != "hbm":
+        out["weights"] = w.weights
+        if weights_in_trace:
+            out["weights_in_trace"] = True
+        if w.weight_hbf_frac is not None:
+            out["weight_hbf_frac"] = w.weight_hbf_frac
+        if w.weight_hbf_layers is not None:
+            out["weight_hbf_layers"] = w.weight_hbf_layers
     if options.timing != "roofline":
         out["timing"] = options.timing
         if options.aic_framework is not None:
@@ -320,6 +242,16 @@ def _resolved_system_ext(gpu_name, options, *, selection=None):
         if options.strict_hbm_fit:
             out["strict_hbm_fit"] = True
     return out
+
+
+def _resolved_system_ext(gpu_name, options, *, selection=None):
+    """Serialize ``ext.system`` options for ``config.json``."""
+    if options is None:
+        return None
+    out = {"gpu": gpu_name, "overlap": options.overlap, "kv_consume": options.kv_consume}
+    if selection is not None:
+        out["selection"] = selection
+    return out | system_option_extras(options)
 
 
 def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, physical, tensors,
@@ -501,6 +433,26 @@ def split_config_and_overrides(tokens):
             rest.append(tok)
             i += 1
     return config_path, overrides, rest
+
+
+def parse_config_and_flags(parser, argv, to_argv):
+    """Parse an optional leading CONFIG file and ``--set`` overrides, then let explicit CLI flags win.
+
+    ``to_argv`` turns the merged config dict into argv tokens (``config_to_run_argv`` or
+    ``config_to_lifetime_argv``); ``argv`` of ``None`` means ``sys.argv[1:]``.
+    """
+    tokens = list(sys.argv[1:] if argv is None else argv)
+    config_path, overrides, rest = split_config_and_overrides(tokens)
+    if config_path is None and not overrides:
+        return parser.parse_args(tokens)
+    config = apply_overrides(load_config(config_path), overrides)
+    return parser.parse_args(to_argv(config) + rest)
+
+
+def default_run_dir(prefix=""):
+    """Default output directory of a run: ``runs/<prefix><UTC time>-<8 hex digits>``."""
+    now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
+    return Path("runs") / f"{prefix}{now}-{uuid4().hex[:8]}"
 
 
 def summarize_check(directory):

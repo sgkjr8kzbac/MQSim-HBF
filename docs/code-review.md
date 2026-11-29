@@ -25,20 +25,20 @@
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
-| B1 | `ext/kv_terms/kvspec.py:340-370` 与 `frontend/kv/placement.py:239-269` | `_peak_live_owners`、`_striped_gap` 两份逐字相同 | 扩展从核心导入（扩展可以依赖核心，反过来不行） | |
-| B2 | `lifetime/cli.py` 的 `_parse_lifetime_argv` 与 `cli.py` 的 `_parse_config_and_flags` | “配置文件 + `--set` + 命令行参数”的解析写了两份 | 合成一个，放在 `run.py`（配置模块） | |
-| B3 | `cli.py` 的 `pipeline`（`system_meta` 的 weights/timing/attach 三段）与 `run.py` 的 `_resolved_system_ext` | 非默认 `ext.system` 选项的序列化逻辑两份相同，改一处容易漏另一处 | 抽成一个函数，键的顺序保持不变 | |
-| B4 | `cli.py` 的 `configure`（`has_sel_realism`）与 `pipeline`（`has_selection_realism`） | 同一个“选择真实度”判断条件写了两遍 | 抽成一个函数 | |
-| B5 | `cli.py` 的 `pipeline` | 校验、收集地址轨迹的三个分支重复同样的 `TraceValidator`/`feed`/`write_trace`/`batches_from_trace`/`analyze_trace` | 合成一条路径，只在“流式不落盘”时不收集 chunk | |
-| B6 | `cli.py` 的 `_main_run` 与 `lifetime/cli.py` 的 `main` | 默认运行目录名（UTC 时间 + 8 位 uuid）的生成写了两份 | 放进 B2 的同一处 | |
-| B7 | `cli.py` 的 `configure` | 先把字典命名为 `given`，几行后又把函数命名为 `given`，前者被覆盖，读起来容易误会 | 字典改名 `device_flags` | |
+| B1 | `ext/kv_terms/kvspec.py:340-370` 与 `frontend/kv/placement.py:239-269` | `_peak_live_owners`、`_striped_gap` 两份逐字相同 | 扩展从核心导入（扩展可以依赖核心，反过来不行） | 已改（B 批） |
+| B2 | `lifetime/cli.py` 的 `_parse_lifetime_argv` 与 `cli.py` 的 `_parse_config_and_flags` | “配置文件 + `--set` + 命令行参数”的解析写了两份 | 合成一个，放在 `run.py`（配置模块） | 已改（B 批） |
+| B3 | `cli.py` 的 `pipeline`（`system_meta` 的 weights/timing/attach 三段）与 `run.py` 的 `_resolved_system_ext` | 非默认 `ext.system` 选项的序列化逻辑两份相同，改一处容易漏另一处 | 抽成一个函数，键的顺序保持不变 | 已改（B 批） |
+| B4 | `cli.py` 的 `configure`（`has_sel_realism`）与 `pipeline`（`has_selection_realism`） | 同一个“选择真实度”判断条件写了两遍 | 抽成一个函数 | 已改（B 批） |
+| B5 | `cli.py` 的 `pipeline` | 校验、收集地址轨迹的三个分支重复同样的 `TraceValidator`/`feed`/`write_trace`/`batches_from_trace`/`analyze_trace` | 合成一条路径，只在“流式不落盘”时不收集 chunk | 已改（B 批） |
+| B6 | `cli.py` 的 `_main_run` 与 `lifetime/cli.py` 的 `main` | 默认运行目录名（UTC 时间 + 8 位 uuid）的生成写了两份 | 放进 B2 的同一处 | 已改（B 批） |
+| B7 | `cli.py` 的 `configure` | 先把字典命名为 `given`，几行后又把函数命名为 `given`，前者被覆盖，读起来容易误会 | 字典改名 `device_flags` | 已改（B 批） |
 
 ### C. 接口面
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
-| C1 | `hbf/lifetime/__init__.py`、`hbf/lifetime/sim/__init__.py`、`hbf/ext/system/__init__.py` | 分别再导出 26、25、23 个名字，其中 26、19、14 个没有任何代码、测试、脚本或文档使用。导入任何 `hbf.lifetime.*` 子模块都会先加载整个包 | 只保留实际用到的名字，并写 `__all__`；`hbf.lifetime` 保留 `analytic`、`geometry_for`、`simulate`、`SimOptions` 作为对外入口 | |
-| C2 | `run.py` 的 `RUN_KEY_MAP`、`LIFETIME_KEY_MAP` | 手写的 98 个条目里，97 个是 `"节.键": "键"` 的恒等映射，只有 `trace.plane_groups` → `plane_group` 改了名 | 按节列出键名生成，改名的那一个单独写 | |
+| C1 | `hbf/lifetime/__init__.py`、`hbf/lifetime/sim/__init__.py`、`hbf/ext/system/__init__.py` | 分别再导出 26、25、23 个名字，其中 26、19、14 个没有任何代码、测试、脚本或文档使用。导入任何 `hbf.lifetime.*` 子模块都会先加载整个包 | 只保留实际用到的名字，并写 `__all__`；`hbf.lifetime` 保留 `analytic`、`geometry_for`、`simulate`、`SimOptions` 作为对外入口 | 已改（C 批） |
+| C2 | `run.py` 的 `RUN_KEY_MAP`、`LIFETIME_KEY_MAP` | 手写的 98 个条目里，97 个是 `"节.键": "键"` 的恒等映射，只有 `trace.plane_groups` → `plane_group` 改了名 | 按节列出键名生成，改名的那一个单独写 | 已改（C 批） |
 
 ### 已核实、不需要改的
 
@@ -48,12 +48,45 @@
 - **`frontend/kv/formats.py` 与 `ext/kv_terms/kvspec.py` 的 `parse_params`**：看着像，但后者允许字符串值、报错信息也不同，不合并。
 - **三个 `clipped` 闭包**（`frontend/trace/synthetic.py`、`ext/kv_terms/selection.py`、`frontend/kv/placement.py`）：签名和裁剪窗口不同，不合并。
 
+## 第二轮发现
+
+### E. `ext/system/evaluate.py` 的 `evaluate()`（不改结果）
+
+| 编号 | 位置 | 问题 | 改法 | 状态 |
+|---|---|---|---|---|
+| E1 | 每个 step 的循环里 | 全 HBM 基线的容量检查 `hbm_all_kv_cap` 与 step 无关，却每个 step 算一遍 | 提到循环外 | 已改（E 批） |
+| E2 | 每层权重读时间、LM head 权重读时间两处 | `_weight_hbf_time_ns` 的 9 个参数逐个重复写了两遍，另有 7 个只为这两处调用准备的局部变量 | 用一个 `functools.partial` 绑定公共参数 | 已改（E 批） |
+| E3 | 每层权重读时间 | 没有 HBF 权重时连写四个 `append(0.0)`，有时再写四个 `append` | 先把读时间和前半占比设为 0，只写一次 `append` | 已改（E 批） |
+| E4 | LM head 权重读时间 | 两个分支末尾重复给 `w_lm_by_kind` 赋同样两项 | 分支只算 `lm_est`、`lm_bound`，之后统一赋值 | 已改（E 批） |
+
+### G. 其他模块
+
+| 编号 | 位置 | 问题 | 改法 | 状态 |
+|---|---|---|---|---|
+| G1 | `ext/system/aic.py` 的 `query_context_attention_ms`、`query_generation_attention_ms` | “按 lane 顺序找第一个有该键的网格”的循环写了两遍 | 抽成 `_first_lane_grid` | 已改（E 批） |
+| G2 | `verify/timeline.py` 的 `build_timeline` | 一个函数 786 行，靠几十个嵌套闭包共享状态，相当于一个页级模拟器，难读、难测 | 建议改写成类（像 `lifetime/sim` 的 `Simulator` 那样拆成方法）。改动近 800 行，只有 R6、R7、R12 的校验测试用它，本分支不改 | 未改，记录 |
+| G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
+
+### F. 可能的问题（会改变输出，本分支不改，需要决定）
+
+| 编号 | 位置 | 现象 | 影响 |
+|---|---|---|---|
+| F1 | `evaluate()` 里 `link_bytes_l` | 权重在轨迹里（`weights_in_trace`）时，共享链路下限按 `burst_bytes × stacks` 计算，其中的 KV 部分乘的是 stacks；权重不在轨迹里时，KV 乘的是 `scale = B / ceil(B/N)`。B 能被 N 整除时两者相等；不能整除时，前者把 KV 多算了一点 | 只在同时满足“设了 `--shared-link-gb-s`、`--weights hbf/split`、B 不能被 stacks 整除”时出现，结果偏保守。要改的话写成 `kv_burst_l × scale + 该层权重总字节` |
+
 ### D. 待审查
 
-下面几个大模块还没有人工通读，第二轮再看：`ext/system/evaluate.py`（1284 行）、`frontend/kv/placement.py`（1261 行）、`ext/kv_terms/kvspec.py`（1066 行）、`ext/system/aic.py`（1017 行）、`lifetime/sim/engine.py`（942 行）、`frontend/trace/requests.py`（915 行）、`verify/timeline.py`（875 行）。
+下面几个大模块还没有人工通读：`frontend/kv/placement.py`（1261 行）、`ext/kv_terms/kvspec.py`（1066 行）、`ext/system/aic.py`（1017 行）、`lifetime/sim/engine.py`（942 行）、`frontend/trace/requests.py`（915 行）、`verify/timeline.py`（875 行）。
 
 ## 验证方法
 
 - 每项改完跑相关测试文件，每批（A、B、C）改完跑全量 pytest。
 - B3、B5 动到 `pipeline`。改前、改后各跑几组 `hbf run`（含 `--model`、`--weights split`、`--timing aic`、`--attach replace`），比较 `config.json`、`meta.json` 和 CSV，要求逐字节相同。
 - 动到 `ext/system` 时，跑一遍默认 `SystemOptions` 的 144 组对照（3 种 GPU × 8B/70B × bf16/kivi2 × 8K/128K × 两组 batch/stacks × 3 种 overlap），要求结果相同。
+- E 批改的是“权重放 HBF 但不在轨迹里”的分支，默认选项走不到，另加 576 组对照：2 种 GPU × 8B/70B × 8K/128K × 两组 batch/stacks（含不能整除的 30/4）× 3 种附加元数据（无、`ucie_grade`、`hbf_layer_ns=0`）× 3 种权重放法 × 4 种 overlap/kv_consume/共享链路组合。
+
+## 验证记录
+
+- **A 批：** 21 组运行与 master 基线逐字节相同。
+- **B、C 批：** 21 组运行逐字节相同；两组 sweep 网格（共 20 个点，走 `pipeline` 不落盘的流式分支）的 `summary.csv` 逐字节相同；`RUN_KEY_MAP`、`LIFETIME_KEY_MAP` 新旧字典相等。
+- **E 批（含 G1）：** 144 组默认选项对照、576 组权重对照都与改前相同；21 组运行逐字节相同（c8 确认走的是 AIC 查表）；`test_aic.py` 在有 AIC 表时 8 项通过。
+- **不涉及 MQSim 的 13 个测试文件**（system、sweep、batch、kvspec、selection、formats、imports、core_without_ext、packaging、engine、endurance、timing、interference）：387 passed。

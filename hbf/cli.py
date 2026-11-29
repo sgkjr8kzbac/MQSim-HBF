@@ -2,9 +2,7 @@
 import argparse
 import sys
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
 from pathlib import Path
-from uuid import uuid4
 
 from .backends.mqsim.build import build
 from .backends.mqsim.run import simulate
@@ -140,6 +138,15 @@ def subbatch_count(layer_rows, plane_groups):
     return sum(row["subbatches"] for row in layer_rows if row["group"] == plane_groups[0])
 
 
+def has_selection_realism(generation, mode):
+    """Whether the generator adds K5 selection realism (static or reused selection, query groups, full
+    tensors, channel selection), which grouped KV specs and request placement do not support yet."""
+    return bool(generation.get("select_static") or generation.get("reuse", 0)
+                or generation.get("query_groups", 1) != 1 or generation.get("full_tensors")
+                or generation.get("channels") is not None or generation.get("channel_groups")
+                or mode == "channel_select")
+
+
 def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", generation=None,
              input_csv=None, physical=False, tensors=None, plane_groups=(1,), prefill_layout=None,
              protocol=None, system=None, kv_format=None, requests=None, check_writes=False, kv_spec=None,
@@ -163,12 +170,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             k5.enrich_generation(kv_format, mode, generation)
     from .frontend.kv.placement import BatchSpec, PageTableLayout, check_write_order, generate_batch, place_batch
     placed = isinstance(requests, BatchSpec)
-    has_selection_realism = (generation.get("select_static") or generation.get("reuse", 0)
-                             or generation.get("query_groups", 1) != 1 or generation.get("full_tensors")
-                             or generation.get("channels") is not None or generation.get("channel_groups")
-                             or mode == "channel_select")
     has_density = tensors is not None and any(spec.density != 1 for spec in tensors)
-    if (kv_spec is not None or placed) and has_selection_realism:
+    if (kv_spec is not None or placed) and has_selection_realism(generation, mode):
         raise ValueError("select_static, reuse, query_groups, full_tensors and channel_select are not yet "
                          "supported with --kv-spec (or a hybrid/SSM model) or request placement")
     if (kv_spec is not None or placed or check_writes) and has_density:
@@ -224,6 +227,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     write_access(access_path, accesses)
     system_meta = None
     if system is not None:
+        from .run import system_option_extras
         contexts = [r.context for r in requests.requests] if isinstance(requests, BatchSpec) else None
         stored = layout.request_bytes(cfg) if kv_spec is not None else request_bytes(cfg, layout, system["heads"],
                                                                                          contexts)
@@ -232,33 +236,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             "model": system["model"].name, "gpu": system["gpu"].name, "batch": system["batch"],
             "stacks": system["stacks"], "analysis_batch": system["analysis_batch"], "selection": system["selection"],
             "kv_format": kv_format.name if kv_format else "tensors" if tensors else "bf16",
-            "overlap": so.overlap, "kv_consume": so.kv_consume}
-        if weights != "hbm":
-            system_meta["weights"] = weights
-            system_meta["weights_in_trace"] = True
-            if weight_hbf_frac is not None:
-                system_meta["weight_hbf_frac"] = weight_hbf_frac
-            if weight_hbf_layers is not None:
-                system_meta["weight_hbf_layers"] = weight_hbf_layers
-        if so.timing != "roofline":
-            system_meta["timing"] = so.timing
-            if so.aic_framework is not None:
-                system_meta["aic_framework"] = so.aic_framework
-            if so.aic_version is not None:
-                system_meta["aic_version"] = so.aic_version
-            if so.aic_tables_dir is not None:
-                system_meta["aic_tables_dir"] = str(so.aic_tables_dir)
-        if (so.attach != "cascade" or so.hbm_stacks is not None
-                or so.base_die_sram_mib != 64.0 or so.shared_link_gb_s is not None or so.strict_hbm_fit):
-            system_meta["attach"] = so.attach
-            if so.hbm_stacks is not None:
-                system_meta["hbm_stacks"] = so.hbm_stacks
-            if so.base_die_sram_mib != 64.0:
-                system_meta["base_die_sram_mib"] = so.base_die_sram_mib
-            if so.shared_link_gb_s is not None:
-                system_meta["shared_link_gb_s"] = so.shared_link_gb_s
-            if so.strict_hbm_fit:
-                system_meta["strict_hbm_fit"] = True
+            "overlap": so.overlap, "kv_consume": so.kv_consume} | system_option_extras(
+            so, WeightOptions(weights, weight_hbf_frac, weight_hbf_layers), weights_in_trace=True)
     fmt = kv_format
     if prefill_layout is None:
         prefill_layout = (binary is not None and cfg.planes > 1 and input_csv is None
@@ -288,30 +267,20 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             weights=weights, weight_hbf_frac=weight_hbf_frac, weight_hbf_layers=weight_hbf_layers,
             include_lm_head=True, prefill_weights=prefill_weights, stacks=eff_stacks,
         )
-        trace_meta = combined.meta
+        trace_meta, chunk_stream = combined.meta, combined.chunks
         weight_meta = trace_meta.get("weights")
-        chunks = combined.chunks
-        validator = TraceValidator(cfg, trace_meta["resident"])
-        for chunk in chunks:
+    validator = TraceValidator(cfg, trace_meta["resident"])
+
+    def validated(stream):
+        for chunk in stream:
             validator.feed(chunk)
-        if not skip_trace_files:
-            write_trace(directory, trace_meta, chunks)
-        batches = batches_from_trace(cfg, chunks) if needs_schedule else []
-        layer_rows, step_rows = analyze_trace(cfg, chunks, plane_groups, protocol, timing=True)
-    elif skip_trace_files and not needs_schedule:
-        validator = TraceValidator(cfg, trace_meta["resident"])
-        def _validated_stream():
-            for chunk in chunk_stream:
-                validator.feed(chunk)
-                yield chunk
+            yield chunk
+
+    if skip_trace_files and not needs_schedule:  # stream: neither trace files nor a schedule need the chunks
         batches = []
-        layer_rows, step_rows = analyze_trace(cfg, _validated_stream(), plane_groups, protocol, timing=True)
+        layer_rows, step_rows = analyze_trace(cfg, validated(chunk_stream), plane_groups, protocol, timing=True)
     else:
-        validator = TraceValidator(cfg, trace_meta["resident"])
-        chunks = []
-        for chunk in chunk_stream:
-            validator.feed(chunk)
-            chunks.append(chunk)
+        chunks = list(validated(chunk_stream))
         if not skip_trace_files:
             write_trace(directory, trace_meta, chunks)
         batches = batches_from_trace(cfg, chunks) if needs_schedule else []
@@ -578,14 +547,14 @@ def batch_spec(args, per_stack, *, default_alloc=None):
 
 def configure(args):
     """Pipeline arguments from parsed command-line arguments (raises ValueError on bad input)."""
-    given = {"aggregate_gb_s": args.aggregate_gb_s, "planes": args.planes, "plane_rule": args.plane_rule,
+    device_flags = {"aggregate_gb_s": args.aggregate_gb_s, "planes": args.planes, "plane_rule": args.plane_rule,
              "coalesce_ns": args.coalesce_ns, "read_plane_ns": args.read_plane_ns,
              "cache_read": args.cache_read or None, "read_ns": args.read_ns, "program_ns": args.program_ns,
              "erase_ns": args.erase_ns, "pages_per_block": args.pages_per_block,
              "blocks_per_plane": args.blocks_per_plane}
     # Only flags given on the command line override the topology's own settings (e.g. ocp).
     cfg = load(args.topology, batch_pages=args.batch_pages,
-               **{key: value for key, value in given.items() if value is not None})
+               **{key: value for key, value in device_flags.items() if value is not None})
     model = None
     if args.model is not None:
         from .models import load_model
@@ -704,16 +673,10 @@ def configure(args):
         if args.prefill or not args.analysis_only or args.mode == "write_then_read" or args.check_writes:
             raise ValueError("Tensor density < 1 requires --analysis-only with no writes or --check-writes")
     requests = (per_stack, heads)
-    has_sel_realism = bool(
-        generation.get("select_static") or generation.get("reuse", 0)
-        or generation.get("query_groups", 1) != 1 or generation.get("full_tensors")
-        or generation.get("channels") is not None or generation.get("channel_groups")
-        or args.mode == "channel_select"
-    )
     not_placeable = (
         args.access_csv is not None or args.prefill
         or args.mode not in ("dense", "uniform_tokens", "sink_recent")
-        or has_sel_realism or density != 1
+        or has_selection_realism(generation, args.mode) or density != 1
     )
     is_multi_or_placement = (
         per_stack > 1 or args.contexts is not None or str(args.generated) != "0"
@@ -752,18 +715,6 @@ def configure(args):
             "weight_hbf_layers": args.weight_hbf_layers, "model": model, "stacks": args.stacks}
 
 
-def _parse_config_and_flags(parser, argv, to_argv_fn):
-    """Parse optional CONFIG file + ``--set`` overrides, then let explicit CLI flags win."""
-    from .run import apply_overrides, load_config, split_config_and_overrides
-    config_path, overrides, rest = split_config_and_overrides(argv)
-    if config_path is None and not overrides:
-        return parser.parse_args(argv)
-    cfg_dict = load_config(config_path) if config_path is not None else {}
-    cfg_dict = apply_overrides(cfg_dict, overrides)
-    merged_argv = to_argv_fn(cfg_dict) + rest
-    return parser.parse_args(merged_argv)
-
-
 SUBCOMMANDS = ("run", "sweep", "lifetime", "check", "system", "interference")
 
 
@@ -784,18 +735,16 @@ def build_parser():
 
 
 def _main_run(argv, *, force_mqsim=False):
-    from .run import config_to_run_argv, summarize_check
+    from .run import config_to_run_argv, default_run_dir, parse_config_and_flags, summarize_check
     prog = "python -m hbf check" if force_mqsim else "python -m hbf run"
     parser = build_run_parser(prog=prog)
     try:
-        args = _parse_config_and_flags(parser, argv, config_to_run_argv)
+        args = parse_config_and_flags(parser, argv, config_to_run_argv)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if force_mqsim and args.analysis_only:
         parser.error("hbf check runs MQSim against the rounds backend; do not pass --analysis-only")
-    now = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    prefix = "check-" if force_mqsim else ""
-    directory = args.output or Path("runs") / f"{prefix}{now}-{uuid4().hex[:8]}"
+    directory = args.output or default_run_dir("check-" if force_mqsim else "")
     try:
         run = configure(args)
     except (OSError, TypeError, ValueError) as error:
