@@ -23,7 +23,7 @@
 | I5 | `pipeline` 里的改名和重复判断 | `8e00da3` |
 | M | `attach_weights` 按层缓存权重 LPA（G6） | `344b341` |
 
-- **结果：** 共改 40 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 41 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 171 行（+344、−515；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 
@@ -53,6 +53,7 @@
 | B7 | `cli.py` 的 `configure` | 先把字典命名为 `given`，几行后又把函数命名为 `given`，前者被覆盖，读起来容易误会 | 字典改名 `device_flags` | 已改（B 批） |
 | B8 | `ext/kv_terms/kvspec.py` 的 `_absolute` 与 `frontend/kv/placement.py` 的 `_clamp_window` | 把窗口（可为负的相对位置）换算成 `[0, context)` 内绝对区间的函数，两份函数体逐字相同（第二轮发现） | 扩展从核心导入 `_clamp_window` | 已改（第二轮） |
 | B9 | `frontend/kv/layouts.py` 的 `StripedContiguous.decode` 与 `ext/kv_terms/kvspec.py` 的 `GroupedLayout.decode` | 按区间表反查 LPA 的 7 行逐字相同（pylint 报出） | 抽成 `layouts.decode_region`，两处调用 | 已改（第二轮） |
+| B10 | `lifetime/clock.py` 的 `UCIE_PER_CHANNEL_GB_S` 与 `backends/rounds/analysis.py` 的 `UCIE_GRADES` | 同一张 OCP UCIe 等级每通道带宽表（48、94、188 GB/s）写了两份，一份 float、一份 int | `lifetime/clock.py` 从 `analysis.py` 导入 `UCIE_GRADES`（那里只用于浮点除法，用 int 结果相同；`analysis.py` 顶部只导入标准库，不会循环导入） | 已改（第二轮） |
 
 ### C. 接口面
 
@@ -137,9 +138,9 @@
 
 ### D. 审查覆盖范围
 
-- **逐行读过：** `cli.py`、`run.py`、`lifetime/cli.py`、`ext/system/evaluate.py`（`evaluate` 及其辅助函数）、`ext/system/clock.py`、`lifetime/analytic.py`、`frontend/weights.py` 的 `attach_weights`、`frontend/trace/requests.py` 的 Mooncake 导入。
-- **只看了结构或局部：** `lifetime/sim/engine.py`（`summary` 和剖析中的热点）、`ext/system/aic.py`（注意力查表）、`verify/timeline.py`（结构）、`backends/hbfsim/run.py`。
-- **只做了工具检查（ruff、vulture、pylint 重复检测、旧模块名脚本）：** 其余模块，包括 `frontend/kv/placement.py`（1261 行）、`ext/kv_terms/kvspec.py`（1066 行）。这两个是第 3、5 阶段反复审查过的核心，工具没报出重复或死代码。
+- **逐行读过：** `cli.py`、`run.py`、`lifetime/cli.py`、`ext/system/evaluate.py`（`evaluate` 及其辅助函数）、`ext/system/clock.py`、`lifetime/analytic.py`、`frontend/weights.py` 的 `attach_weights`、`frontend/addrtrace.py` 的 `iter_trace`、`frontend/trace/requests.py` 的 Mooncake 导入、`frontend/kv/placement.py` 的窗口辅助函数、`Segments` 的分配部分和 `check_write_order`。
+- **只看了结构或局部：** `lifetime/sim/engine.py`（`summary` 和剖析中的热点）、`ext/system/aic.py`（注意力查表）、`verify/timeline.py`（结构）、`backends/hbfsim/run.py`、`ext/kv_terms/kvspec.py`（与核心重复的部分）。
+- **只做了工具检查（ruff、vulture、pylint 重复检测、旧模块名脚本）：** 其余模块。
 
 ## 验证方法
 
@@ -159,6 +160,7 @@
 - **K 批（G5）：** 21 组运行、6 组 TPOT 时钟运行逐字节相同；把缓存上限临时设成 8（频繁清空）跑 0.3 小时，结果与不清空时逐字节相同。
 - **M 批（G6）：** 上面那组 70B 运行改前、改后所有输出文件逐字节相同（`addr.npz` 3.9 GB，用 `cmp` 比较）；21 组运行逐字节相同。
 - **N 批（G7、G8）：** 21 组运行逐字节相同；8B、32K 和 8B、8K 加 `--weights split` 的两组 `--prefill` 运行，所有输出与改前逐字节相同；直接调用 `build_timeline` 的 4 组配置（chat 工作负载 × packed、dedicated、replay 刷新、不对齐），生成的全部数组连同 dtype 与改前相同。
+- **B10：** 6 组 TPOT 时钟运行（其中一组 `--ucie-grade 1`）逐字节相同；576 组权重对照（含 `ucie_grade` 元数据）与改前相同。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。

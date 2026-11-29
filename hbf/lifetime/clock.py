@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..backends.rounds.analysis import UCIE_GRADES
 from .geometry import F1, geometry_for
 
 
@@ -59,15 +60,12 @@ class StepClock(ABC):
         """Return ``StepTime`` of one decode step, or ``None`` when ``contexts`` is empty."""
 
 
-UCIE_PER_CHANNEL_GB_S = {1: 48.0, 2: 94.0, 3: 188.0}  # OCP sections 5.1.2.1-5.1.2.3
-
-
 def stack_link_floor_ns(max_stack_bytes, total_bytes, *, ucie_grade=None, host_channels=16, shared_link_gb_s=None):
     """Link-bandwidth time floor (ns) for one layer: max(per-stack UCIe cap, shared aggregate link cap)."""
     floor = 0.0
     if ucie_grade is not None and max_stack_bytes > 0:
         eff_ch = min(host_channels, 8) if ucie_grade == 1 else host_channels
-        per_stack_gb_s = UCIE_PER_CHANNEL_GB_S[ucie_grade] * eff_ch
+        per_stack_gb_s = UCIE_GRADES[ucie_grade] * eff_ch  # per-channel GB/s (OCP 5.1.2.1-5.1.2.3) x channels
         floor = max(floor, float(max_stack_bytes) / per_stack_gb_s)
     if shared_link_gb_s is not None and total_bytes > 0:
         floor = max(floor, float(total_bytes) / float(shared_link_gb_s))
