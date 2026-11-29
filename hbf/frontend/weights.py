@@ -135,6 +135,16 @@ def resolve_weight_split(model, weights: str = "hbm", *, weight_hbf_frac: float 
     )
 
 
+def weight_pages_and_rounds(nbytes: float, *, stacks: int = 1, banks: int = 1,
+                            page_bytes: int = 4096) -> tuple[int, int]:
+    """Return ``(pages, rounds)`` for FLINT-striped resident weights across ``stacks * banks``."""
+    if nbytes <= 0:
+        return 0, 0
+    pages = math.ceil(nbytes / page_bytes)
+    rounds = math.ceil(pages / (stacks * banks))
+    return pages, rounds
+
+
 class WeightLayout:
     """FLINT-style deterministic striping of resident HBF weights across all stacks and banks.
 
@@ -158,14 +168,18 @@ class WeightLayout:
                 f"base_local ({base_local}) must be a multiple of cfg.units ({cfg.units}) under row stack_interleave"
             )
         self.base_local = base_local
-        self.layer_page_counts = tuple(
-            math.ceil(b / cfg.page_bytes) if b > 0 else 0 for b in self.split.layer_hbf_bytes
-        )
-        self.lm_head_page_count = (
-            math.ceil(self.split.lm_head_hbf_bytes / cfg.page_bytes)
-            if (self.include_lm_head and self.split.lm_head_hbf_bytes > 0)
-            else 0
-        )
+        layer_pr = [
+            weight_pages_and_rounds(b, stacks=cfg.stacks, banks=cfg.units, page_bytes=cfg.page_bytes)
+            for b in self.split.layer_hbf_bytes
+        ]
+        self.layer_page_counts = tuple(p for p, _ in layer_pr)
+        self.layer_rounds = tuple(r for _, r in layer_pr)
+        if self.include_lm_head and self.split.lm_head_hbf_bytes > 0:
+            self.lm_head_page_count, self.lm_head_rounds = weight_pages_and_rounds(
+                self.split.lm_head_hbf_bytes, stacks=cfg.stacks, banks=cfg.units, page_bytes=cfg.page_bytes,
+            )
+        else:
+            self.lm_head_page_count, self.lm_head_rounds = 0, 0
         # Assign contiguous cursor ranges [start, end) for each layer and LM head.
         offsets = []
         cursor = 0
