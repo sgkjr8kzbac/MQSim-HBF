@@ -118,8 +118,8 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         call_s = n_out * tpot
         if active is not None:
             new_b = max(1, round(active * call_s / (call_s + w.think_s))) if sessions else b
-        else:
-            new_b = max(1, round(w.rate / stacks * calls * call_s))
+        else:  # at most max_batch decode at once, as in the event simulation
+            new_b = min(w.max_batch, max(1, round(w.rate / stacks * calls * call_s)))
         if new_b == b:
             break
         b = new_b
@@ -129,6 +129,8 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         call_s = n_out * tpot
     if active is not None:
         calls_per_s = active / (call_s + w.think_s) if sessions else b / call_s
+    elif w.rate / stacks * calls * call_s > w.max_batch:  # overloaded: max_batch slots set the served rate
+        calls_per_s = b / call_s
     else:
         calls_per_s = w.rate / stacks * calls
     entry_rate = calls_per_s / calls

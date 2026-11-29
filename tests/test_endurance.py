@@ -1150,3 +1150,18 @@ def test_analytic_reports_tpot_of_the_reported_batch_when_iteration_does_not_con
     row = analytic(geometry, clock, w, x_values=(1e6,), align="none", **no_m5())[0]
     expected = clock.step(np.full(row["mean_batch"], 1024)).tpot_ns / 1e6
     assert row["mean_tpot_ms"] == pytest.approx(expected)
+
+
+def test_analytic_poisson_batch_is_capped_at_max_batch():
+    """F4: an overloaded Poisson workload runs at most max_batch requests per stack (as the event
+    simulation does), and is served at max_batch / call time instead of the arrival rate."""
+    geometry, _ = geometry_for(LLAMA8, "bf16")
+    tpot_ns = 40e6
+    w = Workload(input="fixed:1024", output="fixed:10", arrival="poisson", rate=1e5, max_batch=32)
+    row = analytic(geometry, ConstantClock(tpot_ns), w, x_values=(1e6,), align="none", **no_m5())[0]
+    call_s = 10 * tpot_ns / 1e9
+    assert row["mean_batch"] == 32
+    assert row["req_per_s"] == pytest.approx(32 / call_s)
+    light = Workload(input="fixed:1024", output="fixed:10", arrival="poisson", rate=5.0, max_batch=32)
+    row = analytic(geometry, ConstantClock(tpot_ns), light, x_values=(1e6,), align="none", **no_m5())[0]
+    assert row["mean_batch"] == 2 and row["req_per_s"] == pytest.approx(5.0)  # below max_batch: unchanged
