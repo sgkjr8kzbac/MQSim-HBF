@@ -1214,6 +1214,36 @@ R13 在 `hbf/ext/system/` 接入 NVIDIA AIConfigurator 实测算子表（固定�
 - **线性层主导的小上下文**（8K、`B=8`）：实测 GEMM 核开销使 8B 的 HBM / HBF TPOT 分别上调 `+16%` / `+12%`（70B 仅 `+2%～+4%`）。
 - **注意力主导的大上下文**（128K、`B=64`）：实测 FlashInfer decode 注意力达到 B200 HBM 带宽约 88–90%（高于 roofline 假设的 80% 折算系数），使 HBM 基线 TPOT 下降约 10–11%，而 HBF 侧仅变化 `+0.4%～+0.6%`，从而消除了此前报告指出的效率不对称，`8 stack HBF / HBM` 比值由 `0.84–0.85` 收敛至 `0.95`。
 
+### R13.5 封装配置、容量检查与 HBFSim + ServeLoop 交叉核对
+
+`hbf/ext/system/` 将 HBM 建模从 GPU 总容量/总带宽改为 `hbm_stacks × (hbm_stack_gb, hbm_stack_bw_gb_s)`（B200 默认 8 × 22.5 GB / 1,000 GB/s = 180 GB / 8 TB/s，H200 为 6 × 23.5 GB / 800 GB/s，H100-SXM 为 5 × 16 GB / 670 GB/s），新增三种装法 `attach = cascade | replace | hbf_only`（默认 `cascade` 保持输出逐字节不变）：
+- `cascade`：保留完整 HBM stack，HBF 外挂并可选受 R11 的 `shared_link_gb_s` 聚合链路上限约束；
+- `replace`：`hbm_stacks + hbf_stacks` 固定为封装总槽位（B200 为 8），HBM 容量与带宽按 `hbm_stacks` 线性缩放（AIC 查表在 `hbm_bw_scale < 1` 时按访存受限部分同步缩放），HBF 直连 GPU；
+- `hbf_only`：0 HBM stack，decode 暂存与激活值工作空间放进可配置的 base-die SRAM（`base_die_sram_mib × hbf_stacks`）。
+
+同时提供可复用的 [`check_hbm_capacity`](hbf/ext/system/evaluate.py)（统计权重、激活与工作空间、decode 暂存及 HBM 固定张量，支持 `weights_on_hbm_frac` 供 R14 复用；超限时给出细分用量并建议将权重迁至 HBF，见 [tests/test_packaging.py](tests/test_packaging.py)）。例如在 B200 上，Llama-3.1-8B（约 16 GB 权重）可放进 `replace 1+7`（22.5 GB HBM），而 Llama-3.1-70B（约 140 GB 权重）在 `replace 4+4`（90 GB）或 `1+7`（22.5 GB）均触发 HBM 超限告警。
+
+**HBFSim + ServeLoop 交叉核对（[scripts/r13_5_serveloop_crosscheck.py](scripts/r13_5_serveloop_crosscheck.py)、[evidence/r13-5-serveloop-crosscheck.csv](evidence/r13-5-serveloop-crosscheck.csv)）**：沿用固定提交 `hbf/serveloop.commit`（`7d5d7a4`）和 `hbf/hbfsim.commit`（`8ab183c`），直接使用 ServeLoop 未改动的 HBM4 + HBF 系统配置（`eight-stack-baseline.cfg`、`6hbm-2hbf.cfg`、`4hbm-4hbf.cfg`，每 stack HBM4 2,048 GB/s × 0.94 = 1,925 GB/s、HBF 256 plane / `tR=4,000 ns`），在 Llama-3.1-8B 与 70B（BF16 稠密读）上核对每步耗时与 HBM/HBF 带宽利用率（目标误差 ≤ 15%）：
+
+| 对照套件 | 模型 | 装法与配置 | `B` / `ctx` | HBFSim+ServeLoop 步时 (ms) | 本时钟步时 (ms) | 相对误差 | HBM 带宽占比（参 / 本） | HBF 带宽占比（参 / 本） |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| ServeLoop `all-hbm` | 8B | `cascade 8 HBM` | 4 / 4K | 1.180 | 1.114 | -5.61% | 94.4% / 100.0% | 0.0% / 0.0% |
+| ServeLoop `all-hbm` | 70B | `cascade 8 HBM` | 4 / 4K | 9.936 | 9.374 | -5.65% | 94.3% / 100.0% | 0.0% / 0.0% |
+| ServeLoop `all-hbm` | 8B | `replace 6 HBM` | 4 / 4K | 1.553 | 1.485 | -4.34% | 95.7% / 100.0% | 0.0% / 0.0% |
+| ServeLoop `all-hbm` | 70B | `replace 6 HBM` | 4 / 4K | 13.069 | 12.499 | -4.36% | 95.6% / 100.0% | 0.0% / 0.0% |
+| ServeLoop `all-hbm` | 8B | `replace 4 HBM` | 4 / 4K | 2.297 | 2.228 | -3.00% | 97.0% / 100.0% | 0.0% / 0.0% |
+| ServeLoop `all-hbm` | 70B | `replace 4 HBM` | 4 / 4K | 19.333 | 18.748 | -3.03% | 97.0% / 100.0% | 0.0% / 0.0% |
+| 混合（权重 HBM / KV HBF） | 8B | `cascade 8+8` | 8 / 8K | 5.783 | 5.103 | -11.77% | 16.9% / 19.1% | 70.8% / 80.3% |
+| 混合（权重 HBM / KV HBF） | 70B | `cascade 8+8` | 8 / 8K | 20.443 | 19.346 | -5.37% | 44.2% / 46.6% | 50.1% / 52.9% |
+| 混合（权重 HBM / KV HBF） | 8B | `cascade 8+8 (link 1536G)` | 8 / 8K | 7.385 | 6.567 | -11.08% | 13.3% / 14.8% | 75.7% / 85.2% |
+| 混合（权重 HBM / KV HBF） | 70B | `cascade 8+8 (link 1536G)` | 8 / 8K | 24.180 | 23.007 | -4.85% | 37.4% / 39.2% | 57.8% / 60.8% |
+| 混合（权重 HBM / KV HBF） | 8B | `replace 6+2` | 8 / 8K | 19.974 | 17.715 | -11.31% | 6.5% / 7.3% | 82.0% / 92.5% |
+| 混合（权重 HBM / KV HBF） | 70B | `replace 6+2` | 8 / 8K | 55.879 | 53.074 | -5.02% | 21.6% / 22.7% | 73.3% / 77.2% |
+| 混合（权重 HBM / KV HBF） | 8B | `replace 4+4` | 8 / 8K | 11.482 | 10.173 | -11.40% | 17.1% / 19.2% | 71.3% / 80.5% |
+| 混合（权重 HBM / KV HBF） | 70B | `replace 4+4` | 8 / 8K | 40.688 | 38.611 | -5.10% | 44.4% / 46.8% | 50.3% / 53.0% |
+
+全部 14 组最大绝对步时误差为 **11.77%**（满足 ≤ 15% 目标）：`all-hbm` 误差仅 3.0%–5.6%，混合配置中 70B 为 4.9%–5.4%、8B 为 11.1%–11.8%（差值主要来自 HBFSim `HBF_LOGICAL` 路径上的主机 HBM 映射表访问、ECC 解码与 224 B OOB 传输开销）。
+
 ## 规范一致性审查（OCP HBF v0.7.0）
 
 第 1 阶段之后，由两个子代理先后对照 OCP HBF 规范 v0.7.0 审查并互相核实，关键数字另行复算。页码取自规范 PDF 页脚。结论：独立 plane 的结果都有效；页在 plane 内的偏移不符合规范，影响所有 lockstep 和条带布局的结论；另有两项配置能力缺失和若干文档措辞问题。

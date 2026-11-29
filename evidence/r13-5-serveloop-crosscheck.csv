@@ -1,0 +1,15 @@
+suite,model,attach,hbm_stacks,hbf_stacks,shared_link_gb_s,batch,context,ref_step_ms,our_step_ms,step_err_pct,ref_hbm_bw_util_pct,our_hbm_bw_util_pct,ref_hbf_bw_util_pct,our_hbf_bw_util_pct,serveloop_commit,hbfsim_commit
+serveloop_all_hbm,llama-3.1-8b,cascade,8,8,,4,4096,1.18,1.114,-5.61,94.4,100.0,0.0,0.0,7d5d7a4b767d,8ab183cc5117
+serveloop_all_hbm,llama-3.1-70b,cascade,8,8,,4,4096,9.936,9.374,-5.65,94.35,100.0,0.0,0.0,7d5d7a4b767d,8ab183cc5117
+serveloop_all_hbm,llama-3.1-8b,replace,6,2,,4,4096,1.553,1.485,-4.34,95.66,100.0,0.0,0.0,7d5d7a4b767d,8ab183cc5117
+serveloop_all_hbm,llama-3.1-70b,replace,6,2,,4,4096,13.069,12.499,-4.36,95.64,100.0,0.0,0.0,7d5d7a4b767d,8ab183cc5117
+serveloop_all_hbm,llama-3.1-8b,replace,4,4,,4,4096,2.297,2.228,-3.0,97.0,100.0,0.0,0.0,7d5d7a4b767d,8ab183cc5117
+serveloop_all_hbm,llama-3.1-70b,replace,4,4,,4,4096,19.333,18.748,-3.03,96.98,100.0,0.0,0.0,7d5d7a4b767d,8ab183cc5117
+hbfsim_hybrid_kv_hbf,llama-3.1-8b,cascade,8,8,,8,8192,5.783,5.103,-11.77,16.93,19.1,70.82,80.27,7d5d7a4b767d,8ab183cc5117
+hbfsim_hybrid_kv_hbf,llama-3.1-70b,cascade,8,8,,8,8192,20.443,19.346,-5.37,44.2,46.65,50.09,52.93,7d5d7a4b767d,8ab183cc5117
+hbfsim_hybrid_kv_hbf,llama-3.1-8b,cascade,8,8,1536.0,8,8192,7.385,6.567,-11.08,13.26,14.84,75.73,85.16,7d5d7a4b767d,8ab183cc5117
+hbfsim_hybrid_kv_hbf,llama-3.1-70b,cascade,8,8,1536.0,8,8192,24.18,23.007,-4.85,37.37,39.23,57.82,60.77,7d5d7a4b767d,8ab183cc5117
+hbfsim_hybrid_kv_hbf,llama-3.1-8b,replace,6,2,,8,8192,19.974,17.715,-11.31,6.53,7.34,82.03,92.48,7d5d7a4b767d,8ab183cc5117
+hbfsim_hybrid_kv_hbf,llama-3.1-70b,replace,6,2,,8,8192,55.879,53.074,-5.02,21.56,22.67,73.3,77.18,7d5d7a4b767d,8ab183cc5117
+hbfsim_hybrid_kv_hbf,llama-3.1-8b,replace,4,4,,8,8192,11.482,10.173,-11.4,17.05,19.16,71.35,80.53,7d5d7a4b767d,8ab183cc5117
+hbfsim_hybrid_kv_hbf,llama-3.1-70b,replace,4,4,,8,8192,40.688,38.611,-5.1,44.42,46.75,50.33,53.04,7d5d7a4b767d,8ab183cc5117
