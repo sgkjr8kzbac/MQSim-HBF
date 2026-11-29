@@ -42,8 +42,8 @@ FINE_V1_OVERLAY: dict[str, object] = {
 
 
 def _channel_raw_bw_gb_s(cfg, geom: HbfSimGeometry, oob_bytes: int = DEFAULT_OOB_BYTES) -> float:
-    """Internal per-channel raw codeword bandwidth (payload + OOB) matching ``cfg.aggregate_gb_s``."""
-    payload_per_ch = cfg.aggregate_gb_s / geom.total_channels
+    """Internal per-channel raw codeword bandwidth (payload + OOB) matching ``cfg.aggregate_gb_s`` per stack."""
+    payload_per_ch = cfg.aggregate_gb_s / geom.channels_per_stack
     return payload_per_ch * (cfg.page_bytes + oob_bytes) / cfg.page_bytes
 
 

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..device.address import block_and_page, block_page, place
+from ..device.address import block_and_page, join_stack, place, split_stacks, stack_block_page
 from ..util import dump
 from .pages import LayerPages, iter_layer_pages, prefill_batches, schedule
 
@@ -87,6 +87,8 @@ def device_digest(cfg):
 def make_meta(cfg, *, layout_meta=None, config_meta=None, protocol=None, resident=()):
     return {
         "device_sha256": device_digest(cfg),
+        "stacks": cfg.stacks,
+        "stack_interleave": cfg.stack_interleave,
         "layout": layout_meta,
         "config": config_meta,
         "protocol": None if protocol is None else asdict(protocol),
@@ -108,11 +110,11 @@ class TraceValidator:
 
     def __init__(self, cfg, resident=()):
         self.cfg = cfg
-        self.cap = cfg.capacity_sectors // cfg.spp
+        self.cap = cfg.total_capacity_pages
         self.ppb = cfg.pages_per_block
         self.resident = tuple((int(lo), int(hi)) for lo, hi in resident)
         # Per-block state for blocks touched by W or D (lazily initialised from resident intervals):
-        # block_id -> [next_page, live_set]
+        # (stack, unit, block) -> [next_page, live_set]
         self._blocks = {}
 
     def _in_resident(self, lpa):
@@ -121,22 +123,23 @@ class TraceValidator:
                 return True
         return False
 
-    def _resident_pages_in_block(self, unit, block):
-        """Return set of pages [0..ppb) of (unit, block) that lie in ``self.resident``."""
+    def _resident_pages_in_block(self, stack, unit, block):
+        """Return set of pages [0..ppb) of (stack, unit, block) that lie in ``self.resident``."""
         if not self.resident:
             return set()
         pages = set()
         for p in range(self.ppb):
-            lpa = self.cfg.unit_lpa(unit, block * self.ppb + p)
+            local = self.cfg.unit_lpa(unit, block * self.ppb + p)
+            lpa = join_stack(self.cfg, stack, local)
             if self._in_resident(lpa):
                 pages.add(p)
         return pages
 
-    def _get_block(self, unit, block):
-        key = (unit, block)
+    def _get_block(self, stack, unit, block):
+        key = (stack, unit, block)
         state = self._blocks.get(key)
         if state is None:
-            live = self._resident_pages_in_block(unit, block)
+            live = self._resident_pages_in_block(stack, unit, block)
             nxt = (max(live) + 1) if live else 0
             state = [nxt, live]
             self._blocks[key] = state
@@ -170,45 +173,118 @@ class TraceValidator:
             counts = np.diff(np.append(idx, n))
             expected_pg = np.arange(n, dtype=np.int64) - np.repeat(idx, counts)
             if (sp == expected_pg).all():
+                st_arr = placed.stack[order]
                 u_arr = placed.unit[order]
                 b_in_plane = (placed.offset[order] // self.ppb)
                 for start_i, cnt in zip(idx.tolist(), counts.tolist()):
+                    st = int(st_arr[start_i])
                     u = int(u_arr[start_i])
                     b = int(b_in_plane[start_i])
-                    self._blocks[u, b] = [cnt, set(range(cnt))]
+                    self._blocks[st, u, b] = [cnt, set(range(cnt))]
                 return
         # General element-wise validation (handles mixed W/R/D, auto-erase, liveness).
         for op, lpa in zip(ops.tolist(), lpas.tolist()):
             if op not in VALID_OPS:
                 raise ValueError(f"Invalid address trace op {op!r}")
-            unit, block, page = block_page(self.cfg, lpa)
+            stack, unit, block, page = stack_block_page(self.cfg, lpa)
             if op == "R":
-                state = self._blocks.get((unit, block))
+                state = self._blocks.get((stack, unit, block))
                 if state is not None:
                     live = page in state[1]
                 else:
                     live = self._in_resident(lpa)
                 if not live:
-                    raise ValueError(f"Read of unwritten page LPA {lpa} (unit {unit}, block {block}, page {page}; "
-                                     "OCP section 5.4.3 / Table 12 error 0x7)")
+                    raise ValueError(f"Read of unwritten page LPA {lpa} (stack {stack}, unit {unit}, block {block}, "
+                                     f"page {page}; OCP section 5.4.3 / Table 12 error 0x7)")
             elif op == "D":
-                state = self._get_block(unit, block)
+                state = self._get_block(stack, unit, block)
                 state[1].discard(page)
             else:  # "W"
-                state = self._get_block(unit, block)
+                state = self._get_block(stack, unit, block)
                 nxt, live = state
                 if page == 0:
                     if live:
-                        raise ValueError(f"Write to page 0 of block ({unit}, {block}) would erase "
-                                         f"{len(live)} live pages (OCP section 5.4.1)")
+                        raise ValueError(f"Write to page 0 of block (stack {stack}, unit {unit}, block {block}) "
+                                         f"would erase {len(live)} live pages (OCP section 5.4.1)")
                     state[0] = 1
                     state[1] = {0}
                 else:
                     if page != nxt:
-                        raise ValueError(f"Out-of-order write to ({unit}, {block}, page {page}); "
-                                         f"expected page {nxt} (OCP section 5.4.1)")
+                        raise ValueError(f"Out-of-order write to (stack {stack}, unit {unit}, block {block}, "
+                                         f"page {page}); expected page {nxt} (OCP section 5.4.1)")
                     state[0] = page + 1
                     live.add(page)
+
+
+def trace_for_stack(cfg, trace: AddressTrace, stack_id: int) -> AddressTrace:
+    """Slice a multi-stack ``AddressTrace`` down to a single stack with stack-local LPAs.
+
+    Useful for single-stack MQSim verification of one stack of a multi-stack trace.
+    """
+    from dataclasses import replace
+    if not 0 <= stack_id < cfg.stacks:
+        raise ValueError(f"stack_id {stack_id} out of range [0, {cfg.stacks})")
+    single_cfg = replace(cfg, stacks=1)
+    resident_local = []
+    for lo, hi in trace.meta.get("resident", ()):
+        lo, hi = int(lo), int(hi)
+        if hi <= lo:
+            continue
+        if cfg.stacks == 1:
+            resident_local.append((lo, hi))
+        elif cfg.stack_interleave == "page":
+            first = lo + (stack_id - lo) % cfg.stacks
+            last = hi - 1 - (hi - 1 - stack_id) % cfg.stacks
+            if first <= last:
+                resident_local.append((first // cfg.stacks, last // cfg.stacks + 1))
+        elif cfg.stack_interleave == "request":
+            s_lo = stack_id * cfg.stack_capacity_pages
+            s_hi = (stack_id + 1) * cfg.stack_capacity_pages
+            a, b = max(lo, s_lo), min(hi, s_hi)
+            if a < b:
+                resident_local.append((a - s_lo, b - s_lo))
+        else:  # "row"
+            # Compute exact min/max local LPA for rows belonging to stack_id.
+            u = cfg.units
+            r_lo = lo // u
+            r_hi = (hi - 1) // u
+            first_r = r_lo + (stack_id - r_lo) % cfg.stacks
+            last_r = r_hi - (r_hi - stack_id) % cfg.stacks
+            if first_r <= last_r:
+                a = (first_r // cfg.stacks) * u + (lo % u if first_r == r_lo else 0)
+                b = (last_r // cfg.stacks) * u + ((hi - 1) % u if last_r == r_hi else u - 1) + 1
+                resident_local.append((a, b))
+    meta = dict(trace.meta)
+    meta["device_sha256"] = device_digest(single_cfg)
+    meta["stacks"] = 1
+    meta["resident"] = [[int(a), int(b)] for a, b in resident_local]
+    meta["source_stack"] = int(stack_id)
+    out_chunks = []
+    for ch in trace.chunks:
+        if not len(ch):
+            out_chunks.append(ch)
+            continue
+        stacks, local = split_stacks(cfg, ch.lpa)
+        mask = stacks == stack_id
+        if mask.any():
+            out_chunks.append(LayerChunk(
+                step=ch.step, layer=ch.layer,
+                subbatch=ch.subbatch[mask], request=ch.request[mask],
+                op=ch.op[mask], lpa=local[mask],
+                useful_bytes=ch.useful_bytes[mask], burst_bytes=ch.burst_bytes[mask],
+                burst_runs=ch.burst_runs[mask], cls=ch.cls[mask],
+                hbm_bytes=ch.hbm_bytes, attended_tokens=ch.attended_tokens,
+                attended_elements=ch.attended_elements, hbf_elements=ch.hbf_elements,
+                dequant_ops=ch.dequant_ops, tensor_tokens=ch.tensor_tokens,
+            ))
+        else:
+            out_chunks.append(LayerChunk(
+                step=ch.step, layer=ch.layer,
+                hbm_bytes=ch.hbm_bytes, attended_tokens=ch.attended_tokens,
+                attended_elements=ch.attended_elements, hbf_elements=ch.hbf_elements,
+                dequant_ops=ch.dequant_ops, tensor_tokens=ch.tensor_tokens,
+            ))
+    return AddressTrace(meta=meta, chunks=out_chunks)
 
 
 def validate(cfg, trace: AddressTrace):

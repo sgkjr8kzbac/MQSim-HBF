@@ -17,7 +17,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ...device.address import device_lpa, place
+from ...device.address import device_lpa, place, split_stack
 
 READ_BYTES_MODES = ("burst", "useful", "page")
 
@@ -135,7 +135,7 @@ def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
         planes_per_die = cfg.planes
 
     return HbfSimGeometry(
-        stacks=1,
+        stacks=cfg.stacks,
         channels_per_stack=total_ch,
         dies_per_channel=dies_per_ch,
         planes_per_die=planes_per_die,
@@ -184,10 +184,11 @@ def decode_physical_address(geom: HbfSimGeometry, byte_addr: int) -> tuple[int, 
 
 
 def physical_coords(cfg, lpa: int, *, geom: HbfSimGeometry | None = None) -> tuple[int, int, int, int, int, int]:
-    """Scalar ``(stack, channel, die, plane, block, page)`` of host ``lpa`` via ``device/address.py``."""
+    """Scalar ``(stack, channel, die, plane, block, page)`` of global host ``lpa`` via ``device/address.py``."""
     geom = hbfsim_geometry(cfg) if geom is None else geom
+    stack_idx, local = split_stack(cfg, lpa)
     if cfg.address_map == "ocp":
-        dev = device_lpa(cfg, lpa)
+        dev = device_lpa(cfg, local)
         cph = cfg.core_channels_per_host
         core_ch = dev % cfg.channels
         chip = (dev // cfg.channels) % cfg.chips
@@ -200,8 +201,9 @@ def physical_coords(cfg, lpa: int, *, geom: HbfSimGeometry | None = None) -> tup
             host_ch, die, plane = ch, 0, chip
         else:
             host_ch, die = ch, chip * cfg.dies + die_idx
-    stack, channel = divmod(host_ch, geom.channels_per_stack)
-    block, page = divmod(lpa // cfg.units, cfg.pages_per_block)
+    extra_stack, channel = divmod(host_ch, geom.channels_per_stack)
+    stack = stack_idx + extra_stack
+    block, page = divmod(local // cfg.units, cfg.pages_per_block)
     return stack, channel, die, plane, block, page
 
 
@@ -226,7 +228,7 @@ def physical_coords_array(cfg, lpas, *, geom: HbfSimGeometry | None = None):
             host_ch = placed.channel
             die = placed.die % (cfg.chips * cfg.dies)
             plane = placed.plane
-    stack = host_ch // geom.channels_per_stack
+    stack = placed.stack + host_ch // geom.channels_per_stack
     channel = host_ch % geom.channels_per_stack
     block = placed.offset // cfg.pages_per_block
     page = placed.offset % cfg.pages_per_block
@@ -244,10 +246,26 @@ def resident_block_count(cfg, resident) -> int:
     """Minimum prefix of blocks per plane ``[0, N)`` covering all ``resident`` LPA intervals."""
     if not resident:
         return 0
-    max_hi = max(int(hi) for _, hi in resident)
-    if max_hi <= 0:
+    max_offset = -1
+    for lo, hi in resident:
+        lo, hi = int(lo), int(hi)
+        if hi <= lo:
+            continue
+        last = hi - 1
+        if cfg.stacks == 1:
+            local_max = last
+        elif cfg.stack_interleave == "page":
+            local_max = last // cfg.stacks
+        elif cfg.stack_interleave == "row":
+            last_row = last // cfg.units
+            local_max = (last_row // cfg.stacks) * cfg.units + (last % cfg.units)
+        else:  # "request"
+            s_lo = lo // cfg.stack_capacity_pages
+            s_hi = last // cfg.stack_capacity_pages
+            local_max = (cfg.stack_capacity_pages - 1) if s_hi > s_lo else (last % cfg.stack_capacity_pages)
+        max_offset = max(max_offset, local_max // cfg.units)
+    if max_offset < 0:
         return 0
-    max_offset = (max_hi - 1) // cfg.units
     return int(max_offset // cfg.pages_per_block) + 1
 
 

@@ -24,6 +24,7 @@ MAX_PLANES = 64
 # None keeps upstream multi-plane grouping (same page index); see hbf/patches/T-PLANE.patch.
 PLANE_RULES = (None, "independent", "lockstep")
 ADDRESS_MAPS = ("cwdp", "ocp")
+STACK_INTERLEAVES = ("page", "row", "request")
 OCP_HOST_CHANNELS = 16  # section 4.1: "Support 16 host channels"
 
 
@@ -64,6 +65,8 @@ class Config:
     read_plane_ns: int | None = None
     cache_read: bool = False
     address_map: str = "cwdp"
+    stacks: int = 1
+    stack_interleave: str = "page"
 
     def __post_init__(self):
         if any(type(n) is not int or not 1 <= n <= 65535 for n in self.geometry):
@@ -83,6 +86,10 @@ class Config:
             raise ValueError("A coalescing window must be a positive integer with PRIORITY_OUT_OF_ORDER")
         if self.address_map not in ADDRESS_MAPS:
             raise ValueError(f"address_map must be one of {ADDRESS_MAPS}")
+        if type(self.stacks) is not int or self.stacks < 1:
+            raise ValueError("stacks must be a positive integer")
+        if self.stack_interleave not in STACK_INTERLEAVES:
+            raise ValueError(f"stack_interleave must be one of {STACK_INTERLEAVES}")
         if self.address_map == "ocp" and (
             self.dies != 1 or self.chips not in (1, 2) or (self.chips == 2 and self.channels % 2)
         ):
@@ -128,6 +135,21 @@ class Config:
     @property
     def units(self):
         return prod(self.geometry)
+
+    @property
+    def total_units(self):
+        """Total planes/banks across all stacks."""
+        return self.units * self.stacks
+
+    @property
+    def stack_capacity_pages(self):
+        """Logical 4 KiB pages of a single stack."""
+        return self.capacity_sectors // self.spp
+
+    @property
+    def total_capacity_pages(self):
+        """Logical 4 KiB pages across all stacks."""
+        return self.stack_capacity_pages * self.stacks
 
     @property
     def spp(self):
@@ -239,31 +261,41 @@ class Config:
         """Inverse of ``device_lpa``."""
         return _host_lpa(self, device)
 
+    def stack_and_local(self, lpa):
+        """Split a global host LPA into ``(stack, local_lpa)`` per ``stack_interleave``."""
+        from .address import split_stack
+        return split_stack(self, lpa)
+
     def host_channel(self, lpa):
         """Host (UCIe) channel of an LPA under the spec's 4 KiB interleave (Figure 3, n = 6).
 
         For ``cwdp`` with 16 or more MQSim channels the host channel is the MQSim channel modulo 16,
-        so 64x16 and 256x4 keep the spec's 16 host channels (and 16 MOCS budgets)."""
+        so 64x16 and 256x4 keep the spec's 16 host channels (and 16 MOCS budgets).
+        """
         if self.address_map == "cwdp" and self.channels % self.host_channels:
             raise ValueError("Host channels need a channel count that is a multiple of 16")
-        return lpa % self.host_channels
+        _, local = self.stack_and_local(lpa)
+        return local % self.host_channels
 
     def unit(self, lpa):
-        """Index of the MQSim (channel, chip, die, plane) that holds ``lpa``."""
-        return self.device_lpa(lpa) % self.units
+        """Index of the MQSim (channel, chip, die, plane) inside its stack that holds ``lpa``."""
+        _, local = self.stack_and_local(lpa)
+        return self.device_lpa(local) % self.units
 
     def lba(self, lpa):
-        """MQSim LBA of a host LPA (through ``device_lpa``)."""
-        if not 0 <= lpa < self.capacity_sectors // self.spp:
+        """MQSim LBA of a host LPA (within its stack, through ``device_lpa``)."""
+        if not 0 <= lpa < self.total_capacity_pages:
             raise ValueError(f"LPA {lpa} exceeds logical capacity")
-        return self.device_lpa(lpa) * self.spp
+        _, local = self.stack_and_local(lpa)
+        return self.device_lpa(local) * self.spp
 
     def physical(self, lpa):
         self.lba(lpa)
-        lpa = self.device_lpa(lpa)
+        _, local = self.stack_and_local(lpa)
+        dev = self.device_lpa(local)
         address = []
         for length in self.geometry:
-            lpa, index = divmod(lpa, length)
+            dev, index = divmod(dev, length)
             address.append(index)
         return tuple(address)
 
