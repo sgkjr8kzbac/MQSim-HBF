@@ -20,10 +20,9 @@ written once and die after W tokens, see design section 1); the SSM state is 2 M
 request. A budget is modelled as a compacted window [0, budget), so pages and rounds are right but
 the kept tokens' positions are not.
 """
-from bisect import bisect_right
 from dataclasses import dataclass, field, replace
 
-from ...frontend.kv.layouts import Layout
+from ...frontend.kv.layouts import Layout, decode_region
 from ...frontend.kv.placement import _clamp_window, _peak_live_owners, _striped_gap
 from ...frontend.kv.tensors import TensorSpec
 from ...lifetime.geometry import shared_read_pages
@@ -433,12 +432,7 @@ class GroupedLayout(Layout):
         return self.base + self._start_table[layer][t, head] + block
 
     def decode(self, lpa):
-        offset = lpa - self.base
-        index = bisect_right(self.regions, (offset, float("inf"))) - 1
-        if index < 0 or not 0 <= offset - self.regions[index][0] < self.block_counts[self.regions[index][2]]:
-            raise ValueError(f"LPA {lpa} is padding, not a page of the layout")
-        start, layer, t, head = self.regions[index]
-        return layer, head, t, offset - start
+        return decode_region(self, lpa)
 
     def request_bytes(self, cfg):
         """Stored KV per request: owner HBF pages plus permanent HBM-tier tensors (all-HBM baseline),

@@ -12,6 +12,16 @@ def numpy():
     return np
 
 
+def decode_region(layout, lpa):
+    """(layer, head, tensor, block) of ``lpa`` in a layout of sorted regions ``(start, layer, tensor, head)``."""
+    offset = lpa - layout.base
+    index = bisect_right(layout.regions, (offset, float("inf"))) - 1
+    if index < 0 or not 0 <= offset - layout.regions[index][0] < layout.block_counts[layout.regions[index][2]]:
+        raise ValueError(f"LPA {lpa} is padding, not a page of the layout")
+    start, layer, t, head = layout.regions[index]
+    return layer, head, t, offset - start
+
+
 class Layout:
     """Maps (layer, tensor index, head, block) to LPAs. A block is one page of one tensor.
 
@@ -179,12 +189,7 @@ class StripedContiguous(Layout):
         return self.base + self._start_table[layer][t, head] + block
 
     def decode(self, lpa):
-        offset = lpa - self.base
-        index = bisect_right(self.regions, (offset, float("inf"))) - 1
-        if index < 0 or not 0 <= offset - self.regions[index][0] < self.block_counts[self.regions[index][2]]:
-            raise ValueError(f"LPA {lpa} is padding, not a page of the layout")
-        start, layer, t, head = self.regions[index]
-        return layer, head, t, offset - start
+        return decode_region(self, lpa)
 
 
 class StripedStaggered(StripedContiguous):
