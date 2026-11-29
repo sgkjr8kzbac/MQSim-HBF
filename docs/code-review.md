@@ -26,7 +26,7 @@
 | N | G7、G8、G9：`--prefill` 不再白建批次、整页 chunk 辅助函数、`_emit_key` 拼接 | `9cff4ae`、`4521897`、`8a63e9a` |
 | 第二轮补充 | B10、B11：重复的 UCIe 带宽表和 `BURST_BYTES` | `1bce82a`、`3a5a3e6` |
 
-- **结果：** 共改 44 项（含 J1、J2 两处文档）；G2、G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 45 项（含 J1、J2 两处文档）；G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 227 行（+408、−635；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -92,7 +92,7 @@
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
 | G1 | `ext/system/aic.py` 的 `query_context_attention_ms`、`query_generation_attention_ms` | “按 lane 顺序找第一个有该键的网格”的循环写了两遍 | 抽成 `_first_lane_grid` | 已改（E 批） |
-| G2 | `verify/timeline.py` 的 `build_timeline` | 一个函数 786 行，靠几十个嵌套闭包共享状态，相当于一个页级模拟器，难读、难测 | 建议改写成类（像 `lifetime/sim` 的 `Simulator` 那样拆成方法）。改动近 800 行，只有 R6、R7、R12 的校验测试用它，本分支不改 | 未改，记录 |
+| G2 | `verify/timeline.py` 的 `build_timeline` | 一个函数 786 行，靠几十个嵌套闭包共享状态（含 8 个 `nonlocal` 计数器），相当于一个页级模拟器，难读、难测 | 改写成 `_Timeline` 类：共享状态成为属性，21 个嵌套函数成为方法，主循环拆成 `_step` 和 `run`；`build_timeline` 保留原签名，只构造对象并调用 `run()`。最长的方法现在是 99 行的 `__init__`（主要是参数检查和状态初始化），其余都在 75 行以内 | 已改（第三轮） |
 | G6 | `frontend/weights.py` 的 `attach_weights` | 性能：每个 (step, 层) 都重新生成该层权重的 LPA 数组，多 stack 时还要再切出 stack 0 的部分；每个 step 读的是同样的页。70B、`--weights hbf --stacks 4`、4 个 step 的运行里这部分约占 18%（剖析值） | 按层缓存。这组运行从 17.5 s 降到 16.3 s，step 越多省得越多。空 chunk 时多个 step 会共用同一个数组，现有代码里 LM head 的数组本来就这样共用，且查过没有原地修改 `lpa` 的代码 | 已改（M 批） |
 | G7 | `frontend/addrtrace.py` 的 `iter_trace`（`--prefill`） | 调用 `prefill_batches` 只为了它开头的基址对齐检查，却为布局的每一页建一个 `Request` 对象，随即 `del` 掉 | 把对齐检查抽成 `pages.check_prefill_base`，`iter_trace` 只调它。8B、32K、`--prefill` 的运行从 7.6 s 降到 6.7 s，所有输出逐字节相同；布局越大省得越多 | 已改（N 批） |
 | G8 | `frontend/addrtrace.py`（2 处）、`frontend/weights.py`（3 处）、`verify/timeline.py`（1 处） | “整页记录”的 `LayerChunk`（有效字节和突发字节都是一页、每条一个突发段）手写了 6 遍，每遍 9 个数组字段 | 加 `addrtrace.page_chunk`，6 处共用 | 已改（N 批） |
@@ -176,6 +176,7 @@
 - **M 批（G6）：** 上面那组 70B 运行改前、改后所有输出文件逐字节相同（`addr.npz` 3.9 GB，用 `cmp` 比较）；21 组运行逐字节相同。
 - **N 批（G7、G8）：** 21 组运行逐字节相同；8B、32K 和 8B、8K 加 `--weights split` 的两组 `--prefill` 运行，所有输出与改前逐字节相同；直接调用 `build_timeline` 的 4 组配置（chat 工作负载 × packed、dedicated、replay 刷新、不对齐），生成的全部数组连同 dtype 与改前相同。
 - **B10：** 6 组 TPOT 时钟运行（其中一组 `--ucie-grade 1`）逐字节相同；576 组权重对照（含 `ucie_grade` 元数据）与改前相同。
+- **G2：** 52 组 `build_timeline` 配置改前、改后完全一致，比较的是元数据、chunk 数、全部数组（连同 dtype 和形状）的哈希，以及统计结果的完整 repr。配置是 4 种负载（closed chat、短会话 agentic、带前缀和保留期的 chat、Poisson chat）× 13 种选项：dedicated、replay 刷新、读干扰刷新、不对齐且不做磨损均衡、保留期刷新、colocated 和 disaggregated 两种 prefill 计时、前缀单独写入前沿、两种寿命分组、relocate 回收加 evict 刷新、全局前缀作用域加合并前缀读；`test_r6_lifetime`、`test_r7_requests`、`test_r12_placement` 全部通过。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G4 为止（`d167284`，含 A、B、C、E、G4）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **到 G5 为止（`561a17e`）的全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同，用时 10 分 32 秒。其中三个 `test_t9_dense_matrix`（已标 `scale`）共占 344 s；日常修改时可按 README 用 `-m 'not scale'` 跳过它们。
