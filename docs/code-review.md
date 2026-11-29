@@ -26,7 +26,7 @@
 | N | G7、G8、G9：`--prefill` 不再白建批次、整页 chunk 辅助函数、`_emit_key` 拼接 | `9cff4ae`、`4521897`、`8a63e9a` |
 | 第二轮补充 | B10、B11：重复的 UCIe 带宽表和 `BURST_BYTES` | `1bce82a`、`3a5a3e6` |
 
-- **结果：** 共改 42 项；G2、G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 44 项（含 J1、J2 两处文档）；G2、G3、G10、G11、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 227 行（+408、−635；新增的多是报错信息、缓存和 docstring），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 - **性能：** lifetime 事件模拟约快 10%（G5），带 HBF 权重的多 stack 运行约快 7%（G6），`--prefill` 运行省掉了为每页建对象的开销（G7）。
@@ -136,6 +136,13 @@
 | L2 | `test_selection.py` 的 Loki 测试 | 算了 `selected_blocks`（期望选中的块数）却没用，下面的断言直接写死 205 | 断言改用算出的值，并先断言它等于 205 | 已改（L 批） |
 | L3 | `test_plane.py` 的 `test_cache_read_priority_and_window` | 建了一个 `cfg` 没用（循环里另建了配置） | 删除 | 已改（L 批） |
 | L4 | `test_aic.py` 的 `_make_rows` 与 `test_packaging.py` 的 `_rows` | 两个构造假层行的辅助函数结构相同，只是默认值不同 | 可以合进 `conftest.py`，收益小，不改 | 不改 |
+
+### J. 文档里的过时信息（交接文档 8.3 节列过的一部分）
+
+| 编号 | 位置 | 问题 | 改法 | 状态 |
+|---|---|---|---|---|
+| J1 | `docs/local-runs.md` | 准备和提交步骤还用早已合并的 `claude/hbf-kv-study` 分支；测试结果的预期写着 “N passed, 3 xfailed”，现在还有 1 个 skip | 改为 `refactor/modular` 快进到 `origin/master` 再运行、结果推回 `refactor/modular`（与 handoff 第 2 节一致）；预期改为 “N passed, 1 skipped, 3 xfailed”，并注明可用 `-m 'not scale'` 快速检查 | 已改（J 批） |
+| J2 | `PLAN.md` | 开头说 R10–R14 “正在做最后一轮修正”，第 5 阶段一行还标着 “进行中” | 改为代码完成（`687 passed, 1 skipped, 3 xfailed`），实验方案待讨论。README 的新功能说明、PLAN 的任务表和 REPORT 拆分属于 8.3 节的其余工作，不在这里做 | 已改（J 批） |
 
 ### F. 可能的问题（会改变输出，本分支不改，需要决定）
 
