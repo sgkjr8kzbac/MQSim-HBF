@@ -1182,6 +1182,38 @@ R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交�
 
 寿命事件模拟默认仍使用 `--prefill-write-model average`。选用 `arrival` 时，分离模式需设置 `--prefill-transfer-gb-s`，同置模式使用 GPU prefill 速率或显式 `--prefill-rate`。模拟器在准入时预留页空间，按计算或传输时段分摊 M5 的编程页，并在 prefill 完成后才让请求进入 decode。每个量子内按各步的实际重叠页数计算 M5，保留一个量子的时延反馈。寿命 CSV 同时记录到达过程和同量子平均速率的均值与单步峰值，两种口径使用相同的编程页总数。纯 prefill 的空闲 decode 时段不计入写读干扰。
 
+## R13 GPU 计时（AIConfigurator 查表）
+
+R13 在 `hbf/ext/system/` 接入 NVIDIA AIConfigurator 实测算子表（固定提交 `6cd6f9686ab7`，写于 [hbf/aic.commit](hbf/aic.commit)），通过 [scripts/aic_fetch.sh](scripts/aic_fetch.sh) 将 `b200_sxm` / `h100_sxm` / `h200_sxm`（`vllm 0.24.0`）的 GEMM（BF16/FP8）、context attention、generation attention 与通信表抽取为 `.npz`（仅抽取时依赖 `pyarrow`，运行时仅用 `numpy` 与标准库）。`SystemOptions` 新增 `timing = "roofline" | "aic"`（默认 `roofline` 输出逐字节不变）；KV 驻留 HBF 时 decode 注意力保持 HBF 读时延加解析计算量，不查 generation attention 表；HBM 基线查 generation attention 表。
+
+### R13.3 插值核对（[evidence/r13-aic-validation.csv](evidence/r13-aic-validation.csv)、[tests/test_aic.py](tests/test_aic.py)）
+
+在独立临时环境安装官方 `aiconfigurator-core==0.12.0`，对 Llama-3.1-8B 与 70B 的实际算子尺寸共抽检 **1,296 个点**（`b200_sxm`、`vllm 0.24.0`）：
+
+| 算子表 | 抽检点数 | 最大相对误差 | 平均相对误差 | 验收标准 |
+|---|---:|---:|---:|---|
+| `gemm`（BF16 / FP8） | 540 | 0.000% | 0.000% | ≤ 5% |
+| `context_attention` | 252 | 0.000% | 0.000% | ≤ 5% |
+| `generation_attention` | 504 | 2.842% | 0.265% | ≤ 5% |
+
+三张表误差均远低于 5% 目标。
+
+### R13.4 第 1 项 B200 TPOT 重算对照（[scripts/r13_aic_compare.py](scripts/r13_aic_compare.py)、[evidence/r13-aic-compare.csv](evidence/r13-aic-compare.csv)）
+
+在 B200（8 stack HBF 加装、`serial` / `stream`、BF16 稠密读）上重算第 1 项共 144 组点（含 `fp8`、`kivi2` 及 `prefetch:1`），下表摘录 BF16 `serial` 关键工况：
+
+| 模型 | HBF stack | 上下文 | `B` | HBM 基线 TPOT：`roofline` / `aic` (ms) | HBF TPOT：`roofline` / `aic` (ms) | `HBF / HBM` 变化 |
+|---|---:|---:|---:|---:|---:|---:|
+| `llama-3.1-8b` | 8 | 8K | 8 | 3.69 / 4.28 (`1.16×`) | 3.60 / 4.02 (`1.12×`) | `0.98 → 0.94` |
+| `llama-3.1-8b` | 8 | 32K | 32 | 23.82 / 22.13 (`0.93×`) | 20.52 / 21.08 (`1.03×`) | `0.86 → 0.95` |
+| `llama-3.1-8b` | 8 | 128K | 64 | 174.14 / 154.72 (`0.89×`) | 146.85 / 147.48 (`1.00×`) | `0.84 → 0.95` |
+| `llama-3.1-70b` | 8 | 8K | 8 | 25.07 / 26.05 (`1.04×`) | 24.87 / 25.34 (`1.02×`) | `0.99 → 0.97` |
+| `llama-3.1-70b` | 8 | 32K | 64 | 129.09 / 120.89 (`0.94×`) | 112.28 / 114.51 (`1.02×`) | `0.87 → 0.95` |
+| `llama-3.1-70b` | 8 | 128K | 64 | 451.22 / 404.78 (`0.90×`) | 382.99 / 385.21 (`1.01×`) | `0.85 → 0.95` |
+
+- **线性层主导的小上下文**（8K、`B=8`）：实测 GEMM 核开销使 8B 的 HBM / HBF TPOT 分别上调 `+16%` / `+12%`（70B 仅 `+2%～+4%`）。
+- **注意力主导的大上下文**（128K、`B=64`）：实测 FlashInfer decode 注意力达到 B200 HBM 带宽约 88–90%（高于 roofline 假设的 80% 折算系数），使 HBM 基线 TPOT 下降约 10–11%，而 HBF 侧仅变化 `+0.4%～+0.6%`，从而消除了此前报告指出的效率不对称，`8 stack HBF / HBM` 比值由 `0.84–0.85` 收敛至 `0.95`。
+
 ## 规范一致性审查（OCP HBF v0.7.0）
 
 第 1 阶段之后，由两个子代理先后对照 OCP HBF 规范 v0.7.0 审查并互相核实，关键数字另行复算。页码取自规范 PDF 页脚。结论：独立 plane 的结果都有效；页在 plane 内的偏移不符合规范，影响所有 lockstep 和条带布局的结论；另有两项配置能力缺失和若干文档措辞问题。
