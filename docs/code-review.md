@@ -155,6 +155,8 @@
 
 这两项在 `claude/code-cleanup` 上没有改，改在另一个分支 `claude/code-cleanup-fixes`（基于 `claude/code-cleanup`）上，每项先写一个能复现问题的测试，确认它在旧代码上失败，再修。这样 `claude/code-cleanup` 保持“不改输出”，可以直接合并；修 bug 的分支要不要合，由你决定。
 
+修 bug 分支的验证：两个新测试先在旧代码上确认失败；合并第三轮之后（`9acb32a`）的全量 pytest 是 689 passed、1 skipped、3 xfailed（比基线多的 2 项就是这两个新测试）；21 组运行和 576 组权重对照与清理分支相同（这些情况都不满足 F1、F2 的触发条件）。
+
 | 编号 | 位置 | 现象 | 影响和改法 |
 |---|---|---|---|
 | F1 | `evaluate()` 里 `link_bytes_l` | 权重在轨迹里（`weights_in_trace`）时，共享链路下限按 `burst_bytes × stacks` 计算，其中的 KV 部分乘的是 stacks；权重不在轨迹里时，KV 乘的是 `scale = B / ceil(B/N)`。B 能被 N 整除时两者相等；不能整除时，前者把 KV 多算了一点 | 只在同时满足“设了 `--shared-link-gb-s`、`--weights hbf/split`、B 不能被 stacks 整除”时出现，结果偏保守。**已在 `claude/code-cleanup-fixes` 改为 `kv_burst_l × scale + 该层权重总字节`**，与权重不在轨迹里时一致；B 能整除或 `all_stacks` 时结果不变。新测试 `test_shared_link_floor_with_weights_in_trace_scales_kv_by_batch_share`（B=30、N=4）在旧代码上差 5000 ns/层，修后通过 |
