@@ -32,7 +32,7 @@ T5 中将 PCIe 加倍，每个 8,192 页子批缩短 **64 ns（0.089%）**。吞
 |---|---|---|
 | 16×64 | [16x64.xml](hbf/configs/16x64.xml) | [16x64-workload.xml](hbf/configs/16x64-workload.xml) |
 | 64×16 | [64x16.xml](hbf/configs/64x16.xml) | [64x16-workload.xml](hbf/configs/64x16-workload.xml) |
-| 256×4 | [256x4.xml](hbf/configs/256x4.xml) | [256x4-workload.xml](hbf/configs/256x4-workload.xml) |
+| 256×4（已移除，见标签 `baseline-pre-refactor`） | [256x4.xml](https://github.com/sgkjr8kzbac/MQSim-HBF/blob/baseline-pre-refactor/hbf/configs/256x4.xml) | [256x4-workload.xml](https://github.com/sgkjr8kzbac/MQSim-HBF/blob/baseline-pre-refactor/hbf/configs/256x4-workload.xml) |
 
 设备 XML 以 MQSim 样例为模板，按下表设置 HBF 基线及其余沿用的参数。中间件从参数 JSON 读取拓扑、几何、时序和控制器基线，运行时生成并保存实际使用的设备和 workload XML。T0、T5、T6 等用例的覆盖值可在各自的运行目录查阅。 [设备模板](hbf/configs/template.xml) · [参数 JSON](hbf/configs/parameters.json) · [配置生成与校验](hbf/config.py)
 
