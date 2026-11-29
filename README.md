@@ -1,180 +1,303 @@
-# MQSim-HBF：面向 LLM KV Cache 的 HBF 模拟与分析平台
+# MQSim-HBF：LLM KV cache 放在 HBF 上的模拟平台
 
-本项目围绕 **OCP HBF 规范 v0.7.0** 研究将大语言模型推理的 KV cache 存放在 **HBF（High Bandwidth Flash）** 上的读带宽、写入干扰、压缩收益与闪存寿命。
+本项目研究把大语言模型推理的 KV cache 直接放在 **HBF（High Bandwidth Flash）** 上会怎样，器件行为以 **OCP HBF 规范 v0.7.0** 为准。它把推理时对 KV cache 的读写换算成对 HBF 的地址访问，再用闪存模型算出读要多久、写入和擦除让芯片磨损多快。
 
-架构采用统一的 **「前端 → 地址轨迹 → 多后端」** 分层设计，默认即 OCP HBF v0.7.0 规范行为（`ocp` 拓扑、HBF 命令模型、自动 prefill、多请求默认 `packed` 放置与 §5.4.1 / §5.4.3 地址合法性校验）：
-
-- **前端（`hbf/frontend/`）**：接收合成访问模式、token 级 `access.csv` 或真实请求级轨迹（`requests.csv` / Mooncake），经 KV 存储格式、布局、多请求放置与时间线展开，生成前后端唯一的标准**地址轨迹**（`addr.npz` + `layers.npz` + `addr.json`）。
-- **三套互补后端（`hbf/backends/`）**：
-  - **MQSim-HBF**（单 stack 主验证本体，含 `T-PLANE`/`T-CMD`/`T-CACHE`/`T-PERF`/`T-HBFW1`–`T-HBFW4` 共 14 个补丁）；
-  - **轮数与解析后端**（`rounds/`，numpy 快速通道，用于参数扫描、MOCS/主机协议约束与寿命时钟校准）；
-  - **HBFSim**（第二独立后端，MIT 许可，原生支持多 stack、HBM4 与 D2D 链路，另附可选按 die 阻塞补丁）。
-- **微内核与可选扩展（`hbf/ext/`）**：GPU roofline/TPOT（`ext/system/`）与第 3 阶段高级 KV 方法（`ext/kv_terms/`）均通过统一注册表按需加载；**删除整个 `hbf/ext/` 不影响核心模拟器运行**。
-
-> **当前状态**：第 4 阶段整理与重构（R0–R9）已在 `refactor/modular` 完成，最近一次全量测试 **`579 passed, 3 xfailed`**（[测试日志](evidence/pytest/r7_r9.log)）。详细实测、源码依据、规范核查与三后端对比见 [REPORT.md](REPORT.md)；开发规划与任务分工见 [PLAN.md](PLAN.md)。
+> **当前状态**：第 4 阶段整理与重构（R0–R9）已在 `refactor/modular` 完成，最近一次全量测试 `579 passed, 3 xfailed`。实测与核对见 [REPORT.md](REPORT.md)，研究目标与进度见 [PLAN.md](PLAN.md)，重构方案见 [docs/design/restructure.md](docs/design/restructure.md)。重构前的旧默认行为可检出 tag `baseline-pre-refactor` 复现。
 
 ---
 
-## 安装
+## 1. 它回答哪些问题
 
-### 运行环境
-- **操作系统**：Linux
-- **核心依赖**：Python 3.11+、`numpy>=1.24`
-- **MQSim 后端**：`g++`（C++11）、`make`、`git`、GNU time（`/usr/bin/time`）。仓库内含固定版本 MQSim 源码与 SHA-256 校验清单，构建**无需联网**；首次运行在 `.build/` 自动校验、打补丁并编译（约 10–30 s）。
-- **HBFSim 后端（可选）**：`g++`（C++20，如 GCC 13+）、`cmake`（3.20+）、`ninja`（可选，加速编译）。首次构建通过 `scripts/hbfsim_build.sh` 拉取锁定提交并编译到 `.build/hbfsim/`（约 30 s）。
-- **开发与测试**：`pytest`（`requirements-dev.txt`）。
+| 研究问题 | 主要用到的部分 | 常用入口 |
+|---|---|---|
+| 1. HBF 读带宽够不够（与 HBM 的差距） | 快照路径：前端 → MQSim / rounds 读时延 → 可选 `ext/system` 换算成 TPOT | `hbf run`、`hbf check`、`hbf system` |
+| 2. 压缩能把带宽提升多少 | 同上，换 KV 格式（`kv.format`）或 `ext/kv_terms` 的方法 | `hbf sweep` |
+| 3. KV 直接存在 HBF 上的寿命 | 时间线路径：请求流 → 调度 → 放置 → 寿命模型 | `hbf lifetime` |
+| 4. 压缩带来的寿命提升 | 同上，换格式后对比 | `hbf lifetime --format bf16,kivi2` |
+| 5. 现有 KV 系统与 HBF 的冲突 | 写读干扰（MQSim 写补丁、`interference.py`）、vLLM 式分页、前缀缓存、调度方式 | `hbf interference`、`hbf lifetime --alloc vllm_pool` |
 
-### 安装与构建命令
+---
+
+## 2. 总体架构
+
+```mermaid
+flowchart LR
+    subgraph IN["输入：访问从哪来"]
+        SYN["合成访问模式"]
+        TOK["token 级 access.csv"]
+        REQ["请求级 requests.csv / Mooncake"]
+    end
+
+    subgraph FE["前端（扮演主机端软件）"]
+        SCH["调度（时间线）<br/>什么时候读写什么"]
+        ADDR["地址安排<br/>放在哪里<br/>格式 → 布局 → 放置 → 静态映射"]
+    end
+
+    AT[("地址轨迹<br/>前后端唯一接口")]
+
+    subgraph BE["后端：只算时间"]
+        MQ["MQSim-HBF<br/>逐命令事件模拟，主验证"]
+        RD["rounds<br/>解析模型，快速扫描"]
+        HS["HBFSim<br/>交叉验证"]
+    end
+
+    LT["寿命模型<br/>段级事件模拟"]
+    OUT["结果：读时延 / TPOT、P/E 次数、刷新量、写干扰"]
+
+    SYN --> ADDR
+    TOK --> ADDR
+    REQ --> SCH --> ADDR
+    ADDR --> AT
+    AT --> MQ & RD & HS
+    MQ & RD & HS --> OUT
+    SCH -.->|"同一套规则，按段聚合"| LT
+    MQ & RD -.->|"校准每步耗时"| LT
+    LT --> OUT
+```
+
+几条设计原则：
+
+- **前端决定“什么时候”和“放在哪”，后端只算时间。** 后端不重新安排数据位置。换调度来源、换压缩格式、换后端，彼此互不牵连。
+- **前端就是主机端 FTL。** 按规范 §4.6，HBF 的地址是静态映射，设备内部没有 SSD 那样的 FTL。数据放在哪、什么时候回收和刷新，都由主机软件负责，在本项目里由前端的放置层承担。
+- **默认即规范行为。** 不加开关时使用 `ocp` 拓扑（1,024 bank）、HBF 命令模型和规范地址顺序，所有轨迹都要通过规范合法性校验。
+- **地址轨迹是唯一接口。** 前端只产出它，后端只消费它。
+- **扩展默认关闭。** GPU 计时和第 3 阶段的高级 KV 方法放在 `hbf/ext/`，删掉整个目录，核心仍能工作。
+
+### 两条路径
+
+同一套地址安排，按研究问题组合成两条路径：
+
+```mermaid
+flowchart TB
+    subgraph S["快照路径：读带宽（问题 1、2）"]
+        S1["合成模式 / access.csv<br/>固定批大小与上下文"] --> S2["placement.py 生成某一步的快照<br/>B 个请求的页在哪"]
+        S2 --> S3["pages.py：要读的 token → 去重后的页"]
+        S3 --> S4["地址轨迹"] --> S5["MQSim / rounds：每层读时延"]
+        S5 --> S6["ext/system：TPOT（可选）"]
+    end
+
+    subgraph T["时间线路径：寿命与写干扰（问题 3、4、5）"]
+        T1["请求级轨迹"] --> T2["timeline.py：逐页展开<br/>prefill 写、decode 刷写、释放、刷新、回收"]
+        T2 --> T3["地址轨迹（缩小规模）"] --> T4["MQSim 核对：规则合法性、写干扰、每块计数"]
+        T1 --> T5["lifetime/sim：同一套规则，按段统计<br/>全规模、几小时到几天"]
+        T5 --> T6["每天 P/E 次数、刷新与写入之比"]
+        T4 -.->|"R6：两种粒度结果一致"| T5
+    end
+```
+
+---
+
+## 3. 各部分的机制与来源
+
+来源分四类：
+
+- **【规范】**：OCP HBF v0.7.0 的条款，必须遵守；
+- **【借鉴】**：其他系统或论文的成熟做法；
+- **【本项目】**：本项目自己的建模选择。主要默认值在第 2B 阶段设计（[phase2b-design.md](docs/design/phase2b-design.md)）中提出，经确认后记录在 [phase2b-decisions.md](docs/design/phase2b-decisions.md)；
+- **【假设】**：规范留给具体产品、取自文献的参数，出处见 [params.md](docs/research/params.md)。
+
+### 3.1 输入
+
+| 输入 | 提供的信息 | 来源 | 代码 |
+|---|---|---|---|
+| 合成访问模式 | 每步每个层和头读哪些 token：`dense`、`uniform_pages`、`uniform_tokens`、`sink_recent` 等 | 【本项目】，`sink_recent` 对应 StreamingLLM 一类的方法 | `frontend/trace/synthetic.py` |
+| token 级轨迹 | 每行为第几步、哪层、哪个头、K 或 V、读哪段 token，可记录真实稀疏方法选出的 token | 【本项目】格式；需在 GPU 上采集，采集脚本待接入 | `frontend/trace/tokens.py` |
+| 请求级轨迹 | 到达时间、prompt 与输出长度、512 token 块哈希（用于识别共享前缀） | 【借鉴】Mooncake FAST'25 公开轨迹 | `frontend/trace/requests.py` |
+
+模拟器里没有 KV 的数值：模型形状加上格式位宽，就能算出每个 token 占多少字节、落在哪些页上。
+
+### 3.2 调度（时间线）
+
+调度回答“什么时候读写什么”。`frontend/timeline.py`（逐页）和 `lifetime/sim/`（按段）使用同一套规则。
+
+| 环节 | 做法 | 来源 |
+|---|---|---|
+| 到达 | 闭环（固定并发）、泊松分布或脚本（来自请求级轨迹） | 【本项目】 |
+| 准入 | 固定槽位数，先来先服务；空间不够就排队，不抢占在跑的请求 | 【本项目】简化，与 vLLM 的差别见 [sched-compare.md](docs/design/sched-compare.md) |
+| prefill | 默认分离式：KV 在别的节点算好，decode 开始前整体写入。可选同置式：整段串行计算，期间 decode 暂停，速率按 roofline 估算 | 【借鉴】PD 分离架构（Splitwise、DistServe、Mooncake）；roofline 见 params.md §6 |
+| decode | 每个在跑请求每步生成 1 个 token；每步耗时由时钟给出：MQSim/rounds 校准的读时延，或 `ext/system` 的 TPOT | 【本项目】 |
+| 前缀共享 | 开头相同的请求归为一个前缀组，共享前缀只写一次、多请求引用；无人读后保留 TTL 秒，空间紧张时先被驱逐，再用时重算 | 【借鉴】前缀缓存（vLLM APC、SGLang RadixAttention）；按整组管理是【本项目】简化 |
+| 多轮会话 | 会话历史可以保留，下一轮直接复用 | 【本项目】 |
+
+### 3.3 地址安排：四层映射
+
+```
+token
+  │ ① 格式：每个 token 占多少字节、拆成哪些张量（K、V、scale、元数据），放在 HBF 还是 HBM
+  ▼
+(层, 头, 张量, 块)        块 = 某个张量的一个 4 KiB page
+  │ ② 布局：一个请求的块按什么顺序排成逻辑页
+  ▼
+单请求内的逻辑页
+  │ ③ 放置：多个请求如何共享空间、按什么顺序写入
+  ▼
+LPA（主机地址）
+  │ ④ 静态地址映射（固定公式，不可配置）
+  ▼
+(host 通道, die, bank, block, page)
+```
+
+例子：Llama-3.1-8B、bf16 下，一个头的 K 每个 token 占 128 × 2 B = 256 B，一页装 16 个 token。一个 token 的 KV 共 128 KiB，分散在 32 层 × 8 头 × K/V = 512 个页里。
+
+| 层 | 做法 | 来源 | 代码 |
+|---|---|---|---|
+| ① 格式 | `bf16`、`fp8`、`int4`/`int2`、`kivi4`/`kivi2`、`think`、`quest`；扩展里还有 `mla`、`loki`、`sparq` | 【借鉴】KIVI（ICML 2024）、ThinK（ICLR 2025）、Quest（ICML 2024）、DeepSeek-V2 MLA 等 | `frontend/kv/formats.py`、`tensors.py` |
+| ② 布局 | `layer_contiguous`（按层、张量、头分区连续存放）、`vllm_interleaved`（vLLM 式块表）、`striped_contiguous`（分区间留间隔，起点错开 bank）、`striped_staggered`（间隔取奇数，错开 host 通道） | 【借鉴】条带化来自 SPLASH，块表来自 vLLM；其余【本项目】 | `frontend/kv/layouts.py` |
+| ③ 放置 | `packed`（默认，单一写入前沿，所有写入顺序追加）、`dedicated`（每个请求独占整段）、`layer_major`（第 1 阶段的批量写法）、`hbm_decode`（decode 生成的 KV 留在 HBM）、`vllm_pool`（vLLM 式固定块池） | 只能顺序追加写来自【规范】§5.4.1；日志式追加写【借鉴】SSD 和日志结构文件系统；`vllm_pool`【借鉴】vLLM PagedAttention，按规范它不合法，用于研究问题 5 | `frontend/kv/placement.py`、`frontend/timeline.py` |
+| ③ 细节 | decode 新 token 先暂存在 HBM，凑满一页再写；共享前缀只写一次；可按寿命长短分开写入前沿（`--separate-prefix`、`frontiers="class"`） | 【本项目】，暂存是因为闪存一页只能编程一次 | 同上 |
+| ④ 静态映射 | 连续的 LPA 依次轮转到 host 通道、bank、die，高位决定块内偏移 | 【规范】§4.6、图 4 | `device/address.py` |
+
+布局为什么重要：由于第 ④ 层的轮转规则，一次 decode 要读的页在逻辑上越连续、越错开，越能分散到 1,024 个 bank 上并行读；挤在同一个 plane 上就要排好几轮。
+
+### 3.4 地址轨迹与合法性校验
+
+| 校验 | 来源 |
+|---|---|
+| LPA 不越界 | 【本项目】 |
+| 不读未写入或已释放的页（表 12 错误 `0x7`） | 【规范】§5.4.3 |
+| 块内严格顺序写；重写某块 page 0 前，该块所有页必须已释放（写 page 0 即擦除该块） | 【规范】§5.4.1 |
+
+格式细节见第 8 节。
+
+### 3.5 后端
+
+| 后端与机制 | 做法 | 来源 |
+|---|---|---|
+| **MQSim-HBF** | CMU SAFARI 的 SSD 模拟器，逐命令事件模拟；共 14 个补丁，见 `hbf/patches/series` | 【借鉴】MQSim（FAST 2018） |
+| `T-PLANE` | 扩展到每 die 64 个 plane；多 plane 读可选 `independent`（任意块和页）或 `lockstep`（块号和页号都相同）；写和擦除始终要求同块号、同页号 | 写和擦除的同页约束来自【规范】§11.2.2；读的两种规则是【本项目】的对照 |
+| `T-CMD` | 多 plane 读命令的开销为单 plane 命令加 (n−1)·δ，而不是按 ONFI 逐页累加；同一时间窗内到达的读合并成一条命令 | 【本项目】；δ 没有公开数据，是【假设】，按敏感性参数扫描 |
+| `T-CACHE` | 读的感测和传输可以重叠（双缓冲） | 【规范】§5.3.1 |
+| `T-HBFW1`–`T-HBFW4` | 静态地址映射（不再由 MQSim 的 FTL 重新映射）；page 0 自动擦除；写入调度 `read_first` 或 `fifo`；关闭 MQSim 自带的垃圾回收；导出每块读、写、擦除计数 | 【规范】§4.6、§5.4.1、§11.5 |
+| `T-PERF` | 修掉完成队列的 O(n²) 查找，结果逐位不变，速度约提升 3 倍 | 【本项目】 |
+| **rounds** | 同一个 plane 上的读要排队，按需要几轮才读完来估算时间；包含主机协议约束（MOCS、64 B 读突发、UCIe 档位、发射顺序） | 【本项目】方法；协议约束来自【规范】§5.1.2.1 等 |
+| **HBFSim** | 外部 C++ 事件模拟器，原始物理地址模式；支持多 stack、HBM4 和热模型；可选按 die 阻塞的补丁 | 【借鉴】FlashLabAE/HBFSim（MIT） |
+
+### 3.6 寿命模型
+
+代码在 `hbf/lifetime/`。
+
+| 机制 | 做法 | 来源 |
+|---|---|---|
+| 段 | 擦除的物理单位是每个 bank 里的一个 block（256 页 × 4 KiB = 1 MiB）。由于 ④ 的轮转规则，各 bank 上同块号的 block 会被一起写满，所以寿命模型把它们当作一个段统一管理：默认 1,024 bank，即 1 GiB；`--partition channel` 为 64 bank（64 MiB）、`die` 为 16 bank（16 MiB）。段越小回收越细，但单个请求的读并行度越低 | 【借鉴】SSD 的 superblock；按通道划分对应【规范】§13.2.2 专用通道模型 |
+| 擦除计数 | 打开一个段等于写它每个 block 的 page 0，每个 block 的 P/E 加 1 | 【规范】§5.4.1 |
+| 回收 | 空闲段低于水位（默认 2 + 一个最大请求所需的段数）时回收：选有效页最少的段（`greedy`）或用 cost-benefit 公式；空闲前缀直接丢弃（`evict`），其余有效页搬到写入前沿 | 【借鉴】日志结构文件系统与 SSD 垃圾回收（LFS 的 cost-benefit） |
+| 读干扰刷新 | 一个块被读满 X 次就把它的有效页搬走；X 由产品决定，默认扫描 1e5、1e6、1e7 | 计数与刷新责任来自【规范】§4.4、§11.5；X 是【假设】 |
+| 保持期刷新 | 数据存放超过保持时间（默认 24 h）就重写 | 【假设】，见 params.md |
+| 写读干扰 | 解析模型：主机把编程和擦除放进读的空闲间隙（`gaps`，默认），另有 `fifo`、`suspend` 等对照模式；MQSim 中用 `read_first` / `fifo` 实测 | `gaps` 来自【规范】§11.5；`suspend` 是产品特性，不在规范内 |
+| 校准与外推 | R6：时间线逐页展开 → 缩小规模的 MQSim 核对（每块计数逐块一致，P/E 误差 ≤ 4.04%）→ Python 全规模外推 | 【本项目】 |
+
+### 3.7 扩展（默认关闭）
+
+| 扩展 | 作用 | 来源 |
+|---|---|---|
+| `ext/system` | GPU roofline：prefill 速率、decode TPOT、TPOT 时钟；GPU 参数见 `gpus.json` | 厂商数据表；MFU 取值见 params.md §6 |
+| `ext/kv_terms` | 第 3 阶段方法：MLA、Loki、SparQ 等格式，层和头的分组，选择真实性，按通道选择，分组放置与前缀别名 | 各方法原论文，见 [phase3-kv-terms.md](docs/design/phase3-kv-terms.md) |
+
+扩展与核心通过同一个注册表（`hbf/registry.py`）接入，核心代码不直接导入 `hbf.ext`。删除 `hbf/ext/` 或设置 `HBF_NO_EXT=1` 后，MQSim 模拟、rounds 分析和核心寿命外推照常工作，由 `tests/test_core_without_ext.py` 守卫。
+
+---
+
+## 4. 已知简化与待定设计
+
+| 项 | 现状 | 影响 | 状态 |
+|---|---|---|---|
+| 调度 | 没有分块 prefill、token 预算和抢占 | 寿命影响小（容量充足时与 ServeLoop 一致）；批大小与延迟待定 | 修正对比实验进行中，见 [sched-compare.md](docs/design/sched-compare.md) |
+| prefill 写入时间 | 时间线把整段 prompt 在一步内写完（偏突发）；解析干扰模型按平均速率摊开（偏平滑） | 写读干扰（问题 5） | 待定：按 KV 实际到达过程建模 |
+| 前缀粒度 | 按整组命中和驱逐；vLLM 按 16 token 块 | 前缀命中率、读干扰集中程度 | 待定 |
+| 段大小 | 默认 1 GiB；紧容量下回收写放大高 | 紧容量寿命 | 待定 |
+| 多 stack | MQSim 只模拟单 stack；HBFSim 支持多 stack，但几何映射和部分页读取两个问题尚未解决 | 多 stack 结论暂不可用 | 待定 |
+| token 级真实轨迹 | 需 GPU 采集 | 基于打分的稀疏方法（Quest、H2O 等） | 等 GPU 环境 |
+| 器件参数 | tR、tPROG、tBERS、每块页数、P/E 上限、X 由产品决定 | 所有绝对数值 | 结论按参数扫描范围给出 |
+
+---
+
+## 5. 安装
+
+- **系统与核心依赖**：Linux；Python 3.11+、`numpy>=1.24`。
+- **MQSim 后端**：`g++`（C++11）、`make`、`git`、GNU time（`/usr/bin/time`）。仓库内含固定版本 MQSim 源码和 SHA-256 清单，构建无需联网；首次运行时自动在 `.build/` 校验、打补丁并编译，约 10–30 s。
+- **HBFSim 后端（可选）**：`g++`（C++20，如 GCC 13+）、`cmake`（3.20+）、`ninja`（可选）。用 `scripts/hbfsim_build.sh` 拉取锁定提交并编译到 `.build/hbfsim/`，约 30 s。
+- **测试**：`pytest`（`requirements-dev.txt`）。
 
 ```bash
-# 安装 hbf 包（安装后可用 `hbf` 代替 `python3 -m hbf`）
 python3 -m pip install .
+```
 
-# 安装测试依赖
+```bash
 python3 -m pip install -r requirements-dev.txt
+```
 
-# （可选）拉取锁定提交并编译 HBFSim 第二后端（hbfsim 与 hbfsim_reference）
+```bash
 bash scripts/hbfsim_build.sh
 ```
 
 ---
 
-## 快速开始
+## 6. 快速开始
 
-统一命令行入口为 `python3 -m hbf <子命令>`（`run`、`check`、`sweep`、`lifetime`、`system`、`interference`）；旧入口迁移对照见 [docs/cli-migration.md](docs/cli-migration.md)。**不加额外开关即为 OCP 规范默认行为**（`ocp` 拓扑、HBF 命令模型、单请求 MQSim 自动 prefill）。
+统一入口是 `python3 -m hbf <子命令>`，子命令有 `run`、`check`、`sweep`、`lifetime`、`system`、`interference`。旧入口对照见 [docs/cli-migration.md](docs/cli-migration.md)。
 
-最小 MQSim 运行（默认 `ocp` 拓扑与自动 prefill，自动产出 `addr.npz`、`layers.npz`、`addr.json` 与 `config.json`）：
+最小 MQSim 运行（产出 `addr.npz`、`layers.npz`、`addr.json` 和 `config.json`）：
 
 ```bash
 python3 -m hbf run --layers 1 --heads 2 --context 512 --blocks-per-plane 32
 ```
 
-轮数估算 + MQSim 同轨迹抽查核对（`check` 子命令，输出 `check.json` 对比估算与实测时延）：
+rounds 估算加 MQSim 抽查，输出 `check.json`：
 
 ```bash
 python3 -m hbf check --layers 1 --heads 2 --context 512 --blocks-per-plane 32 --mode uniform_pages --fraction 0.25
 ```
 
-仅运行轮数与机制分析后端（不编译、不运行 MQSim），同时比较独立 plane 与 16-plane 联动组：
+只跑 rounds（不编译 MQSim），比较独立 plane 和 16 plane 联动：
 
 ```bash
 python3 -m hbf run --analysis-only --layers 4 --context 8192 --mode uniform_pages --fraction 0.05 --plane-group 1 --plane-group 16
 ```
 
-使用 `--set section.key=value` 覆盖结构化配置项（同样适用于 TOML/JSON 配置文件，如 `python3 -m hbf run CONFIG.toml --set kv.format=kivi2`）：
+用 `--set section.key=value` 覆盖配置：
 
 ```bash
 python3 -m hbf run --set backend.name=rounds --set kv.model=llama-3.1-8b --set kv.layout=striped_contiguous --set kv.context=8192 --set kv.format=kivi2 --set placement.batch=8 --set ext.system.gpu=b200
 ```
 
-启用主机协议约束（UCIe 档位 2、每主机通道 MOCS = 256、`fcfs` 发射顺序）：
+启用主机协议约束（UCIe 档位 2、每通道 MOCS = 256、`fcfs` 发射顺序）：
 
 ```bash
 python3 -m hbf run --analysis-only --layers 4 --context 8192 --mode sink_recent --layout striped_contiguous --mocs 256 --host-order fcfs --ucie-grade 2
 ```
 
-运行寿命解析模型（`lifetime` 子命令，支持 `--hours N` 事件模拟与 `--requests-csv` 真实请求流）：
+寿命解析模型：
 
 ```bash
 python3 -m hbf lifetime --analytic --no-calibrate --model llama-3.1-8b --format bf16,kivi2 --workload long32k --rd-threshold 1e6
 ```
 
-每次运行会在末尾打印输出目录路径（省略 `--output` 时写入 `runs/`），并保存解析后的完整 `config.json` 与 `meta.json`。全部子命令选项见 `python3 -m hbf <子命令> --help`。
+每次运行末尾会打印输出目录（省略 `--output` 时写入 `runs/`），并保存完整的 `config.json` 和 `meta.json`。全部选项见 `python3 -m hbf <子命令> --help`。
 
-运行测试套件：
+测试：
 
 ```bash
-# 快速回归（不含规模测试，约 2 分钟）
 python3 -m pytest -q -m 'not scale'
+```
 
-# 完整测试（含规模测试与 MQSim，单进程约 7–8 分钟）
+```bash
 python3 -m pytest -q
 ```
 
-> **内存提示**：1,024 plane（每 plane 512 块）的 MQSim 进程峰值内存约 **4.2 GB**，请务必**同一时间只运行一个** 1,024-plane MQSim 进程（不要用 `-n` 并行跑规模测试）。轮数分析（`--analysis-only`）与 HBFSim（约 0.4 GB）可安全并行。
+前者是快速回归，约 2 分钟；后者含规模测试和 MQSim，约 8–10 分钟。
+
+> **内存提示**：1,024 plane（每 plane 512 块）的 MQSim 进程峰值内存约 4.2 GB，同一时间只运行一个。rounds 和 HBFSim（约 0.4 GB）可以并行。
 
 ---
 
-## 架构与目录结构
+## 7. 配置文件与子命令
 
-```mermaid
-flowchart LR
-    subgraph IN["前端输入（hbf/frontend/trace/）"]
-        SYN["合成模式 synthetic.py<br/>dense / uniform_* / sink_recent"]
-        TOK["token 级 access.csv<br/>tokens.py"]
-        REQ["请求级 requests.csv / Mooncake<br/>requests.py + timeline.py"]
-    end
-
-    subgraph KV["KV 格式、布局与放置（hbf/frontend/kv/）"]
-        FMT["tensors.py · formats.py<br/>layouts.py · placement.py · pages.py"]
-    end
-
-    subgraph IF["前后端唯一接口（addrtrace.py）"]
-        AT["addr.npz + layers.npz + addr.json<br/>§5.4.1 / §5.4.3 规范校验"]
-    end
-
-    subgraph BE["三套独立后端（hbf/backends/）"]
-        MQ["mqsim/（主验证本体）<br/>T-PLANE/CMD/CACHE/PERF/HBFW1–4"]
-        RD["rounds/（快速通道）<br/>numpy 轮数 · 读时延 · 协议约束"]
-        HS["hbfsim/（第二独立后端）<br/>raw-physical · 多 stack / HBM4"]
-    end
-
-    subgraph LIFE["寿命模型（hbf/lifetime/）"]
-        LT["clock · counts · analytic<br/>sim/ · interference · report"]
-    end
-
-    SYN & TOK & REQ --> FMT --> AT
-    AT --> MQ & RD & HS
-    MQ & RD --> LT
-```
-
-```
-.
-├── README.md                  项目说明（本文件）
-├── REPORT.md                  完整验证与实验报告（第 0–2 阶段、R1–R9 核对）
-├── PLAN.md                    研究目标、阶段状态与协作规则
-├── docs/
-│   ├── traces.md              请求级 requests.csv、Mooncake 导入与 access.csv 格式规范
-│   ├── cli-migration.md       旧命令行入口到统一子命令的对照表
-│   ├── local-runs.md          本地批量实验运行清单
-│   ├── design/                各阶段与重构设计文档（restructure.md 等）
-│   └── research/              参数出处与文献依据（params.md）
-├── hbf/
-│   ├── __main__.py            统一入口 python3 -m hbf
-│   ├── cli.py                 子命令分发（run / check / sweep / lifetime / system / interference）
-│   ├── run.py                 TOML/JSON 配置解析、--set 覆盖、config.json 与 check 汇总
-│   ├── registry.py            统一插件注册表（内置方法与 hbf.ext.* 共用）
-│   ├── sweep.py               配置键笛卡儿积参数扫描
-│   ├── models.py              核心模型形状预设
-│   ├── device/                config.py（参数与拓扑预设）、address.py（§4.6 静态地址映射）
-│   ├── frontend/              trace/（tokens/synthetic/requests）、kv/（tensors/formats/layouts/placement）、
-│   │                          pages.py、refresh.py、timeline.py、addrtrace.py
-│   ├── backends/
-│   │   ├── mqsim/             build.py · schedule.py · run.py · parse.py
-│   │   ├── rounds/            analysis.py · timing.py
-│   │   └── hbfsim/            build.py · convert.py · run.py · parse.py
-│   ├── lifetime/              geometry.py · clock.py · counts.py · analytic.py · interference.py ·
-│   │                          report.py · cli.py · sim/
-│   ├── ext/                   可选扩展（可整体删除）：system/、kv_terms/
-│   ├── configs/               parameters.json、XML 模板、hbfsim-ocp.cfg、模型/负载预设
-│   ├── patches/               MQSim 补丁（14 个，见 series）与 patches/hbfsim/（按 die 阻塞开关）
-│   ├── mqsim/                 固定 commit 的 MQSim 上游源码（mqsim.commit / mqsim.sha256）
-│   └── hbfsim.commit          锁定的 HBFSim 上游 commit（源码按需拉取至 .build/hbfsim/）
-├── scripts/                   下载与实验复现脚本（download_mooncake.sh、hbfsim_build.sh、r5/r6/r7/r9）
-├── tests/                     579 项测试（含 reference/ 纯 Python 对照、无扩展核心测试、HBFSim 与 R7 测试）
-└── evidence/                  实测汇总 CSV、配置网格与全量 pytest 日志
-```
-
----
-
-## 配置文件与子命令
-
-一次运行可由单个 **TOML 或 JSON** 配置文件描述，固定划分为 7 个节，并用可重复的 `--set section.key=value` 临时覆盖：
+一次运行可以用一个 TOML 或 JSON 文件描述，分 7 个节，再用 `--set section.key=value` 临时覆盖：
 
 ```toml
 [device]
-topology = "ocp"              # 默认合规 OCP 拓扑（32 core-ch x 2 die x 16 bank = 1,024 bank）
-pages_per_block = 256         # 假设值，出处见 hbf/configs/parameters.json 与 docs/research/params.md
+topology = "ocp"              # 32 core 通道 × 2 die × 16 bank = 1,024 bank
+pages_per_block = 256         # 假设值，见 hbf/configs/parameters.json
 
 [trace]
 mode = "uniform_tokens"
@@ -189,7 +312,7 @@ format = "kivi2"
 
 [placement]
 batch = 8
-alloc = "packed"              # 多请求默认 packed
+alloc = "packed"
 
 [backend]
 name = "rounds"               # "mqsim" 或 "rounds"
@@ -201,110 +324,135 @@ overlap = "serial"
 
 | 子命令 | 用途 | 示例 |
 |---|---|---|
-| `hbf run` | 执行一次完整模拟或轮数分析 | `python3 -m hbf run run.toml --set kv.format=fp8` |
-| `hbf check` | 同一份地址轨迹同时跑轮数估算与 MQSim 并输出 `check.json` | `python3 -m hbf check --layers 2 --context 4096` |
-| `hbf sweep` | 按 JSON 网格做配置键笛卡儿积扫描并汇总 `summary.csv` | `python3 -m hbf sweep evidence/grids/item2-compression.json` |
+| `hbf run` | 一次完整模拟或 rounds 分析 | `python3 -m hbf run run.toml --set kv.format=fp8` |
+| `hbf check` | 同一份地址轨迹同时跑 rounds 和 MQSim，输出 `check.json` | `python3 -m hbf check --layers 2 --context 4096` |
+| `hbf sweep` | 按 JSON 网格扫描配置，汇总 `summary.csv` | `python3 -m hbf sweep evidence/grids/item2-compression.json` |
 | `hbf lifetime` | 解析稳态（`--analytic`）或事件模拟（`--hours N`）寿命评估 | `python3 -m hbf lifetime --hours 24 --workload long32k` |
-| `hbf system` | 对已有运行目录重算不同 GPU / 重叠策略的 TPOT（`ext/system`） | `python3 -m hbf system RUN_DIR --overlap prefetch:1` |
-| `hbf interference` | 对已有运行目录计算写入/刷新干扰解析近似 | `python3 -m hbf interference RUN_DIR --write-gb-s 2.5` |
+| `hbf system` | 对已有运行目录重算不同 GPU、重叠策略下的 TPOT（需要 `ext/system`） | `python3 -m hbf system RUN_DIR --overlap prefetch:1` |
+| `hbf interference` | 对已有运行目录计算写入与刷新干扰的解析近似 | `python3 -m hbf interference RUN_DIR --write-gb-s 2.5` |
 
-每次运行都会写出解析后的 `config.json`（完整配置）和 `meta.json`（结果元数据、代码与后端 commit）。
+寿命模拟的常用选项：
+
+| 选项 | 含义 |
+|---|---|
+| `--alloc` | 放置策略：`packed`、`dedicated`、`layer_major`、`hbm_decode`、`vllm_pool` |
+| `--partition` | 段大小：`none`（1,024 bank）、`channel`（64）、`die`（16） |
+| `--prefill` | `disaggregated`（默认）或 `colocated` |
+| `--reclaim`、`--victim` | 回收方式（`evict`、`compact`）和选段规则（`greedy`、`cost_benefit`） |
+| `--rd-threshold`、`--retention-h` | 读干扰阈值 X、保持期 |
+| `--requests-csv`、`--requests-retain-s` | 请求级轨迹、前缀保留时间 |
+| `--separate-prefix` | 共享前缀使用独立写入前沿 |
+| `--stacks` | 请求分摊到几个 stack |
 
 ---
 
-## 地址轨迹格式（前后端唯一接口）
+## 8. 地址轨迹格式（前后端唯一接口）
 
-所有前端产出、所有后端（MQSim、轮数估算、HBFSim）消费的唯一接口定义在 [hbf/frontend/addrtrace.py](hbf/frontend/addrtrace.py)，落盘为三个文件：
+定义在 [hbf/frontend/addrtrace.py](hbf/frontend/addrtrace.py)，落盘为三个文件：
 
-1. **`addr.npz`（逐页操作记录，按 `(step, layer)` 流式组织）**：
+1. **`addr.npz`**：逐页操作记录，按 `(step, layer)` 组织。
+
    | 列 | 类型 | 说明 |
    |---|---|---|
-   | `step`, `layer`, `subbatch` | `int64` | 归属步/层及提交子批号（`step = -1` 表示 prefill/初始化写）；到达时刻由各后端按 `(step, layer, subbatch)` 统一赋值 |
+   | `step`、`layer`、`subbatch` | `int64` | 所属步、层和提交子批；`step = -1` 表示 prefill 或初始化写入；各后端按这三列统一赋到达时刻 |
    | `request` | `int64` | 多请求放置时的请求编号 |
-   | `op` | `U1` | `R`（读）、`W`（写）、`D`（逻辑释放，不发器件命令，只更新页存活状态；擦除不单列，写块第 0 页按 §5.4.1 自动触发） |
-   | `lpa` | `int64` | 主机逻辑页地址；物理位置 `(channel, die, plane, block, page)` 由 [hbf/device/address.py](hbf/device/address.py)（§4.6）唯一决定 |
-   | `useful_bytes`, `burst_bytes`, `burst_runs` | `int64` | 有效字节、64 B 读突发字节与连续段数 |
-   | `cls` | `U8` | 操作来源归因：`kv`、`prefill`、`flush`、`refresh`、`relocate` |
+   | `op` | `U1` | `R` 读、`W` 写、`D` 逻辑释放（不发器件命令，只更新页存活状态；擦除不单列，写 page 0 时按 §5.4.1 自动触发） |
+   | `lpa` | `int64` | 主机地址；物理位置由 [hbf/device/address.py](hbf/device/address.py) 唯一决定 |
+   | `useful_bytes`、`burst_bytes`、`burst_runs` | `int64` | 有效字节、64 B 读突发字节和连续段数 |
+   | `cls` | `U8` | 操作来源：`kv`、`prefill`、`flush`、`refresh`、`relocate` |
+
    同一 `(step, layer)` 内写排在读之前。
-2. **`layers.npz`（逐 `step × layer` 旁表，含零 HBF 页的层）**：记录 `hbm_bytes`、`attended_tokens`、`attended_elements`、`hbf_elements`、`dequant_ops`、`tensor_tokens`（HBM 驻留张量与缓存命中不生成 HBF 页，只记录在此）。
-3. **`addr.json`（元数据）**：器件配置 SHA-256 摘要、布局与生成参数、协议选项（MOCS、突发、发射序、UCIe 档位、联动感测），以及 **`resident`**（运行开始前已驻留在 HBF 中的 LPA 区间；带 prefill/写入的轨迹为空）。
+2. **`layers.npz`**：每个 `step × layer` 一行的旁表，包括没有 HBF 页的层。记录 `hbm_bytes`、`attended_tokens`、`attended_elements`、`hbf_elements`、`dequant_ops`、`tensor_tokens`；HBM 驻留张量和缓存命中只记在这里。
+3. **`addr.json`**：元数据，包括器件配置摘要、布局与生成参数、协议选项，以及 `resident`（运行开始前已在 HBF 中的 LPA 区间）。
 
-默认开启 `addrtrace.validate()`，严格校验：① LPA 不越界；② 禁止读未写或已释放页（OCP §5.4.3 / 表 12 错误 `0x7`）；③ 块内严格顺序写，重写某块第 0 页前该块所有已写页必须已 `D` 释放（OCP §5.4.1）。
+`addrtrace.validate()` 默认开启，校验规则见 3.4 节。
 
 ---
 
-## 后端说明与差异对比
+## 9. 后端对比
 
-三个后端共享同一份地址轨迹，按研究目标明确分工：
-
-- **MQSim-HBF（`hbf/backends/mqsim/`）**：**单 stack 写路径、刷新与寿命核对的主验证本体**。包含 14 个可开关补丁（`hbf/patches/series`）：仪表与修复（`I1`–`I4`）、性能修复（`T-PERF`，消除完成队列 O(n²) 查找，墙钟提速约 3 倍且结果逐位不变）、时序对照（`T-SUSP`、`T-ONFI`）、HBF 读模型（`T-PLANE`、`T-CMD`、`T-CACHE`）以及 R5 HBF 写入补丁（`T-HBFW1` 静态写与原地重写、`T-HBFW2` 页 0 自动擦除与 `HBF_WRITE_ORDER=read_first|fifo`、`T-HBFW3` 关 GC、`T-HBFW4` 每块 `(R, W, E)` 计数导出）。
-- **轮数与解析后端（`hbf/backends/rounds/`）**：**快速通道**。纯 numpy 向量化实现，直接计算每层读轮数、读时间下界/估算、主机协议约束（MOCS、`fcfs`/`trigger` 发射顺序、64 B 读突发、UCIe 档位，已与 HBF-EventLab 核对）及寿命时钟标定；大范围扫描与天/年尺度寿命外推由它驱动，凡进入报告的关键结论均配 MQSim 抽查。
-- **HBFSim（`hbf/backends/hbfsim/`）**：**独立交叉验证后端 + 后续多 stack / HBM4 / D2D 实验主后端**。锁定上游 MIT 仓库 [FlashLabAE/HBFSim](https://github.com/FlashLabAE/HBFSim) 提交 `8ab183cc`（不把源码纳入本仓，由 `scripts/hbfsim_build.sh` 拉取至 `.build/hbfsim/` 编译），使用 `raw-physical` 模式与 [hbf/configs/hbfsim-ocp.cfg](hbf/configs/hbfsim-ocp.cfg) 运行同一份地址轨迹，并通过 [0001-die-blocking.patch](hbf/patches/hbfsim/0001-die-blocking.patch) 提供可选开关 `hbf-die-blocking=false|true`（默认 `false` 保持上游按 plane 阻塞，开启后按 die 阻塞对齐 MQSim）。
-
-| 维度 | MQSim-HBF | 轮数后端（`rounds/`） | HBFSim（`8ab183c` + 补丁） |
+| 维度 | MQSim-HBF | rounds | HBFSim（`8ab183c` + 补丁） |
 |---|---|---|---|
-| **推荐定位** | 单 stack 写/刷新/寿命主验证本体 | 大范围扫描、MOCS/协议约束、寿命标定 | 独立交叉验证；多 stack + HBM4 + D2D 实验 |
-| **速度与内存（1 GiB 读）** | ~5–15 s、~4.2 GB（单进程） | ~0.7 s、轻量（可并行） | ~1.0 s、~0.4 GB（可并行） |
-| **读时序对照** | 1.321 ms（含 ONFI 290+20 ns 逐轮命令与总线争用） | 1.259 ms（估算），1.049 ms（轮数下界） | 1.058 ms（不拆批）/ 1.198 ms（8K 子批）；15 点为 MQSim 的 **0.90–0.97×** |
-| **写规则与阻塞** | `T-HBFW1`–`T-HBFW4`，支持 `read_first` 与 `fifo`；按 die 阻塞 | 搭配 `interference.py`（`gaps`/`fifo`）近似 | 原生 `raw-physical`（`0x6`/`0x7`/页 0 擦除/无 GC），仅 FIFO；`hbf-die-blocking` 切换 plane/die |
-| **读干扰/每块计数** | `T-HBFW4` 导出每块 `(R, W, E)` 计数（与前端 100% 逐块一致） | 前端按块统计 `max_block_reads` | 无器件内每块读计数（`raw-physical` 下由前端直接统计）；无读干扰/刷新 |
-| **多 stack / HBM4 / 热模型** | 不支持 | 仅按比例分摊单 stack | 原生支持（含 base-die D2D 与 OCP §9.2 热模型）；严格校验每 stack $\le 16$ die（OCP 表 2/4） |
+| 定位 | 单 stack 读、写、刷新与寿命的主验证 | 大范围扫描、主机协议约束、寿命时钟校准 | 交叉验证；多 stack、HBM4 实验（见第 4 节的待解决问题） |
+| 速度与内存（读 1 GiB） | 约 5–15 s，约 4.2 GB | 约 0.7 s，轻量 | 约 1.0 s，约 0.4 GB |
+| 读时序对照 | 1.321 ms（含 ONFI 命令与总线争用） | 1.259 ms（估算），1.049 ms（下界） | 1.058–1.198 ms；15 个点为 MQSim 的 0.90–0.97 倍 |
+| 写规则与阻塞 | `T-HBFW1`–`T-HBFW4`，`read_first` / `fifo`；按 die 阻塞 | 配合 `interference.py` 近似 | 原生原始物理模式，只有 FIFO；可选按 plane 或按 die 阻塞 |
+| 每块计数与读干扰 | 导出每块读、写、擦除计数，与前端逐块一致 | 前端统计每块最大读次数 | 无器件内读计数，无读干扰和刷新 |
+| 多 stack、HBM4、热模型 | 不支持 | 按比例分摊单 stack | 原生支持；每 stack 最多 16 个 die |
 
 ---
 
-## 扩展（Extensions）
+## 10. 请求数据集与外部轨迹
 
-项目采用**微内核 + 统一插件注册表**（[hbf/registry.py](hbf/registry.py)）：核心内置方法（`bf16`/`fp8`/`int4`/`int2`/`kivi4`/`kivi2`/`think`/`quest`、4 种基础布局、通用合成模式、`ReadTimeClock`）与 `hbf/ext/` 下的扩展经**同一套接口**注册，核心代码从不静态导入 `hbf.ext`。
+除内置负载预设（`chat`、`long32k`、`agentic`、`reasoning`）和合成模式外，支持两类外部轨迹，字段定义与许可见 [docs/traces.md](docs/traces.md)。
 
-**删除整个 `hbf/ext/` 目录（或设置 `HBF_NO_EXT=1`）不影响核心模拟器运行**：MQSim 模拟、轮数分析与核心 `ReadTimeClock` 寿命外推均照常工作（由 [tests/test_core_without_ext.py](tests/test_core_without_ext.py) 强制守卫）。引用未装载扩展的功能时会明确报错并指明所属扩展包。
-
-| 扩展 | 作用 | 主要配置节 / 选项 |
-|---|---|---|
-| [`hbf/ext/system/`](hbf/ext/system) | GPU roofline、decode TPOT 评估、MoE 线性层时间、TPOT 寿命时钟（`Clock`）、GPU `prefill_tok_s` 与 `gpus.json` | `[ext.system]`：`gpu`、`overlap`、`kv_consume`、`selection`；子命令 `hbf system` |
-| [`hbf/ext/kv_terms/`](hbf/ext/kv_terms) | MLA / `mla_fp8` / DSA 索引器、Loki / SparQ 格式、`kvspec` 层与头分组（`hybrid`/`ssm`/`cla`/`yoco`/`duo`/`pyramid`）、K4 `KVGeometry`、K5 选择真实性（`density`/`select_static`/`reuse`/`query_groups`/`full_tensors`）、K6 `channel_select`、K7 分组放置 / 按类别分写前沿 / 前缀别名 | `[ext.kv_terms]`：`kv_spec`、`select_static`、`reuse`、`query_groups`、`full_tensors`、`frontiers`、`prefix_tokens`、`prefix_groups`、`prefix_reads`；格式 `mla`/`mla_fp8`/`loki`/`sparq`；模式 `channel_select` |
-
----
-
-## 请求数据集与外部轨迹输入（R7）
-
-除内置合成负载预设（`chat`、`long32k`、`agentic`、`reasoning`）与合成选页模式外，前端同时支持两类外部真实轨迹（完整字段定义与许可说明见 [docs/traces.md](docs/traces.md)）：
-
-### 1. 请求级公共数据集（Mooncake FAST'25）
-数据集文件不入仓，使用随仓库提供的幂等下载与 SHA-256 校验脚本拉取到 `.build/traces/mooncake/`：
+**请求级（Mooncake FAST'25）**：数据不入仓，用脚本下载到 `.build/traces/mooncake/` 并校验 SHA-256。`conversation_trace.jsonl` 共 12,031 条请求，约 3 MB，Apache-2.0。
 
 ```bash
-# 下载 kvcache-ai/Mooncake FAST'25 conversation_trace.jsonl（Apache-2.0，12,031 条请求，约 1.4 MB）
 bash scripts/download_mooncake.sh
 ```
 
-- **统一 CSV 格式**（`hbf/frontend/trace/requests.py`）：`arrival_s,prompt_tokens,output_tokens[,prefix_id]`（可选 `prefix_tokens` 列），支持直接导入 Mooncake JSONL（按 512-token `hash_ids` 自动抽取共享前缀组）或任意统一 CSV。
-- **直接驱动寿命模拟，并可与合成稀疏选页自由组合**：
+统一 CSV 格式为 `arrival_s,prompt_tokens,output_tokens[,prefix_id]`（可选 `prefix_tokens` 列）。导入 Mooncake 时按 512 token 块哈希自动识别共享前缀组。可以直接驱动寿命模拟，并与合成稀疏模式组合：
 
 ```bash
-# 真实 Mooncake 请求流（4 stack、300 s 前缀缓存）+ 合成 10% uniform_tokens 稀疏选页
-python3 -m hbf lifetime \
-  --requests-csv .build/traces/mooncake/conversation_trace.jsonl \
-  --requests-retain-s 300 --stacks 4 --hours 24 \
-  --mode uniform_tokens --fraction 0.1 --rd-threshold 1e5
+python3 -m hbf lifetime --requests-csv .build/traces/mooncake/conversation_trace.jsonl --requests-retain-s 300 --stacks 4 --hours 24 --mode uniform_tokens --fraction 0.1 --rd-threshold 1e5
 ```
 
-- 端到端评估复现脚本：[scripts/r7_mooncake_eval.py](scripts/r7_mooncake_eval.py)（输出 [evidence/r7-mooncake-eval.csv](evidence/r7-mooncake-eval.csv)）。
+评估复现脚本：[scripts/r7_mooncake_eval.py](scripts/r7_mooncake_eval.py)，结果在 [evidence/r7-mooncake-eval.csv](evidence/r7-mooncake-eval.csv)。
 
-### 2. Token 级外部轨迹（`access.csv`）
-沿用 `step,layer,kv_head,kind,op,token_start,token_end,bits` 表头（[hbf/frontend/trace/tokens.py](hbf/frontend/trace/tokens.py)），通过 `python3 -m hbf run --access-csv PATH` 导入。基于 HF transformers 的 GPU 实时截取脚本预留位置为 `hbf/frontend/trace/capture/`，待 GPU 环境就绪后接入。
-
----
-
-## 建模假设与局限摘要
-
-- **规范未规定的器件参数均标为假设**：OCP HBF v0.7.0 将 `tR`、`tPROG`、`tBERS`、每块页数、P/E 上限、读干扰阈值 `X` 留给具体产品实现。默认 `parameters.json` 采用 SPLASH/文献假设（`tR = 4,096 ns`、`tPROG = 100 µs`、`tBERS = 1 ms`、`256` 页/块、`1,024 GB/s` 核心总带宽）并在 `assumptions` 字段注明出处，详细来源见 [docs/research/params.md](docs/research/params.md)；寿命结论始终以参数扫描范围给出。
-- **单 stack 与多 stack 边界**：`ocp-8ch`（8 主机通道、512 bank）暂未接入寿命模型的固定 1,024-bank 设备几何；多 stack 交织、HBM4 分层与热模型已定位由 HBFSim 后端承接。
-- **历史基线复现**：本分支默认即为 OCP 规范行为；若需逐位复现重构前（第 0–2 阶段旧默认）的报告数字，请检出 tag `baseline-pre-refactor`。
+**token 级（`access.csv`）**：表头为 `step,layer,kv_head,kind,op,token_start,token_end,bits`，用 `python3 -m hbf run --access-csv PATH` 导入。GPU 采集脚本预留在 `hbf/frontend/trace/capture/`。
 
 ---
 
-## 致谢与许可
+## 11. 器件参数假设
+
+OCP HBF v0.7.0 把 tR、tPROG、tBERS、每块页数、P/E 上限和读干扰阈值 X 留给具体产品。默认的 `hbf/configs/parameters.json` 取自 SPLASH 等文献：tR = 4,096 ns、tPROG = 100 µs、tBERS = 1 ms、每块 256 页、核心总带宽 1,024 GB/s，每项都在 `assumptions` 字段注明出处，详见 [docs/research/params.md](docs/research/params.md)。寿命结论都以参数扫描范围给出。
+
+---
+
+## 12. 目录结构
+
+```
+.
+├── README.md / REPORT.md / PLAN.md
+├── docs/
+│   ├── traces.md              请求级、token 级轨迹格式
+│   ├── cli-migration.md       旧入口到子命令的对照
+│   ├── local-runs.md          本地批量实验清单
+│   ├── design/                各阶段设计与决策（phase2b-design.md、restructure.md、sched-compare.md 等）
+│   └── research/              参数出处（params.md）
+├── hbf/
+│   ├── __main__.py、cli.py    统一入口与子命令
+│   ├── run.py、sweep.py       配置解析与参数扫描
+│   ├── registry.py            插件注册表
+│   ├── models.py              模型形状预设
+│   ├── device/                config.py（参数与拓扑）、address.py（§4.6 静态映射）
+│   ├── frontend/
+│   │   ├── trace/             synthetic.py、tokens.py、requests.py（三种输入）
+│   │   ├── kv/                tensors.py、formats.py、layouts.py、placement.py（格式、布局、放置）
+│   │   ├── timeline.py        请求流逐页展开（调度）
+│   │   ├── pages.py           token 访问 → 页访问
+│   │   ├── refresh.py         刷新轨迹
+│   │   └── addrtrace.py       地址轨迹与校验
+│   ├── backends/
+│   │   ├── mqsim/             build、schedule、run、parse
+│   │   ├── rounds/            analysis、timing
+│   │   └── hbfsim/            build、convert、run、parse
+│   ├── lifetime/              geometry、clock、counts、analytic、interference、report、cli、sim/（段级事件模拟）
+│   ├── ext/                   可选扩展（可整体删除）：system/、kv_terms/
+│   ├── configs/               parameters.json、XML 模板、hbfsim-ocp.cfg、模型与负载预设
+│   ├── patches/               MQSim 补丁（14 个，见 series）、hbfsim/ 补丁
+│   ├── mqsim/                 固定版本的 MQSim 源码
+│   └── hbfsim.commit          锁定的 HBFSim 提交
+├── scripts/                   下载与实验复现脚本
+├── tests/                     测试（含纯 Python 对照、无扩展核心测试）
+└── evidence/                  实测 CSV、配置网格、测试日志
+```
+
+---
+
+## 13. 致谢与许可
 
 - **MQSim**：CMU SAFARI [MQSim](https://github.com/CMU-SAFARI/MQSim)，许可见 [hbf/mqsim/LICENSE](hbf/mqsim/LICENSE)。
-- **HBFSim**：[FlashLabAE/HBFSim](https://github.com/FlashLabAE/HBFSim)，MIT 许可（按需拉取至 `.build/hbfsim/`，不在本仓库内分发源码）。
-- **Mooncake 轨迹**：[kvcache-ai/Mooncake](https://github.com/kvcache-ai/Mooncake) FAST'25 公开轨迹，Apache License 2.0（按需下载至 `.build/traces/mooncake/`，不入仓）。
+- **HBFSim**：[FlashLabAE/HBFSim](https://github.com/FlashLabAE/HBFSim)，MIT 许可，按需拉取到 `.build/hbfsim/`，本仓库不分发其源码。
+- **Mooncake 轨迹**：[kvcache-ai/Mooncake](https://github.com/kvcache-ai/Mooncake) FAST'25 公开轨迹，Apache License 2.0，按需下载，不入仓。
