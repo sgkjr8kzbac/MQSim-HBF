@@ -135,7 +135,7 @@
 | I4 | `run.py` 的 `resolved_run_config` | `isinstance(requests, BatchSpec)` 的三元表达式写了 10 次，`(generation or {})` 写了 4 次，`heads`、`batch` 是两层嵌套的三元表达式 | 先判定一次是请求放置还是 `--batch` 模拟，heads、batch 用一个 if 链求出，放置字段用一个小函数取默认值 | 已改（I 批） |
 | I5 | `cli.py` 的 `pipeline` | `fmt = kv_format` 只是改名，`weights != "hbm"` 判断写了两次（另一次存成 `has_weights`） | 直接用 `kv_format`；`has_weights` 提前定义、两处共用 | 已改（I 批之后） |
 | I6 | `cli.py` 的 `configure`（168 行，第三轮） | KV 格式解析（含 MLA 必须走扩展、没有扩展时按 GQA 比例解析）和 `--query-groups` 解析两段自成一体，夹在中间 | 抽成 `_resolve_kv_format`、`_resolve_query_groups`；报错信息不变 | 已改（第三轮） |
-| I7 | `cli.py` 的 `pipeline`（第四轮） | 按请求放置、KV 分组、普通布局三种情况建布局并生成访问的约 20 行夹在 `pipeline` 开头 | 抽成 `_layout_and_accesses` | 已改（第四轮） |
+| I7 | `cli.py` 的 `pipeline`（第四轮） | 按请求放置、KV 分组、普通布局三种情况建布局并生成访问的约 20 行夹在 `pipeline` 开头 | 抽成 `_layout_and_accesses`；`pipeline` 后面另外 3 处重复的 `isinstance(requests, BatchSpec)` 改用已经算好的 `placed` | 已改（第四轮） |
 
 ### L. 测试代码
 

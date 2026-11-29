@@ -234,7 +234,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     system_meta = None
     if system is not None:
         from .run import system_option_extras
-        contexts = [r.context for r in requests.requests] if isinstance(requests, BatchSpec) else None
+        contexts = [r.context for r in requests.requests] if placed else None
         stored = layout.request_bytes(cfg) if kv_spec is not None else request_bytes(cfg, layout, system["heads"],
                                                                                          contexts)
         so = system["options"]
@@ -246,7 +246,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             so, WeightOptions(weights, weight_hbf_frac, weight_hbf_layers), weights_in_trace=True)
     if prefill_layout is None:
         prefill_layout = (binary is not None and cfg.planes > 1 and input_csv is None
-                          and not isinstance(requests, BatchSpec) and mode != "write_then_read")
+                          and not placed and mode != "write_then_read")
     if prefill_layout and any(access.op == "W" for access in accesses):
         raise ValueError("--prefill writes the whole layout; the accesses must not contain writes")
     # Step 1 (frontend): convert logical accesses to a validated address trace.
@@ -301,7 +301,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         "system": system_meta,
         "format": None if kv_format is None else {"name": kv_format.name, "params": kv_format.params,
                                                   "attn_dims": kv_format.attn_dims},
-        "batch": None if not isinstance(requests, BatchSpec) else {
+        "batch": None if not placed else {
             "allocation": requests.allocation, "partition": requests.partition,
             "intra": requests.intra, "flush_order": requests.flush_order,
             "block_tokens": requests.block_tokens, "free_order": requests.free_order,
