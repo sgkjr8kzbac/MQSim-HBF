@@ -5,7 +5,7 @@ import pytest
 
 from hbf.device.config import load
 from hbf.frontend.kv.formats import parse_format
-from hbf.frontend.timeline import build_timeline
+from hbf.verify.timeline import build_timeline
 from hbf.frontend.trace.requests import Workload, scripted
 from hbf.lifetime.clock import ConstantClock
 from hbf.lifetime.geometry import Device, Geometry, geometry_for

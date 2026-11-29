@@ -858,7 +858,7 @@ MQSim 与 `interference.py` 的核对结论与差异来源：
 
 由于真实参数下第一次读干扰刷新需等待 $X / (\text{ppb} \times \text{share})$ 步（$X=10^5$、$\text{ppb}=256$ 时为 390 步），且 MQSim 配置无物理 TPOT 时钟，R6 采用"时间线前端展开 → MQSim 缩小参数核对 → Python 全尺寸外推"的两步法（复现脚本 [scripts/r6_lifetime_verify.py](scripts/r6_lifetime_verify.py)）：
 
-1. **R6b 缩小参数 MQSim 核对（[evidence/r6-mqsim-verify.csv](evidence/r6-mqsim-verify.csv)）**：由 [hbf/frontend/timeline.py](hbf/frontend/timeline.py) 将请求流按页展开为合法地址轨迹（含 prefill、decode flush、释放 `D`、读干扰刷新搬移/重放与回收），在同一组缩小参数（16 bank、`ppb=8`、$X=256$ 即阈值 32 步；`long32k_scaled` 窗口 240 步、`agentic_scaled` 窗口 320 步）下分别跑 MQSim（`T-HBFW1`–`T-HBFW4`）与 Python 段级事件模拟器，由 [hbf/lifetime/counts.py](hbf/lifetime/counts.py) 从 MQSim 每块计数换算速率：
+1. **R6b 缩小参数 MQSim 核对（[evidence/r6-mqsim-verify.csv](evidence/r6-mqsim-verify.csv)）**：由 [hbf/verify/timeline.py](hbf/verify/timeline.py) 将请求流按页展开为合法地址轨迹（含 prefill、decode flush、释放 `D`、读干扰刷新搬移/重放与回收），在同一组缩小参数（16 bank、`ppb=8`、$X=256$ 即阈值 32 步；`long32k_scaled` 窗口 240 步、`agentic_scaled` 窗口 320 步）下分别跑 MQSim（`T-HBFW1`–`T-HBFW4`）与 Python 段级事件模拟器，由 [hbf/verify/counts.py](hbf/verify/counts.py) 从 MQSim 每块计数换算速率：
 
 | 场景 | MQSim vs 前端逐块 `(R, W, E)` | 完成请求（MQSim / Sim） | 读干扰刷新（MQSim / Sim） | 日均 P/E（MQSim 开段口径 / Sim，误差） | 刷新 ÷ KV 写入（MQSim / Sim，误差） |
 |---|---:|---:|---:|---:|---:|
@@ -1159,7 +1159,7 @@ R11 在地址映射（`hbf/device/address.py`：`page` / `row` / `request` 交�
 
 ### R12.5 prefill 到达过程与 M5
 
-[`build_timeline`](hbf/frontend/timeline.py) 支持按未缓存 token 的计算时长（`colocated`，`prefill_rate`）或按新 KV 字节数和链路带宽（`disaggregated`，`prefill_transfer_gb_s`）分散写入。计算或传输资源按 FIFO 服务，写满的页随时间窗推进加入合法地址轨迹。新请求等 prefill 完成才进入 decode。其他已就绪的请求可以继续推进。M5 的 [`interference_arrival_process`](hbf/lifetime/interference.py) 用这些写入区间计算每步 `gaps` 干扰，并用同一观察窗、同一页数计算平均速率对照。
+[`build_timeline`](hbf/verify/timeline.py) 支持按未缓存 token 的计算时长（`colocated`，`prefill_rate`）或按新 KV 字节数和链路带宽（`disaggregated`，`prefill_transfer_gb_s`）分散写入。计算或传输资源按 FIFO 服务，写满的页随时间窗推进加入合法地址轨迹。新请求等 prefill 完成才进入 decode。其他已就绪的请求可以继续推进。M5 的 [`interference_arrival_process`](hbf/lifetime/interference.py) 用这些写入区间计算每步 `gaps` 干扰，并用同一观察窗、同一页数计算平均速率对照。
 
 缩小算例为 1 die × 16 bank，四条 4,096-token 输入、16-token 输出的请求每 25 ms 到达。观察 64 个 2 ms 时间窗，两个层间空隙各 500 µs，`tPROG=100 µs`，背景写入 48 页/步。两种定时方式都完成四条请求，写入 8,192 页 prefill KV，含背景后平均均为 176 页/步。固定步长用于比较 M5，表中额外时延没有反馈到时间线。
 

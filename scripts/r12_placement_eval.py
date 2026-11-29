@@ -18,7 +18,7 @@ from hbf.ext.system.gpu import load_gpu
 from hbf.frontend.kv.formats import parse_format
 from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout
 from hbf.frontend.kv.tensors import Shape
-from hbf.frontend.timeline import build_timeline
+from hbf.verify.timeline import build_timeline
 from hbf.frontend.trace.requests import Workload, load_requests, scripted, workload_from_requests
 from hbf.lifetime.clock import ConstantClock
 from hbf.lifetime.geometry import GIB, Device, Geometry, geometry_for

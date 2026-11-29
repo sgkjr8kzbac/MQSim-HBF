@@ -14,7 +14,7 @@ The resulting ``AddressTrace`` is validated by ``addrtrace.validate(cfg, trace)`
 import numpy as np
 
 from ..device.address import block_page
-from .addrtrace import AddressTrace, LayerChunk, validate
+from ..frontend.addrtrace import AddressTrace, LayerChunk, validate
 
 
 def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_ns=None,

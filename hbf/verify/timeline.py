@@ -20,9 +20,9 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..device.address import block_page
-from .addrtrace import AddressTrace, LayerChunk, make_meta, validate
-from .kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, frontier_bucket, prefix_key
-from .trace.requests import Stream
+from ..frontend.addrtrace import AddressTrace, LayerChunk, make_meta, validate
+from ..frontend.kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, frontier_bucket, prefix_key
+from ..frontend.trace.requests import Stream
 
 
 @dataclass
