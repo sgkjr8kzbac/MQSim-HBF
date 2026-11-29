@@ -17,7 +17,9 @@ from pathlib import Path
 
 import numpy as np
 
-from ...device.address import OCP_DIES_PER_HOST_CHANNEL, device_lpa, place
+from ...device.address import device_lpa, place
+
+READ_BYTES_MODES = ("burst", "useful", "page")
 
 # OCP HBF v0.7.0 Table 2/4 limits enforced by HBFSim's HbfDevice constructor.
 SPEED_GRADES = {
@@ -109,23 +111,19 @@ def infer_speed_grade(cfg) -> int:
 
 
 def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
-    """Map ``hbf.device.config.Config`` onto a valid HBFSim physical geometry.
+    """Map ``hbf.device.config.Config`` onto a single-stack HBFSim physical geometry.
 
-    For ``address_map == "ocp"``, ``total_channels = cfg.host_channels``,
-    ``dies_per_channel = 4``, and ``planes_per_die = cfg.planes``. Because upstream
-    HBFSim requires ``channels_per_stack * dies_per_channel <= grade.max_dies``,
-    ``total_channels`` is factored into ``stacks * channels_per_stack`` so that
-    ``stack * channels_per_stack + channel == host_channel`` preserves exact §4.6
-    coordinates and identical byte addresses.
+    With ``hbf/patches/hbfsim/0002-relax-geometry-limits.patch``, one OCP HBF stack
+    (``ocp`` 16×4×16, ``ocp-16x64`` 16×1×64, ``ocp-16x32`` 16×1×32, ``ocp-8ch`` 8×4×16)
+    maps directly to ``stacks = 1`` with exact §4.6 coordinates.
     """
     grade = infer_speed_grade(cfg) if speed_grade is None else int(speed_grade)
     if grade not in SPEED_GRADES:
         raise ValueError(f"Unsupported HBF speed grade {grade}; expected 1, 2, or 3")
-    limits = SPEED_GRADES[grade]
 
     if cfg.address_map == "ocp":
         total_ch = cfg.host_channels
-        dies_per_ch = OCP_DIES_PER_HOST_CHANNEL
+        dies_per_ch = cfg.dies_per_host_channel
         planes_per_die = cfg.planes
     elif cfg.dies == 1 and cfg.planes == 1:
         total_ch = cfg.channels
@@ -136,25 +134,9 @@ def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
         dies_per_ch = cfg.chips * cfg.dies
         planes_per_die = cfg.planes
 
-    if dies_per_ch > 4 or planes_per_die > 16:
-        raise ValueError(
-            f"Topology (dies_per_ch={dies_per_ch}, planes_per_die={planes_per_die}) "
-            "exceeds HBFSim OCP limits (<=4 dies/ch, <=16 planes/die)"
-        )
-    max_ch_per_stack = min(limits["max_channels"], limits["max_dies"] // dies_per_ch)
-    if max_ch_per_stack < 1:
-        raise ValueError(f"Speed grade {grade} cannot fit {dies_per_ch} dies/channel")
-
-    # Pick the largest channels_per_stack dividing total_ch within HBFSim's grade limit.
-    ch_per_stack = 1
-    for candidate in range(min(total_ch, max_ch_per_stack), 0, -1):
-        if total_ch % candidate == 0:
-            ch_per_stack = candidate
-            break
-    stacks = total_ch // ch_per_stack
     return HbfSimGeometry(
-        stacks=stacks,
-        channels_per_stack=ch_per_stack,
+        stacks=1,
+        channels_per_stack=total_ch,
         dies_per_channel=dies_per_ch,
         planes_per_die=planes_per_die,
         blocks_per_plane=cfg.blocks_per_plane,
@@ -206,11 +188,12 @@ def physical_coords(cfg, lpa: int, *, geom: HbfSimGeometry | None = None) -> tup
     geom = hbfsim_geometry(cfg) if geom is None else geom
     if cfg.address_map == "ocp":
         dev = device_lpa(cfg, lpa)
+        cph = cfg.core_channels_per_host
         core_ch = dev % cfg.channels
         chip = (dev // cfg.channels) % cfg.chips
         plane = (dev // (cfg.channels * cfg.chips)) % cfg.planes
-        host_ch = core_ch // 2
-        die = (core_ch % 2) + 2 * chip
+        host_ch = core_ch // cph
+        die = (core_ch % cph) + cph * chip
     else:
         ch, chip, die_idx, plane = cfg.physical(lpa)
         if cfg.dies == 1 and cfg.planes == 1:
@@ -228,11 +211,11 @@ def physical_coords_array(cfg, lpas, *, geom: HbfSimGeometry | None = None):
     lpa_arr = np.asarray(lpas, dtype=np.int64)
     placed = place(cfg, lpa_arr)
     if cfg.address_map == "ocp":
+        cph = cfg.core_channels_per_host
         host_ch = placed.host
-        # placed.channel is core-die channel; placed.die is (core_ch * chips + chip)
         core_ch = placed.channel
         chip = placed.die % cfg.chips
-        die = (core_ch % 2) + 2 * chip
+        die = (core_ch % cph) + cph * chip
         plane = placed.plane
     else:
         if cfg.dies == 1 and cfg.planes == 1:
@@ -268,14 +251,39 @@ def resident_block_count(cfg, resident) -> int:
     return int(max_offset // cfg.pages_per_block) + 1
 
 
-def convert_trace(cfg, trace, *, geom: HbfSimGeometry | None = None, interval_ns: int | None = None) -> ConvertedTrace:
+def _request_bytes(op: str, useful_bytes: int, burst_bytes: int, page_bytes: int, read_bytes: str) -> int:
+    """Resolve HBFSim TX ``bytes``: full page for writes; partial-page burst/useful bytes for reads."""
+    if read_bytes not in READ_BYTES_MODES:
+        raise ValueError(f"read_bytes must be one of {READ_BYTES_MODES}, got {read_bytes!r}")
+    if op != "R" or read_bytes == "page":
+        return page_bytes
+    if read_bytes == "useful":
+        val = useful_bytes if useful_bytes > 0 else (burst_bytes if burst_bytes > 0 else page_bytes)
+    else:  # "burst": 64 B-aligned burst bytes covering wanted tokens (OCP §4.1)
+        val = burst_bytes if burst_bytes > 0 else (useful_bytes if useful_bytes > 0 else page_bytes)
+    return max(1, min(page_bytes, int(val)))
+
+
+def convert_trace(
+    cfg,
+    trace,
+    *,
+    geom: HbfSimGeometry | None = None,
+    interval_ns: int | None = None,
+    read_bytes: str = "burst",
+) -> ConvertedTrace:
     """Convert an ``AddressTrace`` into a ``ConvertedTrace`` for HBFSim raw-physical execution.
 
     * ``op == 'D'`` release records are dropped (raw-physical mode rejects logical invalidation).
+    * Read transactions issue ``burst_bytes`` (default, 64 B-aligned per OCP §4.1) or
+      ``useful_bytes`` / ``page_bytes`` according to ``read_bytes``; writes always issue
+      whole 4 KiB pages (``cfg.page_bytes``).
     * Arrival timestamps are assigned in ``(step, layer, subbatch)`` order spaced by
       ``interval_ns`` (default ``cfg.interval_ns``), matching MQSim's batch schedule.
     * ``cls`` is preserved on every request for write/erase attribution.
     """
+    if read_bytes not in READ_BYTES_MODES:
+        raise ValueError(f"read_bytes must be one of {READ_BYTES_MODES}, got {read_bytes!r}")
     geom = hbfsim_geometry(cfg) if geom is None else geom
     step_interval = cfg.interval_ns if interval_ns is None else int(interval_ns)
     resident = tuple((int(lo), int(hi)) for lo, hi in trace.meta.get("resident", ()))
@@ -314,7 +322,7 @@ def convert_trace(cfg, trace, *, geom: HbfSimGeometry | None = None, interval_ns
                     lpa=lpa,
                     op=op,
                     addr=addr,
-                    bytes=cfg.page_bytes,
+                    bytes=_request_bytes(op, u, b, cfg.page_bytes, read_bytes),
                     cls=c,
                     useful_bytes=u,
                     burst_bytes=b,
@@ -342,8 +350,17 @@ def convert_trace(cfg, trace, *, geom: HbfSimGeometry | None = None, interval_ns
     )
 
 
-def batches_to_converted(cfg, batches, *, geom: HbfSimGeometry | None = None, resident=()) -> ConvertedTrace:
+def batches_to_converted(
+    cfg,
+    batches,
+    *,
+    geom: HbfSimGeometry | None = None,
+    resident=(),
+    read_bytes: str = "burst",
+) -> ConvertedTrace:
     """Convert explicit ``Batch`` objects (preserving their exact ``arrival_ns``) to ``ConvertedTrace``."""
+    if read_bytes not in READ_BYTES_MODES:
+        raise ValueError(f"read_bytes must be one of {READ_BYTES_MODES}, got {read_bytes!r}")
     geom = hbfsim_geometry(cfg) if geom is None else geom
     resident_t = tuple((int(lo), int(hi)) for lo, hi in resident)
     out_batches = []
@@ -362,7 +379,7 @@ def batches_to_converted(cfg, batches, *, geom: HbfSimGeometry | None = None, re
                     lpa=req.lpa,
                     op=req.op,
                     addr=addr,
-                    bytes=cfg.page_bytes,
+                    bytes=_request_bytes(req.op, req.useful_bytes, req.burst_bytes, cfg.page_bytes, read_bytes),
                     cls=tag,
                     useful_bytes=req.useful_bytes,
                     burst_bytes=req.burst_bytes,

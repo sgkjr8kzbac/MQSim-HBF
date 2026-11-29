@@ -91,6 +91,10 @@ def test_hbfsim_ocp_cfg_parses_with_describe_system(hbfsim_bin):
     vals = info["values"]
     assert info["schema"]["name"] == "hbfsim.resolved_system"
     assert vals["hbf-mapping-mode"] == "raw-physical"
+    assert int(vals["hbf-stacks"]) == 1
+    assert int(vals["hbf-channels"]) == 16
+    assert int(vals["hbf-dies-per-channel"]) == 4
+    assert int(vals["hbf-planes-per-die"]) == 16
     total_planes = (
         int(vals["hbf-stacks"])
         * int(vals["hbf-channels"])
@@ -433,3 +437,116 @@ def test_hbfsim_backend_does_not_cross_import():
                 for alias in node.names:
                     parts = alias.name.split(".")
                     assert "mqsim" not in parts and "rounds" not in parts, f"{path} cross-imports {alias.name}"
+
+
+@pytest.mark.parametrize("preset,exp_ch,exp_dies,exp_planes", [
+    ("ocp", 16, 4, 16),
+    ("ocp-8ch", 8, 4, 16),
+    ("ocp-16x64", 16, 1, 64),
+    ("ocp-16x32", 16, 1, 32),
+])
+def test_single_stack_geometry_presets_in_hbfsim(hbfsim_bin, tmp_path, preset, exp_ch, exp_dies, exp_planes):
+    """R10.4: 0002-relax-geometry-limits.patch lets every OCP preset map directly to stacks=1."""
+    cfg = load(preset, blocks_per_plane=4, pages_per_block=8)
+    geom = hbfsim_geometry(cfg)
+    assert (geom.stacks, geom.channels_per_stack, geom.dies_per_channel, geom.planes_per_die) == (
+        1, exp_ch, exp_dies, exp_planes
+    )
+    cfg_path = tmp_path / f"{preset}.cfg"
+    write_config(cfg, cfg_path, geom=geom)
+    with HbfSimSession(cfg_path, tmp_path / f"run-{preset}", binary=hbfsim_bin,
+                       enable_hbm=False, enable_hbf=True, static_blocks_per_plane=1) as session:
+        lpas = np.arange(cfg.units, dtype=np.int64)
+        _, _, _, _, _, _, addrs = physical_coords_array(cfg, lpas, geom=geom)
+        txs = [(f"r{i}", "HBF_PHYSICAL", "R", int(a), 4096, 0.0) for i, a in enumerate(addrs)]
+        rec = session.run_batch("all_planes", txs)
+        assert rec["device_delta"]["hbf"]["page_reads"] == cfg.units
+
+
+def test_partial_page_reads_preserve_burst_and_useful_bytes(hbfsim_bin, small_ocp_cfg, tmp_path):
+    """R10.4: converter emits burst_bytes / useful_bytes on reads (keeping writes at page_bytes),
+    and HBFSim scales external HBIO transfer work while sensing whole 4 KiB NAND pages."""
+    n = 64
+    lpas = np.arange(n, dtype=np.int64)
+    chunk = LayerChunk(
+        step=0,
+        layer=0,
+        subbatch=np.zeros(n, dtype=np.int64),
+        request=np.zeros(n, dtype=np.int64),
+        op=np.full(n, "R", dtype="U1"),
+        lpa=lpas,
+        useful_bytes=np.full(n, 48, dtype=np.int64),
+        burst_bytes=np.full(n, 64, dtype=np.int64),
+        burst_runs=np.ones(n, dtype=np.int64),
+        cls=np.full(n, "kv", dtype="U8"),
+    )
+    trace = AddressTrace(meta=make_meta(small_ocp_cfg, resident=((0, n),)), chunks=[chunk])
+    conv_burst = convert_trace(small_ocp_cfg, trace, read_bytes="burst")
+    conv_useful = convert_trace(small_ocp_cfg, trace, read_bytes="useful")
+    conv_page = convert_trace(small_ocp_cfg, trace, read_bytes="page")
+    assert all(r.bytes == 64 for r in conv_burst.batches[0].requests)
+    assert all(r.bytes == 48 for r in conv_useful.batches[0].requests)
+    assert all(r.bytes == 4096 for r in conv_page.batches[0].requests)
+
+    # Writes always stay at cfg.page_bytes even when useful_bytes < page_bytes.
+    w_chunk = LayerChunk(
+        step=0, layer=0, subbatch=np.zeros(1, dtype=np.int64), request=np.zeros(1, dtype=np.int64),
+        op=np.array(["W"], dtype="U1"), lpa=np.array([0], dtype=np.int64),
+        useful_bytes=np.array([128], dtype=np.int64), burst_bytes=np.array([128], dtype=np.int64),
+        burst_runs=np.ones(1, dtype=np.int64), cls=np.array(["prefill"], dtype="U8"),
+    )
+    conv_w = convert_trace(small_ocp_cfg, AddressTrace(meta=make_meta(small_ocp_cfg), chunks=[w_chunk]))
+    assert conv_w.batches[0].requests[0].bytes == small_ocp_cfg.page_bytes
+
+    # Execute 64 B vs 4096 B reads in HBFSim: media page_reads identical, HBIO transfer work 64x smaller.
+    geom = hbfsim_geometry(small_ocp_cfg)
+    work = {}
+    for label, conv in (("burst64", conv_burst), ("page4096", conv_page)):
+        cfg_path = tmp_path / f"{label}.cfg"
+        write_config(small_ocp_cfg, cfg_path, geom=geom)
+        with HbfSimSession(cfg_path, tmp_path / f"run-{label}", binary=hbfsim_bin,
+                           enable_hbm=False, enable_hbf=True, static_blocks_per_plane=1) as session:
+            txs = [(f"r{i}", "HBF_PHYSICAL", r.op, r.addr, r.bytes, 0.0)
+                   for i, r in enumerate(conv.batches[0].requests)]
+            rec = session.run_batch("b0", txs)
+            hd = rec["device_delta"]["hbf"]
+            assert hd["page_reads"] == n
+            work[label] = (rec["elapsed_ns"], hd["stage_work"]["hb_io_transfer_work_ns"])
+    # HBIO transfer work = command (64 B/req) + data egress (bytes/req) at Grade-1 48 GB/s:
+    # shrinking data egress from 4096 B to 64 B saves exactly n * (4096 - 64) / 48 ns.
+    saved_ns = n * (4096 - 64) / 48.0
+    assert work["page4096"][1] - work["burst64"][1] == pytest.approx(saved_ns, rel=1e-6)
+    assert work["burst64"][0] < work["page4096"][0]
+
+
+def test_raw_physical_with_fine_v1_coalesces_same_page_reads(hbfsim_bin, small_ocp_cfg, tmp_path):
+    """R10.4: raw-physical + fine-v1 keeps distinct-page timing identical, activates read-buffer
+    coalescing on concurrent same-page reads (8 -> 1 media sense), and leaves logical MSHR inactive."""
+    geom = hbfsim_geometry(small_ocp_cfg)
+    results = {}
+    for fine in (False, True):
+        cfg_path = tmp_path / f"fine_{fine}.cfg"
+        write_config(small_ocp_cfg, cfg_path, geom=geom, fine_v1=fine)
+        with HbfSimSession(cfg_path, tmp_path / f"run-fine-{fine}", binary=hbfsim_bin,
+                           enable_hbm=False, enable_hbf=True, static_blocks_per_plane=1) as session:
+            txs_dist = [
+                (f"d_{d}_{p}", "HBF_PHYSICAL", "R", encode_physical_address(geom, 0, 0, d, p, 0, 0), 256, 0.0)
+                for d in range(4) for p in range(16)
+            ]
+            r_dist = session.run_batch("dist", txs_dist)
+            same_addr = encode_physical_address(geom, 0, 0, 0, 0, 0, 1)
+            txs_same = [(f"s_{i}", "HBF_PHYSICAL", "R", same_addr, 64, float(i)) for i in range(8)]
+            r_same = session.run_batch("same", txs_same)
+            results[fine] = (r_dist, r_same)
+
+    # Distinct pages: identical timing and media reads.
+    assert results[True][0]["elapsed_ns"] == pytest.approx(results[False][0]["elapsed_ns"], rel=1e-9)
+    assert results[True][0]["device_delta"]["hbf"]["page_reads"] == 64
+
+    # Concurrent 8x same-page reads: fine-v1 coalesces into 1 media sense + 7 coalesced hits.
+    hd_off = results[False][1]["device_delta"]["hbf"]
+    hd_on = results[True][1]["device_delta"]["hbf"]
+    assert hd_off["page_reads"] == 8 and hd_off["read_buffer_coalesced_reads"] == 0
+    assert hd_on["page_reads"] == 1 and hd_on["read_buffer_coalesced_reads"] == 7
+    assert hd_on["read_mshr_allocations"] == 0  # MSHR is logical-address-space only in HBFSim
+    assert results[True][1]["elapsed_ns"] < results[False][1]["elapsed_ns"] / 5.0

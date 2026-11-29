@@ -1,6 +1,8 @@
 # HBF 模拟链路验证与实验报告
 
-> **版本与复现说明**：本报告中 `baseline-pre-refactor` 之前的章节（第 0、1 阶段以及第 2 阶段 A、B（一）中早于重构的数字）产出时采用重构前的旧默认配置（如默认拓扑 `64x16`、未默认开启 HBF 命令模型与自动 prefill）。如需逐位复现这些历史数字，请检出冻结标签：`git checkout baseline-pre-refactor`。当前工作分支默认即为 OCP HBF v0.7.0 规范行为（`ocp` 拓扑、HBF 命令模型、自动 prefill、多请求默认 `packed`）；文末新增的 R1 档位 1 订正、R5 写入核对、R6 寿命核对与外推、R7 Mooncake 公共轨迹评估及 R9 HBFSim 第二后端对比均基于重构后的规范默认产出。
+> **版本与复现说明**：本报告中 `baseline-pre-refactor` 之前的章节（第 0、1 阶段以及第 2 阶段 A、B（一）中早于重构的数字）产出时采用重构前的旧默认配置（如默认拓扑 `64x16`、未默认开启 HBF 命令模型与自动 prefill）。如需逐位复现这些历史数字，请检出冻结标签：`git checkout baseline-pre-refactor`。当前工作分支默认即为 OCP HBF v0.7.0 规范行为（`ocp` 拓扑、HBF 命令模型、自动 prefill、多请求默认 `packed`）；文末新增的 R1 档位 1 订正、R5 写入核对、R6 寿命核对与外推、R7 Mooncake 公共轨迹评估及 R9/R10 HBFSim 第二后端对比均基于重构后的规范默认产出。
+>
+> **装法假设说明（R10 补注）**：本报告全部系统级与寿命结果均对应**“加装”（cascade）**装法——GPU 的 HBM 保持 B200 完整的 8 个 stack（约 180 GB、8 TB/s），模型权重全部驻留 HBM，HBF 另外挂上专存 KV cache。将部分 HBM 位置替换为 HBF 的“替换”装法及“全 HBF”装法（含权重放 HBF 及其读干扰）将在第 5 阶段 R13.5 / R14 中支持。
 
 ## 结论
 
@@ -885,7 +887,7 @@ R7 在 [hbf/frontend/trace/requests.py](hbf/frontend/trace/requests.py) 中接�
 1. **前缀共享特征**：`hash_ids` 按 512 token 分块，全部 12,031 条请求共享块 0（512 token 通用系统提示），57.49%（6,917 条）跨 2,259 个对话根共享 $\ge 2$ 块（$\ge 1,024$ token），相邻轮次间隔中位数 123 s（78.6% $\le 300$ s）。默认 `conversation` 平台分组抽出 2,260 个前缀组，请求命中率 81.22%，覆盖全部输入 token 的 32.05%（因果块级上限 37.36%）。
 2. **缩小窗口三后端端到端核对**：取 9 条 Mooncake 多轮请求按 `build_timeline` 展开为 120 步地址轨迹（16 bank、`ppb=8`、$X=256$），同一份 `AddressTrace` 分别送入 MQSim（`T-HBFW1`–`T-HBFW4`）、轮数模型和 HBFSim（R9）：
    - **操作与擦除计数三方逐项一致**：读 **81,128 页**、编程 **2,888 页**、自动擦除 **48 次**、读干扰刷新 **14 次**（MQSim 与 Python 逐块 `(R, W, E)` 100% 相同，`Total_GC_Executions = 0`；HBFSim 实测 `reads = 81,128`、`programs = 2,888`、`erases = 48`）。
-   - **时延对比**：轮数只读估算 62.28 ms，HBFSim（分批同步提交）57.95 ms（墙钟 0.28 s，其中 2,088 页命中 bank 读缓冲），MQSim（带写干扰与子批重叠）91.87 ms（墙钟 0.16 s）。
+   - **时延说明（条件不同，不可直接比较）**：上述一次端到端记录中，轮数模型给出 62.28 ms（**只读估算**，不含编程与擦除写干扰）、HBFSim 给出 57.95 ms（墙钟 0.28 s，按**分批同步提交**运行且有 2,088 页命中 bank 读缓冲）、MQSim 给出 91.87 ms（墙钟 0.16 s，**带完整写干扰与子批重叠**）。三者运行条件不同，**时延数字不可直接横向比较**；可直接对比的是上述操作与擦除计数（三方 100% 逐项一致）。同条件只读与同条件写干扰三方计时对照见下方 R9/R10 章节。
 3. **全尺寸 24 小时寿命外推与合成负载对比**（512 GiB OCP stack、1,024 bank、`ppb=256`、Llama-3.1-8B BF16、`packed`、`m5=gaps`、B200 TPOT 时钟，零停顿）：
 
 | 场景 | Stack | 选页模式（读占比） | X | 均值并发 B | TPOT (ms) | req/s | KV 写 (GB/s) | 刷新÷KV | P/E 每天 | 到 P/E 1e5 |
@@ -969,65 +971,67 @@ KIVI 的字节数只算 HBF 上的部分，残差窗口在 HBM。汇总表 `kv_b
 - 写入干扰的写入量是设定的情景，用来给出影响范围；真实负载的写入量由寿命模型给出（prefill 级别约 2–2.6 GB/s，与情景一致）。
 - 只有单个 stack，理想磨损均衡，没有前缀缓存。prefill 计算不经过 HBF，只计它的写入。
 - 放置实验在 T-B7 之前运行，`dedicated` 和 `packed` 的 κ 需要重跑确认；写顺序合法性不受影响。
-- 寿命模型中 `Device(banks=1024)` 与 `blocking_units(dies=64)` 写死了 16 主机通道（`ocp`），因此 `ocp-8ch`（8 主机通道、512 bank）暂时不能用于寿命模型。
+- 寿命模型已于 R10.3 去掉写死的 1,024 bank / 64 die 常数，新增 `--topology`（支持 `ocp`、`ocp-8ch`、`ocp-16x64`、`ocp-16x32`），`--partition die` 按新预设的每 die bank 数（16 / 64 / 32）划分。
 
 ## R9：HBFSim 作为第二独立后端的评估
 
 R9 将 [HBFSim](https://github.com/FlashLabAE/HBFSim)（MIT 许可，锁定提交 `8ab183cc511770649c084eb58b048aabfc60afbc`，见 [hbf/hbfsim.commit](hbf/hbfsim.commit)）作为第二个独立后端接入地址轨迹接口（[hbf/backends/hbfsim/](hbf/backends/hbfsim/)），用于与 MQSim 和轮数模型交叉核对，**不替换 MQSim 本体，也不改动 MQSim 的任何结果**。构建脚本见 [scripts/hbfsim_build.sh](scripts/hbfsim_build.sh)，OCP 配置文件见 [hbf/configs/hbfsim-ocp.cfg](hbf/configs/hbfsim-ocp.cfg)，对比脚本见 [scripts/r9_hbfsim_compare.py](scripts/r9_hbfsim_compare.py)。
 
-### 构建、几何映射与小例子验收
+### 构建、几何映射与小例子验收（含 R10.4 单 stack 补丁与部分页 / `fine-v1` 检查）
 
-- **几何约束说明**：HBFSim 在 `src/physical/hbf/hbf_device.cpp` 中严格校验 OCP 表 2/4 的单 stack core die 上限 `channels_per_stack * dies_per_channel <= maximum_dies`（档位 2/3 为 16、档位 1 为 8）。因此 64 die / 1,024 bank / 512 GiB 的 `ocp` 参数在 [hbf/configs/hbfsim-ocp.cfg](hbf/configs/hbfsim-ocp.cfg) 中写作 `hbf-stacks=4, hbf-channels=4, hbf-dies-per-channel=4, hbf-planes-per-die=16`，保持 `stack * 4 + ch == host_channel`（字节地址与 `device/address.py` §4.6 映射逐位一致）、总 plane 数 1,024、总容量 512 GiB 与档位 2 主机带宽 1,536 GB/s 完全对齐。
-- **小例子验收（[tests/test_hbfsim.py](tests/test_hbfsim.py)）**：
+- **几何补丁与 1:1 stack 映射（R10.4）**：上游 HBFSim 在 `src/physical/hbf/hbf_device.cpp:11-16` 校验单 stack `channels_per_stack <= maximum_channels`、`dies_per_channel <= 4`、`channels_per_stack * dies_per_channel <= maximum_dies`（16）及 `planes_per_die <= 16`。经核查，HBFSim 下游全部通道/die/plane/块数组与地址编码均为动态 `std::vector` 与 `uint64_t`（唯一固定位宽掩码为 `pages_per_block <= 1024` 与 4 KiB 页的 64 B 分片掩码）。R10.4 新增补丁 [hbf/patches/hbfsim/0002-relax-geometry-limits.patch](hbf/patches/hbfsim/0002-relax-geometry-limits.patch) 放宽上述构造检查，使一个 OCP stack 直接映射为 `hbf-stacks=1`（[hbf/configs/hbfsim-ocp.cfg](hbf/configs/hbfsim-ocp.cfg) 更新为 `hbf-stacks=1, hbf-channels=16, hbf-dies-per-channel=4, hbf-planes-per-die=16`，并原生支持 `ocp-16x64` 的 `16×1×64` 与 `ocp-16x32` 的 `16×1×32`）。
+- **部分页读取与 `fine-v1` 检查（R10.4）**：
+  - 转换器 `hbf/backends/hbfsim/convert.py` 已修正为读请求按 `burst_bytes`（支持 `useful_bytes` / `page_bytes` 切换，OCP §4.1 64 B 突发）发出，写请求保持 `page_bytes = 4,096 B`。在 64 页测试上确认：将读请求从 4,096 B 缩至 64 B 时，介质仍感测完整 64 页（`page_reads = 64`），外部 HBIO 数据传输工作量精确减少 `64 × (4096 − 64) / 48 = 5,376.0 ns`（64×）。
+  - 原始物理模式（`HBF_PHYSICAL`）+ `fine-v1` 配置叠加：对前端已按 `(step, layer)` 去重的不同页请求，15 个第 2 阶段 A 测点时延与非 `fine-v1` 逐纳秒完全一致；对同一物理页的 8 次并发 64 B 读，`fine-v1` 的 `hbf-read-buffer-coalescing=true` 生效（8 次介质感测合并为 **1 次** `page_reads` + **7 次** `read_buffer_coalesced_reads`，时延从 `33.36 µs` 降至 `4.69 µs`），而仅限逻辑地址空间的 MSHR（`read_mshr_allocations = 0`）保持未激活。
+- **小例子验收（[tests/test_hbfsim.py](tests/test_hbfsim.py)，13/13 通过）**：
   1. 预装入静态初始镜像的页读成功，读未写页返回 OCP 表 12 错误码 **`0x7`**；
   2. 乱序写返回状态 **`0x6`**（附加状态 `0x1`）；顺序写满 1 块后经 `ZONE_INVALIDATE` + `ZONE_RESET` 重写第 0 页，擦除计数精确 +1 并计入 `tBERS + tPROG`；
-  3. 128 个随机 LPA 经 HBFSim HBF-physical 地址热图（`hbfsim.address_heatmap.v1`）与页内读/未写边界核对，与 `hbf/device/address.py` **100% 逐页一致**。
+  3. 128 个随机 LPA 经 HBFSim HBF-physical 地址热图（`hbfsim.address_heatmap.v1`）与页内读/未写边界核对，与 `hbf/device/address.py` **100% 逐页一致**；
+  4. `ocp`、`ocp-8ch`、`ocp-16x64`、`ocp-16x32` 全部以 `hbf-stacks=1` 跑通，部分页读取与 `fine-v1` 均纳入自动化测试。
 
-### 第 2 阶段 A 15 点三方计时对比（[evidence/r9-phase2a-3way.csv](evidence/r9-phase2a-3way.csv)）
+### 第 2 阶段 A 15 点三方计时对比（R10.4 单 stack + 部分页重跑，[evidence/r9-phase2a-3way.csv](evidence/r9-phase2a-3way.csv)）
 
-同一份前端地址轨迹分别交给 MQSim（`ocp`）、轮数模型与 HBFSim（`matched` 将每通道有效载荷带宽匹配为 `cfg.aggregate_gb_s`；`native` 保持 HBFSim 档位默认内部通道带宽 101.25 GB/s）：
+同一份前端地址轨迹分别交给 MQSim（`ocp`）、轮数模型与打补丁后的单 stack HBFSim（`stacks=1`，`matched` 按 `burst_bytes` 发读并匹配 `cfg.aggregate_gb_s`；`fullpage` 为整页 4 KiB 读对照；`fine-v1` 与 `matched` 在 15 点上全部重合）：
 
-| 测点 | 读页数 | 轮数 | 轮数下界 (ns) | 轮数估算 (ns) | MQSim (ns) | HBFSim 匹配带宽 (ns) | HBFSim 原生带宽 (ns) | HBFSim / MQSim |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `dense-128k-1024` | 262,144 | 256 | 1,048,576 | 1,259,072 | 1,320,544 | 1,197,986 | 1,154,285 | 0.907 |
-| `dense-128k-384` | 262,144 | 256 | 2,785,280 | 2,991,296 | 3,057,248 | 2,946,881 | 1,547,354 | 0.964 |
-| `dense-128k-3072` | 262,144 | 256 | 1,048,576 | 1,171,008 | 1,172,000 | 1,109,891 | 1,153,592 | 0.947 |
-| `dense-32k-b8` | 262,144 | 256 | 1,048,576 | 1,259,072 | 1,320,544 | 1,197,986 | 1,154,285 | 0.907 |
-| `tokens1-128k-striped` | 2,624 | 11 | 45,056 | 49,238 | 49,448 | 46,742 | 46,592 | 0.945 |
-| `tokens5-128k-striped` | 13,120 | 31 | 126,976 | 137,102 | 138,818 | 128,898 | 128,834 | 0.929 |
-| `tokens5-128k-layer` | 13,120 | 40 | 163,840 | 176,500 | 177,393 | 165,674 | 165,631 | 0.934 |
-| `kivi2-dense-32k` | 12,256 | 12 | 49,152 | 61,068 | 63,798 | 58,362 | 55,674 | 0.915 |
-| `kivi2-tokens1-16` | 4,976 | 17 | 69,632 | 75,162 | 75,560 | 70,952 | 70,909 | 0.939 |
-| `kivi2-tokens1-128` | 702 | 6 | 24,576 | 26,824 | 27,464 | 25,984 | 25,941 | 0.946 |
-| `int4-dense-32k` | 17,408 | 18 | 73,728 | 91,604 | 95,508 | 88,308 | 84,211 | 0.925 |
-| `quest-tokens5-32k` | 7,392 | 22 | 90,112 | 97,192 | 98,144 | 91,514 | 91,471 | 0.932 |
-| `tr2048-dense-8k` | 16,384 | 16 | 65,536 | 74,316 | 78,438 | 70,778 | 48,932 | 0.902 |
-| `tr8192-tokens5-32k` | 3,296 | 18 | 147,456 | 153,296 | 153,680 | 148,858 | 148,815 | 0.969 |
-| `staggered-sink` | 3,328 | 4 | 16,384 | 23,260 | 23,810 | 22,740 | 21,039 | 0.955 |
+| 测点 | 读页数 | 轮数 | 轮数下界 (ns) | 轮数估算 (ns) | MQSim (ns) | HBFSim 1-stack 匹配 (ns) | HBFSim 整页 (ns) | HBFSim 原生带宽 (ns) | HBFSim / MQSim |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `dense-128k-1024` | 262,144 | 256 | 1,048,576 | 1,259,072 | 1,320,544 | 1,198,995 | 1,198,995 | 1,155,294 | 0.908 |
+| `dense-128k-384` | 262,144 | 256 | 2,785,280 | 2,991,296 | 3,057,248 | 2,948,059 | 2,948,059 | 1,548,531 | 0.964 |
+| `dense-128k-3072` | 262,144 | 256 | 1,048,576 | 1,171,008 | 1,172,000 | 1,152,652 | 1,152,652 | 1,154,601 | 0.984 |
+| `dense-32k-b8` | 262,144 | 256 | 1,048,576 | 1,259,072 | 1,320,544 | 1,198,995 | 1,198,995 | 1,155,294 | 0.908 |
+| `tokens1-128k-striped` | 2,624 | 11 | 45,056 | 49,238 | 49,448 | 47,296 | 47,296 | 47,253 | 0.957 |
+| `tokens5-128k-striped` | 13,120 | 31 | 126,976 | 137,102 | 138,818 | 130,878 | 130,878 | 130,835 | 0.943 |
+| `tokens5-128k-layer` | 13,120 | 40 | 163,840 | 176,500 | 177,393 | 167,204 | 167,204 | 167,161 | 0.943 |
+| `kivi2-dense-32k` | 12,256 | 12 | 49,152 | 61,068 | 63,798 | 58,420 | 58,425 | 55,731 | 0.916 |
+| `kivi2-tokens1-16` | 4,976 | 17 | 69,632 | 75,162 | 75,560 | 70,980 | 71,060 | 70,937 | 0.939 |
+| `kivi2-tokens1-128` | 702 | 6 | 24,576 | 26,824 | 27,464 | 26,354 | 26,396 | 26,310 | 0.960 |
+| `int4-dense-32k` | 17,408 | 18 | 73,728 | 91,604 | 95,508 | 88,434 | 88,434 | 84,337 | 0.926 |
+| `quest-tokens5-32k` | 7,392 | 22 | 90,112 | 97,192 | 98,144 | 91,944 | 91,944 | 91,901 | 0.937 |
+| `tr2048-dense-8k` | 16,384 | 16 | 65,536 | 74,316 | 78,438 | 70,841 | 70,841 | 49,058 | 0.903 |
+| `tr8192-tokens5-32k` | 3,296 | 18 | 147,456 | 153,296 | 153,680 | 149,288 | 149,288 | 149,245 | 0.971 |
+| `staggered-sink` | 3,328 | 4 | 16,384 | 23,260 | 23,810 | 24,013 | 24,013 | 23,884 | 1.009 |
 
-全部 15 点在匹配核心通道带宽后，`HBFSim / MQSim` 落在 **0.902–0.969**（中位数 **0.934**），单点墙钟 0.2–1.1 s。**稠密 128K（1 GiB、256 轮）1.03 ms vs 1.32 ms 差异的逐项拆解**：
-1. **`tR` 默认值差（+24.6 µs）**：HBFSim 默认 `tR = 4,000 ns`（256 轮下界 1.024 ms，云端实测 1.03 ms）；对齐到 `parameters.json` 的 `tR = 4,096 ns` 后下界为 1.049 ms（HBFSim 不拆分子批直接跑为 **1.058 ms**，仅高出下界 +0.9%，因为 HBFSim 的命令/TSV/通道/ECC/SRAM/HBIO 均走独立流水时间轴，除首尾排空外完全掩盖在 4,096 ns 感测循环下）。
-2. **子批栅栏排空（+99–140 µs）**：地址轨迹按 `batch_pages = 8,192` 拆为 32 个子批，每子批末尾需排空末轮的通道传输 + 500 ns ECC + HBIO 尾延迟，使 HBFSim 从 1.058 ms 增至 **1.198 ms**（原生带宽 1.154 ms）。
-3. **MQSim 半双工 ONFI 逐轮命令/读忙与核心通道争用（+122.6 µs，1.198 → 1.321 ms）**：MQSim 即使开启 `cache_read` 与 `read_plane_ns=0`，每轮仍串行付出 `cmd_ns (290 ns) + rb_ns (20 ns) = 310 ns`（256 轮合 +79.4 µs），且 32 GB/s 半双工 ONFI 通道上的数据传出（4,096 ns/轮）与下轮读命令争用总线（+43 µs）。`dense-128k-3072` 将核心带宽提高 3 倍后，MQSim 立刻下降 148.5 µs 至 1.172 ms，验证了该机制；`dense-128k-384`（通道受限）下两后端收窄到 3.6%（2.947 vs 3.057 ms）。
+全部 15 点在单 stack（`hbf-stacks=1`）匹配核心通道带宽后，`HBFSim / MQSim` 落在 **0.903–1.009**（中位数 **0.943**，较此前 4-stack 拆分的 0.934 进一步收窄：因 16 条通道共享单个 base die 的 TSV 1,644 GB/s 与 SRAM 2,048 GB/s，`dense-128k-3072` 从 1.110 → 1.153 ms、`staggered-sink` 从 22.7 → 24.0 µs）。**稠密 128K（1 GiB、256 轮）1.03 ms vs 1.32 ms 差异的逐项拆解**保持不变：`tR` 4000→4096（+24.6 µs）、子批栅栏排空（+141 µs，1.058 → 1.199 ms）与 MQSim 半双工 ONFI 命令/读忙/总线争用（+121.5 µs，1.199 → 1.321 ms）。
 
-### R5.3 9 点写入干扰对比与按 die 阻塞补丁（[evidence/r9-write-interference-3way.csv](evidence/r9-write-interference-3way.csv)）
+### R5.3 / R10.2 10 点写入干扰对比：按 die 阻塞（保守端）与按 plane 阻塞（乐观端）及尾延迟（[evidence/r9-write-interference-3way.csv](evidence/r9-write-interference-3way.csv)、[evidence/r5-write-interference.csv](evidence/r5-write-interference.csv)）
 
-[hbf/patches/hbfsim/0001-die-blocking.patch](hbf/patches/hbfsim/0001-die-blocking.patch) 在 HBFSim 中加入可选配置键 `hbf-die-blocking=false|true`（默认 `false` 保持上游按 plane 阻塞；开启后在 `DieState` 上维护编程/擦除与读时间窗，使编程/擦除阻塞同 die 全部 plane 而不串行化同 die 多 plane 并发编程）：
+同时对比三种工具的两种阻塞口径——按 **die** 阻塞（保守端，OCP §11.5：MQSim `ocp`、HBFSim `hbf-die-blocking=true`、`interference.py` `block_unit="die"`）与按 **plane/bank** 阻塞（乐观端，对齐论文：MQSim chip-as-plane、HBFSim 默认 `hbf-die-blocking=false`、`interference.py` `block_unit="bank"`），并附解析尾延迟 `max_step_extra_ns`：
 
-| 测点 | MQSim `fifo` (µs) | MQSim `read_first` (µs) | HBFSim 按 plane (µs) | HBFSim 按 die (µs) | 解析 `fifo` (µs) | 解析 `gaps` (µs) |
+| 测点 | MQSim die (`rf`, µs) | MQSim plane (`rf`, µs) | HBFSim die (µs) | HBFSim plane (µs) | 解析 `gaps` die / bank (µs) | 解析尾延迟 `max` die / bank (µs) |
 |---|---:|---:|---:|---:|---:|---:|
-| `P1_prog_fits_gap` | 0.0 | 0.0 | 0.0 | 0.0 | 100.0 | 0.0 |
-| `P2_prog_overflows_gap` | 86.5 | 86.5 | 60.6 | 61.9 | 100.0 | 60.0 |
-| `P3_prog_burst_tight` | 230.4 | 102.6 | 190.6 | 191.9 | 200.0 | 180.0 |
-| `P4_prog_350us_spread` | 553.0 | 553.0 | 501.3 | 503.8 | 700.0 | 500.0 |
-| `P5_erase_fits_gap` | 0.0 | 0.0 | 0.0 | 0.0 | 1,100.0 | 0.0 |
-| `P6_erase_overflows_gap` | 737.2 | 629.0 | 700.6 | 701.2 | 1,100.0 | 600.0 |
-| `P7_partial_1die_wave` | 102.6 | 102.6 | 86.5 | 87.8 | 25.0 | 22.5 |
-| `P8_full_ocp_64die` | 153.0 | 153.0 | 101.2 | 102.5 | 200.0 | 100.0 |
-| `P9_p2_coalesce_1ns` | 172.2 | 77.8 | 60.6 | 61.9 | 100.0 | 60.0 |
+| `P1_prog_fits_gap` | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 | 0.0 / 0.0 |
+| `P2_prog_overflows_gap` | 86.5 | 64.0 | 61.9 | 60.6 | 60.0 / 60.0 | 60.0 / 60.0 |
+| `P3_prog_burst_tight` | 102.6 | 94.4 | 191.9 | 190.6 | 180.0 / 180.0 | 180.0 / 180.0 |
+| `P4_prog_350us_spread` | 553.0 | 508.0 | 503.8 | 501.3 | 500.0 / 500.0 | 500.0 / 500.0 |
+| `P5_erase_fits_gap` | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 | 0.0 / 0.0 |
+| `P6_erase_overflows_gap` | 629.0 | 600.6 | 701.2 | 700.6 | 600.0 / 600.0 | 600.0 / 600.0 |
+| `P7_partial_1die_wave` | 102.6 | 94.0 | 87.8 | 86.5 | 22.5 / 22.5 | **90.0 / 90.0** |
+| `P8_full_ocp_64die` | 153.0 | 108.0 | 106.5 | 105.2 | 100.0 / 100.0 | 100.0 / 100.0 |
+| `P9_p2_coalesce_1ns` | 77.8 | 64.0 | 61.9 | 60.6 | 60.0 / 60.0 | 60.0 / 60.0 |
+| `P10_partial_1plane_wave` | **60.4** | **0.0** | **60.6** | **0.0** | **15.0 / 0.9** | **60.0 / 60.0** |
 
-- **机制对照**：HBFSim 无 MQSim 的 ONFI 串行写数据 DMA 固定偏移（+26.5 µs/波），在 P1/P2/P4/P5/P8/P9 上与 `interference.py` (`gaps`) 误差 $\le 1.3\%$，且 P9 与 P2 完全一致（印证 MQSim P9 的 172.2 µs 来自 `coalesce_ns=1 ns` 命令拆分）；在 P3/P6 上 HBFSim 按到达顺序执行（FIFO），不把后到达的读抢占到已排队写之前。
-- **按 plane vs 按 die 阻塞**：P1–P9 的写波覆盖目标 die 的全部 16 个 plane，因此 `hbf-die-blocking=true` 仅增加 0.6–2.6 µs 的 die 内错开；另加**单 plane 写（die 0 plane 0）+ 同 die 其余 15 个 plane 稀疏读**（`gap = 40 µs`、`tPROG = 100 µs`）诊断：关闭补丁时额外延迟为 **0.0 ns**，开启 `hbf-die-blocking=true` 后立即对齐为 **`+60.6 µs`**（`tPROG - gap`）。
+- **按 die vs 按 plane 阻塞对照（R10.2）**：P1–P9 的写波覆盖目标 die 的全部 16 个 plane，因此按 plane 仅省去 MQSim 通道串行与 die 内错开；在单 plane 写 + 同 die 其余 15 个 plane 读（`P10_partial_1plane_wave`，`gap = 40 µs`、`tPROG = 100 µs`）上，两种口径彻底分离——**按 die 阻塞**三方高度一致（MQSim `ocp` **60.4 µs**、HBFSim 补丁 **60.6 µs**、解析 `max_step_extra_die_ns` **60.0 µs**），而**按 plane 阻塞**三方均呈乐观端（MQSim chip-as-plane **0.0 µs**、HBFSim 默认 **0.0 µs**、解析均值 `0.9 µs` 为按 die 均值 `15.0 µs` 的 1/16）。
+- **均值 vs 尾延迟 `max_step_extra_ns`**：在部分波次（P7、P10）下，跨全 die 摊平的均值（22.5 / 15.0 µs）远低于最忙 die 造成的真实单步拖慢（87.8–102.6 µs、60.4–60.6 µs），而 `max_step_extra_ns`（90.0 µs、60.0 µs）准确锚定了单步尾延迟；现已在 `interference.py`、`analytic.py`、`lifetime/sim` 与 CLI 报告中同时输出 die/bank 双口径的均值与尾延迟。
 
 ### 两后端差异清单（决策参考）
 

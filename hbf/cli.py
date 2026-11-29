@@ -11,7 +11,7 @@ from .backends.mqsim.run import simulate
 from .backends.mqsim.schedule import batches_from_trace, unwritten_reads
 from .backends.rounds.analysis import (GROUP_SENSES, HOST_ORDERS, READ_UNITS, Protocol, analyze_trace, check_group,
                                        check_protocol, plane_geometry)
-from .device.config import MAX_BATCH_PAGES, load
+from .device.config import MAX_BATCH_PAGES, load, topology_name as _topology_name
 from .frontend.addrtrace import TraceValidator, iter_trace, write_trace
 from .frontend.kv.layouts import LAYOUTS
 from .frontend.kv.tensors import Shape, default_tensors, parse_density, parse_tensors, tensors_meta
@@ -93,9 +93,7 @@ def write_check_report(cfg, spec, check):
 
 
 def topology_name(cfg):
-    if cfg.address_map == "ocp":
-        return "ocp" if cfg.host_channels == 16 else f"ocp-{cfg.host_channels}ch"
-    return f"{cfg.channels}x{cfg.chips}"
+    return _topology_name(cfg)
 
 
 def analysis_report(layer_rows, step_rows):

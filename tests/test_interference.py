@@ -160,3 +160,29 @@ def test_retime_high_duty_convergence_and_inf_max_step(tmp_path):
     diverged = retime(tmp_path / "run", mode="fifo", write_gb_s=50.0)[0]
     assert math.isinf(diverged["tpot_m5_ns"]) and math.isinf(diverged["extra_step_ns"])
     assert math.isinf(diverged["max_step_extra_ns"])
+    assert math.isinf(diverged["tpot_m5_die_ns"]) and math.isinf(diverged["tpot_m5_bank_ns"])
+
+
+def test_both_blocking_units_and_geometry_inferred(tmp_path):
+    """R10.2 & R10.3: interference() and retime() report both die and bank with max_step_extra_ns
+    and infer dies/banks_per_die from parameters.json when present."""
+    res = interference(load(64, wave_banks=1), "fifo", T_PROG, T_BERS)
+    assert res["extra_step_die_ns"] == pytest.approx(T_PROG)
+    assert res["extra_step_bank_ns"] == pytest.approx(T_PROG / 16)
+    assert res["max_step_extra_die_ns"] >= res["extra_step_die_ns"]
+    assert res["max_step_extra_bank_ns"] >= res["extra_step_bank_ns"]
+
+    run_dir = tmp_path / "run_16x32"
+    write_run(run_dir)
+    (run_dir / "parameters.json").write_text(json.dumps({
+        "channels": 16, "chips": 1, "dies": 1, "planes": 32, "page_bytes": 4096,
+    }))
+    rows = main([str(run_dir), "--programs-per-step", "32", "--wave-banks", "1", "--mode", "fifo",
+                 "--output", str(tmp_path / "out")])
+    row = rows[0]
+    assert (row["dies"], row["banks_per_die"]) == (16, 32)
+    assert row["extra_step_die_ns"] == pytest.approx(32 * row["extra_step_bank_ns"])
+    assert row["max_step_extra_die_ns"] >= row["extra_step_die_ns"]
+    assert row["max_step_extra_bank_ns"] >= row["extra_step_bank_ns"]
+    report = (tmp_path / "out" / "interference_report.md").read_text()
+    assert "TPOT′(die)" in report and "TPOT′(bank)" in report and "单步最大(die)" in report and "单步最大(bank)" in report

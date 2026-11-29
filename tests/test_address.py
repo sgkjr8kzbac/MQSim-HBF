@@ -16,6 +16,8 @@ from hbf.device.config import load
 @pytest.mark.parametrize("topology,extra", [
     ("ocp", {}),
     ("ocp-8ch", {}),
+    ("ocp-16x64", {}),
+    ("ocp-16x32", {}),
     ("64x16", {}),
     ("16x64", {}),
     ("256x4", {}),
@@ -73,3 +75,63 @@ def test_static_mapping_matches_mqsim_i2_physical_reads(binary, tmp_path):
             hbf_die = (ch * cfg.chips + chip) * cfg.dies + die
             seen[lpa] = (ch, hbf_die, plane, page)
     assert seen == expected
+
+
+@pytest.mark.parametrize("preset,exp_dies,exp_bpd,exp_units", [
+    ("ocp-16x64", 16, 64, 1024),
+    ("ocp-16x32", 16, 32, 512),
+])
+def test_new_ocp_presets_validate_and_match_mqsim(binary, tmp_path, preset, exp_dies, exp_bpd, exp_units):
+    """R10.3: ocp-16x64 and ocp-16x32 pass addrtrace.validate(), partition by die, and match MQSim."""
+    from hbf.cli import pipeline
+    from hbf.device.config import topology_name
+    from hbf.frontend.addrtrace import read_trace, validate
+    from hbf.frontend.kv.placement import partition_geometry
+    from hbf.frontend.kv.tensors import Shape
+
+    cfg = load(preset, blocks_per_plane=64, pages_per_block=64)
+    assert (cfg.hbf_dies, cfg.banks_per_die, cfg.units) == (exp_dies, exp_bpd, exp_units)
+    assert cfg.host_channels == 16 and cfg.dies_per_host_channel == 1
+    assert topology_name(cfg) == preset
+    parts, seg_banks, _ = partition_geometry(cfg, "die")
+    assert (parts, seg_banks) == (exp_dies, exp_bpd)
+
+    out = tmp_path / preset
+    _, layers, _, _ = pipeline(cfg, Shape(1, 8, 128, 4096), "striped_contiguous", out, binary,
+                               mode="dense", prefill_layout=True, plane_groups=(1, exp_bpd))
+    trace = read_trace(out)
+    validate(cfg, trace)
+    with (out / "analysis_steps.csv").open() as f:
+        est_row = next(r for r in csv.DictReader(f) if r["group"] == "1" and r["step"] == "0")
+    mq_row = next(r for r in layers if r["step"] == 0)
+    est_ns = float(est_row["est_batches_ns"])
+    mq_ns = float(mq_row["mqsim_ns"])
+    assert abs(est_ns - mq_ns) / mq_ns < 0.05, f"{preset}: est={est_ns} vs mqsim={mq_ns}"
+
+
+def test_lifetime_die_partition_uses_preset_banks_per_die(tmp_path):
+    """R10.3: lifetime --partition die uses each preset's banks_per_die (16 / 64 / 32)."""
+    from hbf.lifetime.cli import build_parser, configure, run as run_lifetime
+    from hbf.lifetime.geometry import Device
+
+    for preset, exp_banks, exp_dies, exp_bpd in (
+        ("ocp", 1024, 64, 16),
+        ("ocp-16x64", 1024, 16, 64),
+        ("ocp-16x32", 512, 16, 32),
+    ):
+        cfg = load(preset)
+        dev = Device.from_config(cfg, partition="die")
+        assert (dev.banks, dev.effective_dies, dev.effective_banks_per_die) == (exp_banks, exp_dies, exp_bpd)
+        assert (dev.segment_banks, dev.parts) == (exp_bpd, exp_dies)
+
+        args = build_parser().parse_args([
+            "--analytic", "--no-calibrate", "--topology", preset, "--partition", "die",
+            "--workload", "long32k", "--rd-threshold", "1e6", "--output", str(tmp_path / preset),
+        ])
+        run_cfg = configure(args)
+        assert (run_cfg["banks"], run_cfg["dies"], run_cfg["banks_per_die"]) == (exp_banks, exp_dies, exp_bpd)
+        rows = run_lifetime(tmp_path / preset, **run_cfg)
+        assert len(rows) == 1
+        assert {"tpot_m5_die_ms", "max_step_extra_die_ms", "tpot_m5_bank_ms", "max_step_extra_bank_ms"} <= set(rows[0])
+        report = (tmp_path / preset / "report.md").read_text()
+        assert preset in report and "TPOT′(die)" in report and "TPOT′(bank)" in report

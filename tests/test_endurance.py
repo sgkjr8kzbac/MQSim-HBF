@@ -782,6 +782,61 @@ def test_prefill_colocated_adds_serial_admission_time():
         simulate(geometry, clock, w, Device(capacity_gib=64), sim_opts(prefill="colocated"))
 
 
+def test_prefill_chunk_invariance():
+    """R10.1: causal chunked prefill sum((e - s) / rate(s + e)) equals whole-prompt S / rate(S)."""
+    from hbf.lifetime.geometry import resolve_prefill_tok_s
+    for total in (2048, 8192, 32768, 113700):
+        whole = total / resolve_prefill_tok_s(LLAMA8, B200, total)
+        for chunk in (512, 2048, 8192):
+            pos, accum = 0, 0.0
+            while pos < total:
+                end = min(total, pos + chunk)
+                accum += (end - pos) / resolve_prefill_tok_s(LLAMA8, B200, pos + end)
+                pos = end
+            assert accum == pytest.approx(whole, rel=1e-12)
+        # Non-uniform split [0, a] + [a, total] (prefix or session cache hit)
+        a = total // 3
+        split = a / resolve_prefill_tok_s(LLAMA8, B200, a) + (total - a) / resolve_prefill_tok_s(
+            LLAMA8, B200, a + total)
+        assert split == pytest.approx(whole, rel=1e-12)
+
+
+def test_prefill_colocated_prefix_and_session_hit_uses_a_plus_s():
+    """R10.1: colocated prefill on prefix/session hit evaluates causal rate at a + S (ops.py:73)."""
+    geometry, _ = geometry_for(LLAMA8, "bf16")
+    clock = ConstantClock(10e6)
+    # Prefix miss (a=0, S=3072) followed by prefix hit (a=2048, S=6144).
+    wp = scripted(
+        [
+            {"arrival": 0.0, "input": 1024, "output": 2, "prefix": 0},
+            {"arrival": 0.05, "input": 4096, "output": 2, "prefix": 0},
+        ],
+        prefix_groups=1,
+        prefix_tokens=2048,
+        retain_s=60.0,
+    )
+    sim = simulate(geometry, clock, wp, Device(capacity_gib=64),
+                   sim_opts(hours=1.0 / 3600, prefill="colocated"), model=LLAMA8, gpu=B200)
+    t_miss = 3072 / prefill_tok_s(LLAMA8, B200, 3072)
+    t_hit = 4096 / prefill_tok_s(LLAMA8, B200, 2048 + 6144)
+    assert sim.result["prefill_s"] == pytest.approx(t_miss + t_hit, rel=1e-9)
+    # Chunk invariance in Simulator: prefix [0, 2048] + hit [2048, 6144] == whole [0, 6144].
+    t_prefix_only = 2048 / prefill_tok_s(LLAMA8, B200, 2048)
+    t_whole_6144 = 6144 / prefill_tok_s(LLAMA8, B200, 6144)
+    assert t_prefix_only + t_hit == pytest.approx(t_whole_6144, rel=1e-12)
+
+    # Multi-turn session hit: call 1 writes history=2048 + input=1024 (a=0, S=3072) + output=512 -> 3584;
+    # call 2 hits a=3584, prefills input=1024 -> S=4608, so causal rate is at a + S = 3584 + 4608.
+    ws = Workload(input="fixed:1024", output="fixed:512", history="fixed:2048",
+                  calls=2, think_s=0.1, concurrency=1, arrival="closed")
+    sim_s = simulate(geometry, clock, ws, Device(capacity_gib=64),
+                     sim_opts(hours=10.0 / 3600, prefill="colocated", stagger=False), model=LLAMA8, gpu=B200)
+    assert sim_s.n["admitted"] == 2
+    t_c1 = 3072 / prefill_tok_s(LLAMA8, B200, 3072)
+    t_c2 = 1024 / prefill_tok_s(LLAMA8, B200, 3584 + 4608)
+    assert sim_s.result["prefill_s"] == pytest.approx(t_c1 + t_c2, rel=1e-9)
+
+
 def test_victim_cost_benefit_prefers_older_cold_segment():
     """Segment 0 (written at t=0): 8 active + 8 dead (u=0.5, age=100s -> score 33.3).
     Segment 1 (written at t=99s): 4 active + 12 dead (u=0.25, age=1s -> score 0.6).

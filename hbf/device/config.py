@@ -83,9 +83,12 @@ class Config:
             raise ValueError("A coalescing window must be a positive integer with PRIORITY_OUT_OF_ORDER")
         if self.address_map not in ADDRESS_MAPS:
             raise ValueError(f"address_map must be one of {ADDRESS_MAPS}")
-        if self.address_map == "ocp" and (self.chips != 2 or self.dies != 1 or self.channels % 2):
-            raise ValueError("The OCP address map models Figure 4: 2 core-die channels per host channel, "
-                             "2 dies (chips) per core-die channel and one MQSim die per chip")
+        if self.address_map == "ocp" and (
+            self.dies != 1 or self.chips not in (1, 2) or (self.chips == 2 and self.channels % 2)
+        ):
+            raise ValueError("The OCP address map models Figure 4 (2 core-die channels per host channel, "
+                             "2 dies per core-die channel and one MQSim die per chip) or 1 die per host "
+                             "channel (chips=1, dies=1)")
         if type(self.cache_read) is not bool or self.cache_read and (
                 self.scheduler != "PRIORITY_OUT_OF_ORDER" or self.suspend != "NONE"):
             raise ValueError("Cache read (T-CACHE) needs PRIORITY_OUT_OF_ORDER and no suspension")
@@ -192,12 +195,41 @@ class Config:
         return max(blocks * self.pages_per_block - 1, 0)
 
     @property
-    def host_channels(self):
-        """Host (UCIe) channels: ``ocp`` has two core-die channels per host channel; ``cwdp`` takes
-        the spec's 16 host channels (section 4.1) with 4 KiB interleave, or fewer MQSim channels."""
+    def core_channels_per_host(self):
+        """MQSim (core-die) channels per host channel: 2 for Figure 4 (chips=2), 1 for 1-die/host-ch."""
         if self.address_map == "ocp":
-            return self.channels // 2
+            return 2 if self.chips == 2 else 1
+        return self.channels // self.host_channels if self.channels % self.host_channels == 0 else 1
+
+    @property
+    def host_channels(self):
+        """Host (UCIe) channels: Figure 4 ``ocp`` has two core-die channels per host channel;
+        1-die-per-host-channel ``ocp`` presets (``ocp-16x64``, ``ocp-16x32``) have one;
+        ``cwdp`` takes the spec's 16 host channels (section 4.1) with 4 KiB interleave, or fewer."""
+        if self.address_map == "ocp":
+            return self.channels // self.core_channels_per_host
         return min(self.channels, OCP_HOST_CHANNELS)
+
+    @property
+    def hbf_dies(self):
+        """Total HBF core dies modeled by this topology."""
+        if self.dies == self.planes == 1:
+            return self.channels
+        return self.channels * self.chips * self.dies
+
+    @property
+    def banks_per_die(self):
+        """HBF banks (planes) per core die modeled by this topology."""
+        if self.dies == self.planes == 1:
+            return self.chips
+        return self.planes
+
+    @property
+    def dies_per_host_channel(self):
+        """HBF core dies served by each host channel (4 for Figure 4 ``ocp``, 1 for ``ocp-16x64/32``)."""
+        if self.address_map == "ocp":
+            return self.core_channels_per_host * self.chips
+        return max(1, self.hbf_dies // self.host_channels)
 
     def device_lpa(self, lpa):
         """The LPA that MQSim sees, so that its CWDP placement realises ``address_map``."""
@@ -251,6 +283,15 @@ class Config:
         for index, length in reversed(list(zip(address, self.geometry))):
             unit = unit * length + index
         return self.unit_lpa(unit, k, base)
+
+
+def topology_name(cfg):
+    """Canonical preset/topology label of a ``Config``."""
+    if cfg.address_map == "ocp":
+        if cfg.chips == 2 and cfg.planes == 16:
+            return "ocp" if cfg.host_channels == 16 else f"ocp-{cfg.host_channels}ch"
+        return f"ocp-{cfg.hbf_dies}x{cfg.banks_per_die}"
+    return f"{cfg.channels}x{cfg.chips}"
 
 
 def parse_topology(topology, named=None):

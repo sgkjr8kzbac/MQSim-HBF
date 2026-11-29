@@ -49,6 +49,26 @@
       "read_plane_ns": 0,
       "coalesce_ns": 1,
       "cache_read": true
+    },
+    "ocp-16x64": {
+      "channels": 16,
+      "chips": 1,
+      "planes": 64,
+      "address_map": "ocp",
+      "plane_rule": "independent",
+      "read_plane_ns": 0,
+      "coalesce_ns": 1,
+      "cache_read": true
+    },
+    "ocp-16x32": {
+      "channels": 16,
+      "chips": 1,
+      "planes": 32,
+      "address_map": "ocp",
+      "plane_rule": "independent",
+      "read_plane_ns": 0,
+      "coalesce_ns": 1,
+      "cache_read": true
     }
   },
   "calibration": {

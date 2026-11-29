@@ -2,7 +2,9 @@
 
 本项目研究把大语言模型推理的 KV cache 直接放在 **HBF（High Bandwidth Flash）** 上会怎样，器件行为以 **OCP HBF 规范 v0.7.0** 为准。它把推理时对 KV cache 的读写换算成对 HBF 的地址访问，再用闪存模型算出读要多久、写入和擦除让芯片磨损多快。
 
-> **当前状态**：第 4 阶段整理与重构（R0–R9）已在 `refactor/modular` 完成，最近一次全量测试 `579 passed, 3 xfailed`。实测与核对见 [REPORT.md](REPORT.md)，研究目标与进度见 [PLAN.md](PLAN.md)，重构方案见 [docs/design/restructure.md](docs/design/restructure.md)。重构前的旧默认行为可检出 tag `baseline-pre-refactor` 复现。
+> **当前状态**：第 4 阶段整理与重构（R0–R9）已完成，正在推进第 5 阶段（[docs/design/phase5-plan.md](docs/design/phase5-plan.md)，R10 基础已完成）。实测与核对见 [REPORT.md](REPORT.md)，研究目标与进度见 [PLAN.md](PLAN.md)，重构方案见 [docs/design/restructure.md](docs/design/restructure.md)。重构前的旧默认行为可检出 tag `baseline-pre-refactor` 复现。
+>
+> **装法假设说明**：当前报告中的全部系统级与寿命结果隐含的是**“加装”（cascade）**装法——GPU 的 HBM 保持 B200 完整的 8 个 stack（约 180 GB、8 TB/s），模型权重留在 HBM，HBF 另外挂上专存 KV cache。拿一部分 HBM 位置换为 HBF 的“替换”装法与“全 HBF”装法（含权重放 HBF）将在第 5 阶段 R13.5 / R14 中支持。
 
 ---
 
@@ -170,7 +172,7 @@ LPA（主机地址）
 | `T-HBFW1`–`T-HBFW4` | 静态地址映射（不再由 MQSim 的 FTL 重新映射）；page 0 自动擦除；写入调度 `read_first` 或 `fifo`；关闭 MQSim 自带的垃圾回收；导出每块读、写、擦除计数 | 【规范】§4.6、§5.4.1、§11.5 |
 | `T-PERF` | 修掉完成队列的 O(n²) 查找，结果逐位不变，速度约提升 3 倍 | 【本项目】 |
 | **rounds** | 同一个 plane 上的读要排队，按需要几轮才读完来估算时间；包含主机协议约束（MOCS、64 B 读突发、UCIe 档位、发射顺序） | 【本项目】方法；协议约束来自【规范】§5.1.2.1 等 |
-| **HBFSim** | 外部 C++ 事件模拟器，原始物理地址模式；支持多 stack、HBM4 和热模型；可选按 die 阻塞的补丁 | 【借鉴】FlashLabAE/HBFSim（MIT） |
+| **HBFSim** | 外部 C++ 事件模拟器，原始物理地址模式；支持多 stack、HBM4、热模型、`fine-v1` 前端；含按 die 阻塞与放宽单 stack 几何上限两个补丁，作交叉核对后端 | 【借鉴】FlashLabAE/HBFSim（MIT） |
 
 ### 3.6 寿命模型
 
@@ -183,7 +185,7 @@ LPA（主机地址）
 | 回收 | 空闲段低于水位（默认 2 + 一个最大请求所需的段数）时回收：选有效页最少的段（`greedy`）或用 cost-benefit 公式；空闲前缀直接丢弃（`evict`），其余有效页搬到写入前沿 | 【借鉴】日志结构文件系统与 SSD 垃圾回收（LFS 的 cost-benefit） |
 | 读干扰刷新 | 一个块被读满 X 次就把它的有效页搬走；X 由产品决定，默认扫描 1e5、1e6、1e7 | 计数与刷新责任来自【规范】§4.4、§11.5；X 是【假设】 |
 | 保持期刷新 | 数据存放超过保持时间（默认 24 h）就重写 | 【假设】，见 params.md |
-| 写读干扰 | 解析模型：主机把编程和擦除放进读的空闲间隙（`gaps`，默认），另有 `fifo`、`suspend` 等对照模式；MQSim 中用 `read_first` / `fifo` 实测 | `gaps` 来自【规范】§11.5；`suspend` 是产品特性，不在规范内 |
+| 写读干扰 | 解析模型：主机把编程和擦除放进读的空闲间隙（`gaps`，默认），另有 `fifo`、`suspend` 等对照模式；**同时报告按 die 阻塞（保守端，§11.5）与按 bank/plane 阻塞（乐观端）的均值及单步最大尾延迟 `max_step_extra_ns`**；MQSim（`ocp` vs chip 当 plane）与 HBFSim（补丁开/关）均实测对照 | `gaps` 与按 die 阻塞来自【规范】§11.5；按 plane 阻塞对齐论文；`suspend` 是产品特性，不在规范内 |
 | 校准与外推 | R6：时间线逐页展开 → 缩小规模的 MQSim 核对（每块计数逐块一致，P/E 误差 ≤ 4.04%）→ Python 全规模外推 | 【本项目】 |
 
 ### 3.7 扩展（默认关闭）
@@ -201,11 +203,11 @@ LPA（主机地址）
 
 | 项 | 现状 | 影响 | 状态 |
 |---|---|---|---|
-| 调度 | 没有分块 prefill、token 预算和抢占 | 寿命影响小（容量充足时与 ServeLoop 一致）；批大小与延迟待定 | 修正对比实验进行中，见 [sched-compare.md](docs/design/sched-compare.md) |
-| prefill 写入时间 | 时间线把整段 prompt 在一步内写完（偏突发）；解析干扰模型按平均速率摊开（偏平滑） | 写读干扰（问题 5） | 待定：按 KV 实际到达过程建模 |
-| 前缀粒度 | 按整组命中和驱逐；vLLM 按 16 token 块 | 前缀命中率、读干扰集中程度 | 待定 |
-| 段大小 | 默认 1 GiB；紧容量下回收写放大高 | 紧容量寿命 | 待定 |
-| 多 stack | MQSim 只模拟单 stack；HBFSim 支持多 stack，但几何映射和部分页读取两个问题尚未解决 | 多 stack 结论暂不可用 | 待定 |
+| 调度 | 没有分块 prefill、token 预算和抢占 | 拐点以下（≤ 0.75× 负载）且容量充足时与 ServeLoop 一致；近饱和或紧容量时失真 | 已定案：保持现有简化调度，见 [sched-compare.md](docs/design/sched-compare.md) |
+| prefill 写入时间 | 时间线把整段 prompt 在一步内写完（偏突发）；解析干扰模型按平均速率摊开（偏平滑） | 写读干扰（问题 5） | R12 改进：按 KV 实际到达过程建模 |
+| 前缀粒度 | 按整组命中和驱逐；vLLM 按 16 token 块 | 前缀命中率、读干扰集中程度 | R12 改进：改为按块管理（16–512 token） |
+| 段大小 | 默认 1 GiB；紧容量下回收写放大高 | 紧容量寿命 | R12 改进：准入水位、寿命分组前沿与 `dedicated` 对照 |
+| 多 stack | 单 stack 已支持可配置几何（`ocp`、`ocp-16x64`、`ocp-16x32`）；HBFSim 几何补丁与部分页读取已在 R10 完成 | 多 stack 放置与不均待建模 | R11 推进：轮数与寿命模型加 stack 维度，HBFSim 交叉核对 |
 | token 级真实轨迹 | 需 GPU 采集 | 基于打分的稀疏方法（Quest、H2O 等） | 等 GPU 环境 |
 | 器件参数 | tR、tPROG、tBERS、每块页数、P/E 上限、X 由产品决定 | 所有绝对数值 | 结论按参数扫描范围给出 |
 

@@ -14,7 +14,7 @@ README = ROOT / "README.md"
 
 def _quickstart_commands():
     text = README.read_text()
-    match = re.search(r"^## 快速开始\s*$(.*?)^---", text, re.MULTILINE | re.DOTALL)
+    match = re.search(r"^## (?:\d+\.\s*)?快速开始\s*$(.*?)^---", text, re.MULTILINE | re.DOTALL)
     assert match, "README.md is missing '## 快速开始' section"
     section = match.group(1)
     commands = []

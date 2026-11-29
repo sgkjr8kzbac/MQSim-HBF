@@ -98,6 +98,9 @@ R5_POINTS = [
     {"name": "P9_p2_coalesce_1ns", "topology": "ocp", "channels": 2, "chips": 2, "planes": 16,
      "blocks": 8, "ppb": 16, "gb_s": 100, "layers": 4, "t_prog": 100_000, "t_bers": 1_000_000,
      "gap_ns": 40_000, "wave_banks": 64, "prog_waves": 1, "erase_waves": 0, "coalesce_ns": 1},
+    {"name": "P10_partial_1plane_wave", "topology": "ocp", "channels": 2, "chips": 2, "planes": 16,
+     "blocks": 8, "ppb": 16, "gb_s": 100, "layers": 1, "t_prog": 100_000, "t_bers": 1_000_000,
+     "gap_ns": 40_000, "wave_banks": 1, "prog_waves": 1, "erase_waves": 0, "read_other_planes_same_die": True},
 ]
 
 
@@ -157,9 +160,9 @@ def run_phase2a(hbfsim_bin: Path, tmp_root: Path) -> list[dict]:
         mq_s0 = next(r for r in mq_steps if int(r["step"]) == 0)
         mqsim_ns = float(mq_s0["mqsim_ns"])
 
-        # 4a. HBFSim with internal channel BW matched to cfg.aggregate_gb_s.
+        # 4a. HBFSim (1-stack patched, partial-page burst_bytes, core-BW matched).
         geom = hbfsim_geometry(cfg)
-        converted = convert_trace(cfg, read_trace_obj, geom=geom)
+        converted = convert_trace(cfg, read_trace_obj, geom=geom, read_bytes="burst")
         _, _, h_steps_m, h_stats_m = simulate_batches(
             cfg,
             converted,
@@ -180,6 +183,30 @@ def run_phase2a(hbfsim_bin: Path, tmp_root: Path) -> list[dict]:
             match_core_bw=False,
         )
         hbf_nat_ns = float(h_steps_n[0]["hbfsim_ns"])
+
+        # 4c. HBFSim with whole-page 4 KiB reads (to quantify partial-page burst_bytes savings).
+        converted_full = convert_trace(cfg, read_trace_obj, geom=geom, read_bytes="page")
+        _, _, h_steps_fp, _ = simulate_batches(
+            cfg,
+            converted_full,
+            case_dir / "hbfsim_fullpage",
+            binary=hbfsim_bin,
+            die_blocking=False,
+            match_core_bw=True,
+        )
+        hbf_fp_ns = float(h_steps_fp[0]["hbfsim_ns"])
+
+        # 4d. HBFSim raw-physical + fine-v1 overlay.
+        _, _, h_steps_fv1, _ = simulate_batches(
+            cfg,
+            converted,
+            case_dir / "hbfsim_fine_v1",
+            binary=hbfsim_bin,
+            die_blocking=False,
+            match_core_bw=True,
+            fine_v1=True,
+        )
+        hbf_fv1_ns = float(h_steps_fv1[0]["hbfsim_ns"])
 
         est_batches_ns = float(r_step["est_batches_ns"])
         bound_ns = float(r_step["bound_ns"])
@@ -202,6 +229,8 @@ def run_phase2a(hbfsim_bin: Path, tmp_root: Path) -> list[dict]:
             "rounds_est_batches_ns": round(est_batches_ns, 2),
             "mqsim_ns": round(mqsim_ns, 2),
             "hbfsim_matched_ns": round(hbf_match_ns, 2),
+            "hbfsim_fullpage_ns": round(hbf_fp_ns, 2),
+            "hbfsim_fine_v1_ns": round(hbf_fv1_ns, 2),
             "hbfsim_native_ns": round(hbf_nat_ns, 2),
             "hbfsim_read_buffer_hits": h_stats_m["total_read_buffer_hits"],
             "hbfsim_over_mqsim": round(ratio_match_mq, 4),
@@ -390,12 +419,85 @@ def _run_hbfsim_interference_case(
     return ro_ns, extra, progs, erases
 
 
+def _build_interference_batches(cfg, spec, layer_read_solo_ns):
+    """Build (prefill, ro_reads, ww_events) for ``cfg`` (ocp or chip-as-plane)."""
+    units = cfg.units
+    ppb = cfg.pages_per_block
+    layers = spec["layers"]
+    gap_ns = spec["gap_ns"]
+    wave_banks = spec["wave_banks"]
+    prog_waves = spec["prog_waves"]
+    erase_waves = spec["erase_waves"]
+
+    def wave_lpas(offset):
+        if wave_banks == units or cfg.address_map == "ocp":
+            return tuple(u + units * offset for u in range(wave_banks))
+        lpas = []
+        for idx in range(wave_banks):
+            die, plane = divmod(idx, cfg.banks_per_die)
+            lpas.append(cfg.inverse((die, plane, 0, 0), k=offset))
+        return tuple(lpas)
+
+    def read_lpas(layer):
+        if spec.get("read_other_planes_same_die"):
+            if cfg.address_map == "ocp":
+                return tuple(u + units * layer for u in range(1, cfg.banks_per_die))
+            return tuple(cfg.inverse((0, p, 0, 0), k=layer) for p in range(1, cfg.banks_per_die))
+        return tuple(u + units * layer for u in range(units))
+
+    t = 0
+    prefill: list[Batch] = []
+    for p in range(layers):
+        reqs = tuple(Request(u + units * p, "W") for u in range(units))
+        prefill.append(Batch(-1, -1, len(prefill), t, reqs))
+        t += 10_000_000
+    for e in range(erase_waves):
+        blk = 1 + e
+        reqs = tuple(Request(lpa, "W") for lpa in wave_lpas(blk * ppb))
+        prefill.append(Batch(-1, -1, len(prefill), t, reqs))
+        t += 10_000_000
+
+    step_start = t + 20_000_000
+    ro_reads: list[Batch] = []
+    ww_events: list[Batch] = []
+    write_slots = []
+    next_prog_page = 0
+    for e in range(erase_waves):
+        blk = 1 + e
+        write_slots.append(("E", tuple(Request(lpa, "W") for lpa in wave_lpas(blk * ppb))))
+    for _ in range(prog_waves - erase_waves):
+        blk = 1 + erase_waves + (next_prog_page // ppb)
+        pg = next_prog_page % ppb
+        next_prog_page += 1
+        write_slots.append(("W", tuple(Request(lpa, "W") for lpa in wave_lpas(blk * ppb + pg))))
+
+    by_layer_writes = {l: [] for l in range(layers)}
+    for idx, item in enumerate(write_slots):
+        target_l = 0 if spec.get("burst_in_layer0") else (idx % layers)
+        by_layer_writes[target_l].append(item)
+
+    window_stride = max(gap_ns + layer_read_solo_ns + 50_000, 5_000_000)
+    for l in range(layers):
+        read_arrival = step_start + l * window_stride + max(gap_ns, 50_000)
+        if by_layer_writes[l]:
+            lead = gap_ns if gap_ns > 0 else 200
+            w_t = read_arrival - lead
+            for k_idx, (_, reqs) in enumerate(by_layer_writes[l]):
+                ww_events.append(Batch(0, l, k_idx, w_t + k_idx * 10, reqs))
+        r_batch = Batch(0, l, 100, read_arrival, tuple(Request(lpa, "R") for lpa in read_lpas(l)))
+        ro_reads.append(r_batch)
+        ww_events.append(r_batch)
+    ww_events.sort(key=lambda b: b.arrival_ns)
+    return prefill, ro_reads, ww_events
+
+
 def run_r5_interference(mqsim_bin: Path, hbfsim_bin: Path, tmp_root: Path) -> list[dict]:
-    """Run all 9 R5.3 write-interference points across MQSim, HBFSim (plane & die), and interference.py."""
+    """Run all 10 R5.3/R10.2 write-interference points across MQSim (die & plane), HBFSim (plane & die),
+    and interference.py (die & bank, mean & max_step_extra_ns)."""
     rows: list[dict] = []
-    print("\n=== Group B: R5.3 9-point write-interference comparison ===")
-    print(f"{'point':24s} {'MQ(fifo)':>10s} {'MQ(rf)':>10s} {'HBF(pln)':>10s} "
-          f"{'HBF(die)':>10s} {'an(fifo)':>10s} {'an(gaps)':>10s}")
+    print("\n=== Group B: 10-point write-interference comparison (die vs plane blocking + tail) ===")
+    print(f"{'point':24s} {'MQ_die':>9s} {'MQ_pln':>9s} {'HBF_die':>9s} "
+          f"{'HBF_pln':>9s} {'an_die':>9s} {'an_bnk':>9s} {'max_die':>9s}")
 
     for spec in R5_POINTS:
         name = spec["name"]
@@ -414,65 +516,25 @@ def run_r5_interference(mqsim_bin: Path, hbfsim_bin: Path, tmp_root: Path) -> li
             read_plane_ns=spec.get("read_plane_ns", 0),
             cache_read=spec.get("cache_read", True),
         )
-        units = cfg.units
-        ppb = cfg.pages_per_block
+        dies = cfg.hbf_dies
+        banks_per_die = cfg.banks_per_die
         layers = spec["layers"]
         gap_ns = spec["gap_ns"]
         wave_banks = spec["wave_banks"]
         prog_waves = spec["prog_waves"]
         erase_waves = spec["erase_waves"]
 
-        # Exact same trace construction as scripts/r5_write_interference.py
-        t = 0
-        prefill: list[Batch] = []
-        for p in range(layers):
-            reqs = tuple(Request(u + units * p, "W") for u in range(units))
-            prefill.append(Batch(-1, -1, len(prefill), t, reqs))
-            t += 10_000_000
-        for e in range(erase_waves):
-            blk = 1 + e
-            reqs = tuple(Request(u + units * (blk * ppb), "W") for u in range(wave_banks))
-            prefill.append(Batch(-1, -1, len(prefill), t, reqs))
-            t += 10_000_000
-
         pt_dir = tmp_root / "r5" / name
-        probe_batches = prefill + [Batch(0, 0, 0, t, tuple(Request(u, "R") for u in range(units)))]
-        simulate_mqsim(cfg, probe_batches, pt_dir / "mq-probe", mqsim_bin, hbf_write=True)
-        layer_read_solo_ns = _mqsim_read_durs(pt_dir / "mq-probe" / "completions.csv", [probe_batches[-1]])[0]
+        # Probe solo read duration on ocp
+        prefill_p, ro_p, _ = _build_interference_batches(cfg, spec, 100_000)
+        probe_t = len(prefill_p) * 10_000_000
+        probe_b = Batch(0, 0, 0, probe_t, ro_p[0].requests)
+        simulate_mqsim(cfg, prefill_p + [probe_b], pt_dir / "mq-probe", mqsim_bin, hbf_write=True)
+        layer_read_solo_ns = _mqsim_read_durs(pt_dir / "mq-probe" / "completions.csv", [probe_b])[0]
 
-        step_start = t + 20_000_000
-        ro_reads: list[Batch] = []
-        ww_events: list[Batch] = []
-        write_slots = []
-        next_prog_page = 0
-        for e in range(erase_waves):
-            blk = 1 + e
-            write_slots.append(("E", tuple(Request(u + units * (blk * ppb), "W") for u in range(wave_banks))))
-        for _ in range(prog_waves - erase_waves):
-            blk = 1 + erase_waves + (next_prog_page // ppb)
-            pg = next_prog_page % ppb
-            next_prog_page += 1
-            write_slots.append(("W", tuple(Request(u + units * (blk * ppb + pg), "W") for u in range(wave_banks))))
+        prefill, ro_reads, ww_events = _build_interference_batches(cfg, spec, layer_read_solo_ns)
 
-        by_layer_writes = {l: [] for l in range(layers)}
-        for idx, item in enumerate(write_slots):
-            target_l = 0 if spec.get("burst_in_layer0") else (idx % layers)
-            by_layer_writes[target_l].append(item)
-
-        window_stride = max(gap_ns + layer_read_solo_ns + 50_000, 5_000_000)
-        for l in range(layers):
-            read_arrival = step_start + l * window_stride + max(gap_ns, 50_000)
-            if by_layer_writes[l]:
-                lead = gap_ns if gap_ns > 0 else 200
-                w_t = read_arrival - lead
-                for k_idx, (_, reqs) in enumerate(by_layer_writes[l]):
-                    ww_events.append(Batch(0, l, k_idx, w_t + k_idx * 10, reqs))
-            r_batch = Batch(0, l, 100, read_arrival, tuple(Request(u + units * l, "R") for u in range(units)))
-            ro_reads.append(r_batch)
-            ww_events.append(r_batch)
-        ww_events.sort(key=lambda b: b.arrival_ns)
-
-        # 1. MQSim read-only, fifo, read_first (sequential!)
+        # 1a. MQSim ocp (die-blocking): read-only, fifo, read_first
         simulate_mqsim(cfg, prefill + ro_reads, pt_dir / "mq-ro", mqsim_bin, hbf_write=True)
         ro_durs = _mqsim_read_durs(pt_dir / "mq-ro" / "completions.csv", ro_reads)
         simulate_mqsim(cfg, prefill + ww_events, pt_dir / "mq-fifo", mqsim_bin, hbf_write=True, write_order="fifo")
@@ -484,6 +546,27 @@ def run_r5_interference(mqsim_bin: Path, hbfsim_bin: Path, tmp_root: Path) -> li
         mq_fifo_extra = sum(a - b for a, b in zip(fifo_durs, ro_durs))
         mq_rf_extra = sum(a - b for a, b in zip(rf_durs, ro_durs))
 
+        # 1b. MQSim chip-as-plane (plane-blocking contrast)
+        cfg_cap = load_cfg(
+            f"{dies}x{banks_per_die}",
+            blocks_per_plane=spec["blocks"],
+            pages_per_block=spec["ppb"],
+            aggregate_gb_s=spec["gb_s"],
+            program_ns=spec["t_prog"],
+            erase_ns=spec["t_bers"],
+            coalesce_ns=spec.get("coalesce_ns", 5_000),
+            cache_read=spec.get("cache_read", True),
+        )
+        cap_prefill, cap_ro, cap_ww = _build_interference_batches(cfg_cap, spec, layer_read_solo_ns)
+        simulate_mqsim(cfg_cap, cap_prefill + cap_ro, pt_dir / "cap-ro", mqsim_bin, hbf_write=True)
+        cap_ro_durs = _mqsim_read_durs(pt_dir / "cap-ro" / "completions.csv", cap_ro)
+        simulate_mqsim(cfg_cap, cap_prefill + cap_ww, pt_dir / "cap-fifo", mqsim_bin, hbf_write=True, write_order="fifo")
+        cap_fifo_durs = _mqsim_read_durs(pt_dir / "cap-fifo" / "completions.csv", cap_ro)
+        simulate_mqsim(cfg_cap, cap_prefill + cap_ww, pt_dir / "cap-rf", mqsim_bin, hbf_write=True, write_order="read_first")
+        cap_rf_durs = _mqsim_read_durs(pt_dir / "cap-rf" / "completions.csv", cap_ro)
+        mq_cap_fifo_extra = sum(a - b for a, b in zip(cap_fifo_durs, cap_ro_durs))
+        mq_cap_rf_extra = sum(a - b for a, b in zip(cap_rf_durs, cap_ro_durs))
+
         # 2. HBFSim default (plane-level blocking)
         hbf_pln_ro, hbf_pln_extra, hbf_pln_progs, hbf_pln_erases = _run_hbfsim_interference_case(
             hbfsim_bin, cfg, spec, prefill, ro_reads, ww_events, pt_dir / "hbf-plane", die_blocking=False
@@ -494,21 +577,20 @@ def run_r5_interference(mqsim_bin: Path, hbfsim_bin: Path, tmp_root: Path) -> li
             hbfsim_bin, cfg, spec, prefill, ro_reads, ww_events, pt_dir / "hbf-die", die_blocking=True
         )
 
-        # 4. Analytic interference.py
-        dies = cfg.channels * cfg.chips * cfg.dies
+        # 4. Analytic interference.py (both die and bank + tail max_step_extra_ns)
         step_in = {
             "programs": prog_waves * wave_banks,
             "erases": erase_waves * wave_banks,
             "wave_banks": wave_banks,
             "gaps_ns": [gap_ns] * layers,
         }
-        an_fifo = interference(step_in, "fifo", cfg.program_ns, cfg.erase_ns, dies=dies, banks_per_die=cfg.planes)
-        an_gaps = interference(step_in, "gaps", cfg.program_ns, cfg.erase_ns, dies=dies, banks_per_die=cfg.planes)
+        an_fifo = interference(step_in, "fifo", cfg.program_ns, cfg.erase_ns, dies=dies, banks_per_die=banks_per_die)
+        an_gaps = interference(step_in, "gaps", cfg.program_ns, cfg.erase_ns, dies=dies, banks_per_die=banks_per_die)
 
         row = {
             "point": name,
             "dies": dies,
-            "planes": cfg.planes,
+            "planes": banks_per_die,
             "layers": layers,
             "t_prog_ns": cfg.program_ns,
             "t_bers_ns": cfg.erase_ns,
@@ -517,25 +599,30 @@ def run_r5_interference(mqsim_bin: Path, hbfsim_bin: Path, tmp_root: Path) -> li
             "prog_waves": prog_waves,
             "erase_waves": erase_waves,
             "mqsim_ro_ns": mq_ro_ns,
-            "mqsim_fifo_extra_ns": mq_fifo_extra,
-            "mqsim_read_first_extra_ns": mq_rf_extra,
+            "mqsim_die_fifo_extra_ns": mq_fifo_extra,
+            "mqsim_die_rf_extra_ns": mq_rf_extra,
+            "mqsim_plane_fifo_extra_ns": mq_cap_fifo_extra,
+            "mqsim_plane_rf_extra_ns": mq_cap_rf_extra,
             "hbfsim_plane_ro_ns": round(hbf_pln_ro, 2),
             "hbfsim_plane_extra_ns": round(hbf_pln_extra, 2),
             "hbfsim_die_ro_ns": round(hbf_die_ro, 2),
             "hbfsim_die_extra_ns": round(hbf_die_extra, 2),
             "hbfsim_programs": hbf_pln_progs,
             "hbfsim_erases": hbf_pln_erases,
-            "analytic_fifo_ns": round(an_fifo["extra_step_ns"]),
-            "analytic_gaps_ns": round(an_gaps["extra_step_ns"]),
+            "analytic_fifo_die_ns": round(an_fifo["extra_step_die_ns"]),
+            "analytic_fifo_bank_ns": round(an_fifo["extra_step_bank_ns"]),
+            "analytic_gaps_die_ns": round(an_gaps["extra_step_die_ns"]),
+            "analytic_gaps_die_max_ns": round(an_gaps["max_step_extra_die_ns"]),
+            "analytic_gaps_bank_ns": round(an_gaps["extra_step_bank_ns"]),
+            "analytic_gaps_bank_max_ns": round(an_gaps["max_step_extra_bank_ns"]),
         }
         rows.append(row)
         print(
-            f"{name:24s} {mq_fifo_extra:10d} {mq_rf_extra:10d} {hbf_pln_extra:10.1f} "
-            f"{hbf_die_extra:10.1f} {row['analytic_fifo_ns']:10d} {row['analytic_gaps_ns']:10d}"
+            f"{name:24s} {mq_rf_extra:9d} {mq_cap_rf_extra:9d} {hbf_die_extra:9.1f} "
+            f"{hbf_pln_extra:9.1f} {row['analytic_gaps_die_ns']:9d} {row['analytic_gaps_bank_ns']:9d} "
+            f"{row['analytic_gaps_die_max_ns']:9d}"
         )
 
-    # Extra partial-plane diagnostic: 1 plane of die 0 writes while reads hit planes 1..15 of die 0
-    _print_partial_plane_diagnostic(hbfsim_bin, tmp_root)
     return rows
 
 

@@ -185,19 +185,71 @@ def geometry_for(model, kv_format=None, page_bytes=4096, *, kv_spec=None, contex
 @dataclass(frozen=True)
 class Device:
     """One HBF stack for the endurance model. Capacity is independent of pages per block."""
-    banks: int = 1024  # spec section 4.6 Figure 4: 16 banks x 4 dies x 16 host channels
+    banks: int = 1024  # default ocp: 16 banks x 4 dies x 16 host channels
     pages_per_block: int = 256
     page_bytes: int = 4096  # spec section 4.1
     capacity_gib: float = 512.0  # spec Table 3: 512 GiB per stack
     partition: str = "none"
+    dies: int | None = None
+    banks_per_die: int | None = None
+    host_channels: int | None = None
+    topology: str = "ocp"
 
     def __post_init__(self):
         if self.partition not in PARTITIONS:
             raise ValueError(f"partition must be one of {', '.join(PARTITIONS)}")
-        if self.banks % PARTITIONS[self.partition] and self.partition != "none":
-            raise ValueError("banks must be a multiple of the partition size")
         if min(self.banks, self.pages_per_block, self.page_bytes) < 1 or self.capacity_gib <= 0:
             raise ValueError("banks, pages per block, page bytes and capacity must be positive")
+        if self.dies is not None and (type(self.dies) is not int or self.dies < 1 or self.banks % self.dies):
+            raise ValueError("dies must be a positive divisor of banks")
+        if self.banks_per_die is not None and (type(self.banks_per_die) is not int or self.banks_per_die < 1
+                                               or self.banks % self.banks_per_die):
+            raise ValueError("banks_per_die must be a positive divisor of banks")
+        if self.dies is not None and self.banks_per_die is not None and self.dies * self.banks_per_die != self.banks:
+            raise ValueError("dies * banks_per_die must equal banks")
+        if self.host_channels is not None and (type(self.host_channels) is not int or self.host_channels < 1
+                                               or self.banks % self.host_channels):
+            raise ValueError("host_channels must be a positive divisor of banks")
+        if self.dies is None and self.banks_per_die is None and self.host_channels is None:
+            if self.banks % PARTITIONS[self.partition] and self.partition != "none":
+                raise ValueError("banks must be a multiple of the partition size")
+
+    @classmethod
+    def from_config(cls, cfg, *, pages_per_block=None, capacity_gib=512.0, partition="none", topology=None):
+        """Construct a lifetime ``Device`` whose bank/die/channel geometry matches ``cfg``."""
+        from ..device.config import topology_name
+        return cls(
+            banks=cfg.units,
+            pages_per_block=cfg.pages_per_block if pages_per_block is None else pages_per_block,
+            page_bytes=cfg.page_bytes,
+            capacity_gib=capacity_gib,
+            partition=partition,
+            dies=cfg.hbf_dies,
+            banks_per_die=cfg.banks_per_die,
+            host_channels=cfg.host_channels,
+            topology=topology or topology_name(cfg),
+        )
+
+    @property
+    def effective_banks_per_die(self):
+        if self.banks_per_die is not None:
+            return self.banks_per_die
+        if self.dies is not None:
+            return self.banks // self.dies
+        return 16 if self.banks % 16 == 0 else 1
+
+    @property
+    def effective_dies(self):
+        if self.dies is not None:
+            return self.dies
+        return self.banks // self.effective_banks_per_die
+
+    @property
+    def effective_host_channels(self):
+        if self.host_channels is not None:
+            return self.host_channels
+        cand = min(16, self.effective_dies)
+        return cand if self.banks % cand == 0 else 1
 
     @property
     def capacity_pages(self):
@@ -205,7 +257,11 @@ class Device:
 
     @property
     def segment_banks(self):
-        return self.banks if self.partition == "none" else PARTITIONS[self.partition]
+        if self.partition == "none":
+            return self.banks
+        if self.partition == "channel":
+            return self.banks // self.effective_host_channels
+        return self.effective_banks_per_die
 
     @property
     def parts(self):
@@ -238,12 +294,14 @@ def erase_amp(pages, segment_pages):
     return math.ceil(pages / segment_pages - 1e-9) * segment_pages / pages if pages > 0 else 1.0
 
 
-def region_pages(model, tensors, slots, prompt, pages_per_block=256, layout="striped_contiguous"):
+def region_pages(model, tensors, slots, prompt, pages_per_block=256, layout="striped_contiguous", topology="ocp"):
     """Pages a layer_major wave writes: phase A's layout of H x slots heads at the prompt length, padding included."""
     from ..device.config import load
     from ..frontend.kv.layouts import LAYOUTS
     from ..frontend.kv.tensors import Shape
-    cfg = load("ocp", pages_per_block=pages_per_block, blocks_per_plane=max(1, 131072 // pages_per_block))
+    base = load(topology)
+    blocks = max(1, math.ceil(512 * GIB / (base.units * base.page_bytes * pages_per_block)))
+    cfg = load(topology, pages_per_block=pages_per_block, blocks_per_plane=blocks)
     lay = LAYOUTS[layout](cfg, Shape(model.layers, model.kv_heads * slots, model.head_dim, int(prompt)),
                           tensors=tensors)
     return float(lay.span)

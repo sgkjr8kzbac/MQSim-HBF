@@ -144,13 +144,16 @@ class ConstantClock(StepClock):
         return StepTime(self.tpot_ns, self.tpot_ns, self.tpot_ns, h, (gap,) * self.layers, 0.0, 0, len(contexts))
 
 
-def layout_rounds(model, kv_format=None, layout="striped_contiguous", pages_per_block=256):
+def layout_rounds(model, kv_format=None, layout="striped_contiguous", pages_per_block=256, topology="ocp"):
     """rounds_fn for Clock: exact phase A rounds of b equal requests (layer-major, dense) from the layout."""
     from ..device.config import load
     from ..frontend.kv.formats import parse_format
     from ..frontend.kv.layouts import LAYOUTS
     from ..frontend.kv.tensors import Shape
-    cfg = load("ocp", pages_per_block=pages_per_block, blocks_per_plane=max(1, 131072 // pages_per_block))
+    from .geometry import GIB
+    base = load(topology)
+    blocks = max(1, math.ceil(512 * GIB / (base.units * base.page_bytes * pages_per_block)))
+    cfg = load(topology, pages_per_block=pages_per_block, blocks_per_plane=blocks)
     tensors = parse_format(kv_format or "bf16", model.head_dim, model.q_heads // model.kv_heads).tensors
     cache = {}
 
@@ -288,7 +291,7 @@ def phase_a(directory, model, gpu, kv_format, batch, context, *, mode="dense", g
     return {"layers": layer_rows, "steps": step_rows, "read_ns": read_ns, "tpot_ns": tpot_ns}
 
 
-def calibration_batches(model, kv_format, context, rounds=(32, 128), limit=256, kv_spec=None):
+def calibration_batches(model, kv_format, context, rounds=(32, 128), limit=256, kv_spec=None, banks=1024):
     """Batches whose dense layer-major runs read about ``rounds`` rounds per layer (the F1 fit range)."""
     from ..models import load_model
     geometry, _ = geometry_for(load_model(model), kv_format, kv_spec=kv_spec, context=context)
@@ -298,8 +301,8 @@ def calibration_batches(model, kv_format, context, rounds=(32, 128), limit=256, 
         pages = geometry.row_pages(np.array([context]))
     if pages <= 0:
         return 1, 2
-    low = min(limit - 1, max(1, math.ceil(rounds[0] * 1024 / pages)))
-    return low, min(limit, max(low + 1, math.ceil(rounds[1] * 1024 / pages)))
+    low = min(limit - 1, max(1, math.ceil(rounds[0] * banks / pages)))
+    return low, min(limit, max(low + 1, math.ceil(rounds[1] * banks / pages)))
 
 
 def calibrate(directory, model, gpu="b200", kv_format="bf16", *, mode="dense", generation=None, context=32768,
@@ -310,13 +313,16 @@ def calibrate(directory, model, gpu="b200", kv_format="bf16", *, mode="dense", g
     ``calibration_batches``) refit layer_ns and round_ns for the actual device flags (least squares
     of est_ns over rounds per layer). One snapshot of the policy (``--alloc``,
     M2) at ``snapshot_batch`` (default the larger batch) in the run's mode gives kappa = measured rounds over the Clock's
-    rounds at kappa 1 (ceil(pages / 1,024), or the busiest partition's), the demand ratios of
+    rounds at kappa 1 (ceil(pages / banks), or the busiest partition's), the demand ratios of
     the mode against dense at the same batch, and the per-step hot factor (max block reads over
     ppb x read share). Pages per block do not change rounds or est, so they are fixed at 256.
     Returns the fields for ``Clock`` / ``ReadTimeClock`` plus diagnostics. Safe for concurrent
     processes sharing ``directory`` (an exclusive lock per digest).
     """
-    batches = tuple(batches or calibration_batches(model, kv_format, context, kv_spec=kv_spec))
+    from ..device.config import load as load_cfg
+    topology, overrides = _parse_device_overrides(device)
+    cfg = load_cfg(topology, **overrides)
+    batches = tuple(batches or calibration_batches(model, kv_format, context, kv_spec=kv_spec, banks=cfg.units))
     inputs = {"model": model, "gpu": gpu, "format": kv_format, "mode": mode, "generation": generation or {},
               "context": context, "batches": list(batches), "device": list(device), "policy": policy,
               "partition": partition, "snapshot_batch": snapshot_batch, "version": 5}
@@ -360,7 +366,13 @@ def _exclusive(path):
 def _fit_calibration(root, inputs, model, gpu, kv_format, mode, generation, context, batches, device, policy,
                      partition, snapshot_batch, kv_spec=None):
     """The rounds-backend runs and fits of ``calibrate`` (called with the cache lock held)."""
+    from ..device.config import load as load_cfg
     from ..models import load_model
+
+    topology, overrides = _parse_device_overrides(device)
+    cfg = load_cfg(topology, **overrides)
+    total_banks = cfg.units
+    part_banks_map = {"none": total_banks, "channel": total_banks // cfg.host_channels, "die": cfg.banks_per_die}
 
     points, dense = [], {}
     for b in batches:
@@ -389,10 +401,11 @@ def _fit_calibration(root, inputs, model, gpu, kv_format, mode, generation, cont
         if not row["pages"]:
             continue
         if snap_part == "none":
-            ideal = math.ceil(row["pages"] / 1024)
+            ideal = math.ceil(row["pages"] / total_banks)
         else:  # requests spread over partitions: the busiest holds ceil(b / parts) of them
-            parts = 1024 // PARTITIONS[snap_part]
-            ideal = math.ceil(math.ceil(b / parts) * row["pages"] / b / PARTITIONS[snap_part])
+            p_banks = part_banks_map[snap_part]
+            parts = total_banks // p_banks
+            ideal = math.ceil(math.ceil(b / parts) * row["pages"] / b / p_banks)
         kappas.append(row["rounds"] / ideal)
 
     def total(rows, key):

@@ -57,7 +57,7 @@
 | ID | 任务 | 涉及文件 | 依赖 | 验收标准 | 状态 |
 |---|---|---|---|---|---|
 | T-R46-REV | R4–R9 代码与报告独立审查 | 只读 | R4–R9 | 按严重程度列出问题并附复现方法 | ⏳ 可认领 |
-| T-MS1 | 基于 HBFSim 的多 stack + HBM4 + D2D 实验（KV 与权重分层、流式消费 vs HBM 暂存、热节流） | `hbf/backends/hbfsim/`、新脚本、`REPORT.md` | R9（已定案由 HBFSim 承接） | 多 stack（2/4/8）与 HBM4 混存对比表写入 REPORT | ⏳ 可认领 |
+| T-MS1 | 多 stack + HBM4 + D2D 详细链路对比（KV 与权重分层、流式消费 vs HBM 暂存、热节流） | `hbf/backends/hbfsim/`、新脚本、`REPORT.md` | R10.4、R11（多 stack 主力为轮数与寿命模型，HBFSim 作交叉核对） | 多 stack（2/4/8）交叉核对与链路分析写入 REPORT | ⏳ 以后需要时 |
 | T-C1 | M6 真实模型导出脚本（HF transformers attention hook，需 GPU） | `hbf/frontend/trace/capture/`（新） | GPU 环境 | 对小模型导出 `access.csv`，经 `hbf run --access-csv` 跑通并对比合成模式 | ⏳ 待 GPU |
 | T-C2 | KIVI、StreamingLLM 确定性适配器 | `hbf/frontend/trace/capture/`（新） | — | 输出与 `--format kivi2`、`--mode sink_recent` 一致 | ⏳ 可认领 |
 | T-TR2 | 补充更多公共请求级数据集导入器（Azure LLM inference trace / BurstGPT / Mooncake `toolagent_trace.jsonl`） | `hbf/frontend/trace/requests.py`、`scripts/`、`docs/traces.md` | R7 | 统一为 `requests.csv`，附下载脚本与 SHA-256，跑通 `hbf lifetime --requests-csv` | ⏳ 可认领 |
@@ -76,7 +76,7 @@
 
 **默认行为与多后端原则**
 - 规范行为（OCP HBF v0.7.0）一律是默认值，不再为旧默认加兼容开关；旧报告数字靠 tag `baseline-pre-refactor` 复现。
-- 单 stack 读干扰/刷新/寿命以 **MQSim-HBF** 为主验证本体，轮数模型公式改动须附 MQSim 对照；多 stack / HBM4 / D2D 实验采用 **HBFSim** 后端，且不得破坏 MQSim 后端结果。
+- 单 stack 读干扰/刷新/寿命以 **MQSim-HBF** 为主验证本体，轮数模型公式改动须附 MQSim 对照；多 stack 以 **轮数模型与寿命模型** 为主力，**HBFSim**（R10.4 打补丁放宽单 stack 几何限制后）作为独立的交叉核对后端，MQSim 做小规模核对，且不得破坏 MQSim 后端结果。
 - 前后端唯一接口为地址轨迹（`addr.npz`/`layers.npz`/`addr.json`）；如确需新增字段，须同步更新 MQSim、轮数与 HBFSim 三个后端。
 
 **测试与资源约束**

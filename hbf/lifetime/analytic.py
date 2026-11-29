@@ -132,12 +132,13 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
     if policy == "layer_major":
         if region is None:
             if hasattr(geometry, "region_span"):
-                region = geometry.region_span(b, max(1, round(w.input.mean_max(b))), ppb)
+                region = geometry.region_span(b, max(1, round(w.input.mean_max(b))), ppb, topology=device.topology)
             else:
                 model = getattr(clock, "model", None)
                 if model is None:
                     raise ValueError("layer_major needs region= or a Clock with a model")
-                region = region_pages(model, geometry.tensors, b, max(1, round(w.input.mean_max(b))), ppb)
+                region = region_pages(model, geometry.tensors, b, max(1, round(w.input.mean_max(b))), ppb,
+                                      topology=device.topology)
         per_request = region / b  # each request's share of the wave's region
 
     rows = []
@@ -179,15 +180,24 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         programs = sum(rates.values())
         pe_day = programs * amp * DAY / capacity
         kv = rates["prefill"] + rates["decode"]
-        m5_row = {"extra_step_ns": 0.0, "max_step_extra_ns": 0.0}
+        m5_row = {"extra_step_ns": 0.0, "max_step_extra_ns": 0.0,
+                  "extra_step_die_ns": 0.0, "max_step_extra_die_ns": 0.0,
+                  "extra_step_bank_ns": 0.0, "max_step_extra_bank_ns": 0.0}
         if m5 != "off":
             m5_row = interference({"programs": programs * tpot, "erases": programs * amp / ppb * tpot,
                                    "wave_banks": seg_banks, "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns},
-                                  m5, t_prog, t_bers, suspend_ns, block_unit=block_unit)
+                                  m5, t_prog, t_bers, suspend_ns,
+                                  dies=device.effective_dies, banks_per_die=device.effective_banks_per_die,
+                                  block_unit=block_unit)
         row = {"workload": w.name, "policy": policy, "partition": device.partition, "pages_per_block": ppb,
                "x": x, "stacks": stacks, "mean_batch": b, "mean_context": ctx, "mean_tpot_ms": tpot * 1e3,
                "tpot_m5_ms": (step.tpot_ns + m5_row["extra_step_ns"]) / 1e6,
-               "max_step_extra_ms": m5_row["max_step_extra_ns"] / 1e6, "req_per_s": calls_per_s,
+               "max_step_extra_ms": m5_row["max_step_extra_ns"] / 1e6,
+               "tpot_m5_die_ms": (step.tpot_ns + m5_row["extra_step_die_ns"]) / 1e6,
+               "max_step_extra_die_ms": m5_row["max_step_extra_die_ns"] / 1e6,
+               "tpot_m5_bank_ms": (step.tpot_ns + m5_row["extra_step_bank_ns"]) / 1e6,
+               "max_step_extra_bank_ms": m5_row["max_step_extra_bank_ns"] / 1e6,
+               "req_per_s": calls_per_s,
                "tokens_per_s": tokens_per_s, "pages_per_request": host_pages / calls,
                "dead_pages_per_request": dead_total / calls,
                "kv_bytes_per_token": geometry.hbf_token_bytes,
@@ -212,7 +222,7 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         partial = geometry.partial_pages() * page
         row["staging_peak_mib"] = (b * partial + seg_banks * page
                                    + (b * n_out * geometry.token_bytes if hbm_out else 0)) / 2 ** 20
-        row["pending_units_per_channel"] = b * geometry.partial_pages() / 16
+        row["pending_units_per_channel"] = b * geometry.partial_pages() / device.effective_host_channels
         row["unit_open_s"] = max(geometry.tpp) * tpot
         row["replay_buffer_mib"] = seg_pages * page / 2 ** 20 if policy == "layer_major" else 0.0
         row["legal"] = policy != "vllm_pool"

@@ -139,7 +139,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.block_erases = 0
         self.m5_erases = 0
         self.acc = dict.fromkeys(("steps", "tokens", "batch_s", "ctx_s", "decode_s", "tpot_s", "m5_s",
-                                  "stranded_s", "prefill_s"), 0.0)
+                                  "m5_die_s", "m5_bank_s", "stranded_s", "prefill_s"), 0.0)
         self.n = dict.fromkeys(("completed", "admitted", "refresh_rd", "refresh_ret", "compaction", "evicted_pages",
                                 "recompute_tokens", "stalls", "reclaims", "waves", "quanta", "dead_pages"), 0.0)
         self.prefill_dt = 0.0
@@ -147,7 +147,8 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.pending_reads = False
         self.drops = 0  # bumps whenever live data dies or moves (retry point of a stalled admission)
         self.blocked = None
-        self.m5_extra = self.max_step_extra = self.staging_peak = 0.0
+        self.m5_extra = self.m5_extra_die = self.m5_extra_bank = 0.0
+        self.max_step_extra = self.max_step_extra_die = self.max_step_extra_bank = self.staging_peak = 0.0
         self.m5_mark = (0.0, 0)
         self.free_min = int(self.free_count.sum())
         self.warm = None
@@ -334,10 +335,18 @@ class Simulator(_StorageMixin, _OpsMixin):
             o = self.opt
             load = {"programs": (programs - self.m5_mark[0]) / steps, "erases": (erases - self.m5_mark[1]) / steps,
                     "wave_banks": self.row, "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns}
-            result = interference(load, o.m5, o.t_prog, o.t_bers, o.suspend_ns, block_unit=o.block_unit)
+            result = interference(load, o.m5, o.t_prog, o.t_bers, o.suspend_ns,
+                                  dies=self.dev.effective_dies, banks_per_die=self.dev.effective_banks_per_die,
+                                  block_unit=o.block_unit)
             self.m5_extra = result["extra_step_ns"]
+            self.m5_extra_die = result.get("extra_step_die_ns", self.m5_extra)
+            self.m5_extra_bank = result.get("extra_step_bank_ns", self.m5_extra)
             if self.warm is not None:
                 self.max_step_extra = max(self.max_step_extra, result["max_step_extra_ns"])
+                self.max_step_extra_die = max(self.max_step_extra_die,
+                                              result.get("max_step_extra_die_ns", result["max_step_extra_ns"]))
+                self.max_step_extra_bank = max(self.max_step_extra_bank,
+                                               result.get("max_step_extra_bank_ns", result["max_step_extra_ns"]))
         self.m5_mark = (programs, erases)
 
     def _staging(self):
@@ -395,6 +404,8 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self.acc["decode_s"] += steps * T
                 self.acc["tpot_s"] += steps * step.tpot_ns / 1e9
                 self.acc["m5_s"] += steps * self.m5_extra / 1e9
+                self.acc["m5_die_s"] += steps * self.m5_extra_die / 1e9
+                self.acc["m5_bank_s"] += steps * self.m5_extra_bank / 1e9
                 self._m5(step, steps)
             self._admit_pending()
             self._consume_prefill()
@@ -457,7 +468,12 @@ class Simulator(_StorageMixin, _OpsMixin):
                "x": o.x, "stacks": o.stacks, "mean_batch": acc["batch_s"] / span, "mean_context": mean_ctx,
                "mean_tpot_ms": tpot * 1e3 if steps else None,
                "tpot_m5_ms": (acc["tpot_s"] + acc["m5_s"]) / steps * 1e3 if steps else None,
-               "max_step_extra_ms": self.max_step_extra / 1e6, "req_per_s": n["completed"] / span,
+               "max_step_extra_ms": self.max_step_extra / 1e6,
+               "tpot_m5_die_ms": (acc["tpot_s"] + acc["m5_die_s"]) / steps * 1e3 if steps else None,
+               "max_step_extra_die_ms": self.max_step_extra_die / 1e6,
+               "tpot_m5_bank_ms": (acc["tpot_s"] + acc["m5_bank_s"]) / steps * 1e3 if steps else None,
+               "max_step_extra_bank_ms": self.max_step_extra_bank / 1e6,
+               "req_per_s": n["completed"] / span,
                "tokens_per_s": tokens / span, "pages_per_request": host / n["completed"] if n["completed"] else None,
                "dead_pages_per_request": n["dead_pages"] / n["completed"] if n["completed"] else None,
                "kv_bytes_per_token": self.geo.hbf_token_bytes,
@@ -478,7 +494,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         row["pe_per_mtok"] = avg_day / (tokens / span * DAY / 1e6) if tokens else None
         row["break_even_x"] = None
         row["staging_peak_mib"] = self.staging_peak / 2 ** 20
-        row["pending_units_per_channel"] = row["mean_batch"] * self.geo.partial_pages() / 16
+        row["pending_units_per_channel"] = row["mean_batch"] * self.geo.partial_pages() / d.effective_host_channels
         row["unit_open_s"] = max(self.geo.tpp) * tpot if steps else None
         row["replay_buffer_mib"] = self.P * page / 2 ** 20 if self.refresh == "replay" else 0.0
         row["legal"] = o.policy != "vllm_pool"

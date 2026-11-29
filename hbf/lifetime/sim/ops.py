@@ -70,10 +70,12 @@ class _OpsMixin:
         self._vllm_write(e, have, start)
         if self.opt.prefill == "colocated":
             prefill_toks = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
-            dt = self.opt.stacks * prefill_toks / resolve_prefill_tok_s(
-                self.model, self.gpu, start, prefill_rate=self.opt.prefill_rate)
-            self.prefill_dt += dt
-            self.acc["prefill_s"] += dt
+            if prefill_toks > 0:
+                cached = start - prefill_toks
+                dt = self.opt.stacks * prefill_toks / resolve_prefill_tok_s(
+                    self.model, self.gpu, cached + start, prefill_rate=self.opt.prefill_rate)
+                self.prefill_dt += dt
+                self.acc["prefill_s"] += dt
         slot = self.free_slots.pop()
         self.sl_on[slot], self.sl_req[slot] = True, req
         self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, pre, part
@@ -171,9 +173,10 @@ class _OpsMixin:
         """Pages a wave writes: phase A's striped layout of H x slots heads at the longest prompt."""
         if prompt not in self.region_cache:
             if hasattr(self.geo, "region_span"):
-                span = self.geo.region_span(self.cap, prompt, self.dev.pages_per_block)
+                span = self.geo.region_span(self.cap, prompt, self.dev.pages_per_block, topology=self.dev.topology)
             elif self.model is not None:
-                span = region_pages(self.model, self.geo.tensors, self.cap, prompt, self.dev.pages_per_block)
+                span = region_pages(self.model, self.geo.tensors, self.cap, prompt, self.dev.pages_per_block,
+                                    topology=self.dev.topology)
             else:  # no model (tests): every per-head stream padded to whole pages
                 per = sum(int(-(-(hi - lo)[0] // tpp)) for spec, tpp in zip(self.geo.hbf, self.geo.tpp)
                           for lo, hi in [self.geo.window(spec, np.array([prompt]))])

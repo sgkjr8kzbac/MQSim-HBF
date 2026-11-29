@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from ..device.config import PARAMETERS
+from ..device.config import PARAMETERS, load as load_device_cfg
 from ..frontend.trace.requests import (
     PREFIX_MODES, load_requests, load_workload, per_stack, presets as workload_presets,
     workload_from_requests,
@@ -23,7 +23,8 @@ from .interference import MODES as M5_MODES
 from .report import report_lines, sim_report_lines
 from .sim import (REFRESH, SIM_POLICIES, VICTIMS, WEAR, CapacityError, SimOptions, simulate)
 
-METRICS = ("mean_batch", "mean_context", "mean_tpot_ms", "tpot_m5_ms", "max_step_extra_ms", "req_per_s",
+METRICS = ("mean_batch", "mean_context", "mean_tpot_ms", "tpot_m5_ms", "max_step_extra_ms",
+           "tpot_m5_die_ms", "max_step_extra_die_ms", "tpot_m5_bank_ms", "max_step_extra_bank_ms", "req_per_s",
            "tokens_per_s", "pages_per_request", "threshold_steps", "refreshes_per_request", "kv_write_gb_s") + tuple(
     f"{cause}_gb_s" for cause in CAUSES) + (
     "program_gb_s", "program_bw_share", "wa", "erase_amp", "erase_wa", "refresh_to_kv", "erases_per_s", "avg_pec_per_day",
@@ -115,6 +116,8 @@ def build_parser():
     wear.add_argument("--prefix-reads", choices=("per_request", "once"), default="per_request",
                       help="a shared prefix is read once per sharing request per step, or once per step")
     device = parser.add_argument_group("device (defaults from hbf/configs/parameters.json and the OCP spec)")
+    device.add_argument("--topology", default="ocp",
+                        help="device topology preset (default ocp; also ocp-16x64, ocp-16x32, ocp-8ch)")
     device.add_argument("--pages-per-block", default="256",
                         help="pages per NAND block, comma separated (spec section 11.5.1.8 hints 256/512/1024 "
                              "at 4 KiB; SPLASH and FlashAccel use 192)")
@@ -271,9 +274,17 @@ def configure(args):
                     raise ValueError(f"--block-tokens ({args.block_tokens}) must be a multiple of every HBF "
                                      f"tensor's tokens per page ({geo.tpp}) for {model.name}/{fmt}")
     device_flags = []
+    if args.topology != "ocp":
+        device_flags += ["--topology", args.topology]
     for flag, value in (("--read-ns", args.read_ns), ("--aggregate-gb-s", args.aggregate_gb_s)):
         if value is not None:
             device_flags += [flag, str(value)]
+    dev_overrides = {}
+    if args.read_ns is not None:
+        dev_overrides["read_ns"] = args.read_ns
+    if args.aggregate_gb_s is not None:
+        dev_overrides["aggregate_gb_s"] = args.aggregate_gb_s
+    dev_cfg = load_device_cfg(args.topology, **dev_overrides)
     generation = {}
     if args.mode != "dense":
         generation = {"fraction": args.fraction, "select_tokens": args.select_tokens, "count": args.count,
@@ -282,7 +293,9 @@ def configure(args):
     gpu_spec = sys_ev.load_gpu(gpu_name) if sys_ev is not None else None
     sys_opts = sys_ev.SystemOptions(overlap=args.overlap, kv_consume=args.kv_consume) if sys_ev is not None else None
     return {"models": models, "gpu": gpu_spec, "gpu_name": gpu_name, "formats": formats,
-            "kv_spec": args.kv_spec,
+            "kv_spec": args.kv_spec, "topology": args.topology,
+            "banks": dev_cfg.units, "dies": dev_cfg.hbf_dies, "banks_per_die": dev_cfg.banks_per_die,
+            "host_channels": dev_cfg.host_channels, "page_bytes": dev_cfg.page_bytes,
             "mode": args.mode, "generation": generation, "policy": args.alloc, "partition": args.partition,
             "workloads": workloads, "requests_csv": str(args.requests_csv) if args.requests_csv else None,
             "requests_format": args.requests_format, "pages_per_block": ppbs, "x_values": xs, "pe_limits": limits,
@@ -328,17 +341,19 @@ def make_clock(config, model, kv_format, workload, directory):
     geometry, fmt = geometry_for(model, kv_format, kv_spec=kv_spec, context=ctx)
     use_tpot = config.get("gpu") is not None
     selection = "static" if config["mode"] in ("dense", "sink_recent") else "dynamic"
+    banks = config.get("banks", 1024)
+    topology = config.get("topology", "ocp")
     if not config["calibrate"]:
-        rounds_fn = (layout_rounds(model, kv_format)
+        rounds_fn = (layout_rounds(model, kv_format, topology=topology)
                      if config["policy"] == "layer_major" and not hasattr(geometry, "spec") else None)
         if use_tpot:
             tpot_cls = REGISTRY.get_clock("tpot")
             return tpot_cls(model, config["gpu"], geometry, rounds_fn=rounds_fn,
-                            read_ns=config["read_ns"], stacks=config["stacks"], selection=selection,
+                            read_ns=config["read_ns"], banks=banks, stacks=config["stacks"], selection=selection,
                             kv_format=fmt.name, options=config["options"]), geometry, None
         rt_cls = REGISTRY.get_clock("read_time")
         return rt_cls(geometry, model.layers, rounds_fn=rounds_fn,
-                      read_ns=config["read_ns"], stacks=config["stacks"]), geometry, None
+                      read_ns=config["read_ns"], banks=banks, stacks=config["stacks"]), geometry, None
     cache = config["calibration_dir"] or Path(directory) / "calibration"
     calib = calibrate(cache, model.name, config["gpu_name"], kv_format, mode=config["mode"],
                       generation=config["generation"], context=ctx,
@@ -348,13 +363,13 @@ def make_clock(config, model, kv_format, workload, directory):
         tpot_cls = REGISTRY.get_clock("tpot")
         clock = tpot_cls(model, config["gpu"], geometry, layer_ns=calib["layer_ns"], round_ns=calib["round_ns"],
                          balance=calib["balance"], ratios=calib["ratios"],
-                         read_ns=config["read_ns"], stacks=config["stacks"], selection=selection,
+                         read_ns=config["read_ns"], banks=banks, stacks=config["stacks"], selection=selection,
                          kv_format=fmt.name, options=config["options"])
     else:
         rt_cls = REGISTRY.get_clock("read_time")
         clock = rt_cls(geometry, model.layers, layer_ns=calib["layer_ns"], round_ns=calib["round_ns"],
                        balance=calib["balance"], ratios=calib["ratios"],
-                       read_ns=config["read_ns"], stacks=config["stacks"])
+                       read_ns=config["read_ns"], banks=banks, stacks=config["stacks"])
     return clock, geometry, calib
 
 
@@ -402,6 +417,20 @@ def _read_share(config, clock, calib):
     return share
 
 
+def _device_for(config, ppb):
+    return Device(
+        banks=config.get("banks", 1024),
+        pages_per_block=ppb,
+        page_bytes=config.get("page_bytes", 4096),
+        capacity_gib=config["capacity_gib"],
+        partition=config["partition"],
+        dies=config.get("dies"),
+        banks_per_die=config.get("banks_per_die"),
+        host_channels=config.get("host_channels"),
+        topology=config.get("topology", "ocp"),
+    )
+
+
 def _simulation_run(directory, config):
     """Simulate every combination; writes the timeseries and segment CSVs, returns (summary rows, calibrations)."""
     from ..util import write_table
@@ -413,7 +442,7 @@ def _simulation_run(directory, config):
         share = _read_share(config, clock, calib)
         share_of_stack = per_stack(workload, config["stacks"])
         for ppb, x in itertools.product(config["pages_per_block"], config["x_values"]):
-            device = Device(pages_per_block=ppb, capacity_gib=config["capacity_gib"], partition=config["partition"])
+            device = _device_for(config, ppb)
             options = SimOptions(
                 policy=config["policy"], x=x, hot=config["hot"], share=share, retention_s=config["retention_s"],
                 prefix_reads=config["prefix_reads"], hours=config["hours"], warmup_h=config["warmup_h"],
@@ -459,7 +488,7 @@ def _analytic_rows(directory, config):
             calibrations.append({"model": model.name, "format": kv_format, "workload": workload.name} | calib)
         share = _read_share(config, clock, calib)
         for ppb in config["pages_per_block"]:
-            device = Device(pages_per_block=ppb, capacity_gib=config["capacity_gib"], partition=config["partition"])
+            device = _device_for(config, ppb)
             for row in analytic(geometry, clock, workload, device, policy=config["policy"],
                                 x_values=config["x_values"], pe_limits=config["pe_limits"], share=share,
                                 hot=config["hot"], retention_s=config["retention_s"],

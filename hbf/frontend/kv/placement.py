@@ -142,13 +142,14 @@ def partition_geometry(cfg, partition):
     hosts = cfg.host_channels
     if partition == "channel":
         return hosts, units // hosts, lambda p, k: hosts * k + p
-    banks = OCP_BANKS_PER_DIE
+    banks = cfg.banks_per_die
+    dph = cfg.dies_per_host_channel
 
-    def die_lpa(p, k):  # p = host channel * 4 + die; k counts the die's banks row by row
-        host, die = divmod(p, OCP_DIES_PER_HOST)
-        local = (k // banks) * banks * OCP_DIES_PER_HOST + die * banks + k % banks
+    def die_lpa(p, k):  # p = host channel * dph + die; k counts the die's banks row by row
+        host, die = divmod(p, dph)
+        local = (k // banks) * banks * dph + die * banks + k % banks
         return hosts * local + host
-    return hosts * OCP_DIES_PER_HOST, banks, die_lpa
+    return hosts * dph, banks, die_lpa
 
 
 def _clamp_window(window, context):
@@ -276,7 +277,7 @@ def segment_ids(cfg, partition, lpas):
         return blk.astype(np.int64)
     if partition == "channel":
         return (blk * cfg.host_channels + placed.host).astype(np.int64)
-    return (blk * (cfg.host_channels * OCP_DIES_PER_HOST) + placed.die).astype(np.int64)
+    return (blk * cfg.hbf_dies + placed.die).astype(np.int64)
 
 
 def stranded_stats(cfg, live_lpas, dead_lpas, partition="none"):

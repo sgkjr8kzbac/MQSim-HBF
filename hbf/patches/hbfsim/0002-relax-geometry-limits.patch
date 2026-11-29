@@ -1,0 +1,22 @@
+diff --git a/src/physical/hbf/hbf_device.cpp b/src/physical/hbf/hbf_device.cpp
+index 51d3e1a..e3011ec 100644
+--- a/src/physical/hbf/hbf_device.cpp
++++ b/src/physical/hbf/hbf_device.cpp
+@@ -7,12 +7,12 @@
+ namespace hbfsim::physical::hbf {
+ HbfDevice::HbfDevice(HbfDeviceConfig config, bool track_pending_fills)
+     : config_(config), track_pending_fills_(track_pending_fills) {
+-    const auto grade = speed_grade(config.speed_grade);
++    // Relax single-stack channel/die/plane caps so one OCP HBF stack
++    // (e.g., 16 ch x 4 dies x 16 planes or 16 ch x 1 die x 64 planes)
++    // maps directly to stacks=1; all downstream arrays are dynamically sized.
++    (void)speed_grade(config.speed_grade);
+     if (!config.stacks || !config.channels_per_stack ||
+-        config.channels_per_stack > grade.maximum_channels ||
+-        !config.dies_per_channel || config.dies_per_channel > 4 ||
+-        config.channels_per_stack * config.dies_per_channel > grade.maximum_dies ||
+-        !config.planes_per_die || config.planes_per_die > 16 ||
++        !config.dies_per_channel || !config.planes_per_die ||
+         config.page_size_bytes != kPageBytes || !config.pages_per_block || !config.blocks_per_plane)
+         throw std::invalid_argument("invalid OCP HBF channel/die/bank/page geometry");
+     auto capacity = std::uint64_t{config.page_size_bytes};

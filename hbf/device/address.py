@@ -32,11 +32,12 @@ def device_lpa(cfg, lpa):
     if cfg.address_map == "cwdp":
         return lpa
     hosts, banks = cfg.host_channels, cfg.planes
+    cph, dph = cfg.core_channels_per_host, cfg.dies_per_host_channel
     host, local = lpa % hosts, lpa // hosts
     bank = local % banks
-    die = local // banks % OCP_DIES_PER_HOST_CHANNEL
-    offset = local // (banks * OCP_DIES_PER_HOST_CHANNEL)
-    channel, chip = 2 * host + die % 2, die // 2
+    die = local // banks % dph
+    offset = local // (banks * dph)
+    channel, chip = cph * host + die % cph, die // cph
     return channel + cfg.channels * (chip + cfg.chips * (bank + banks * offset))
 
 
@@ -45,11 +46,12 @@ def host_lpa(cfg, device):
     if cfg.address_map == "cwdp":
         return device
     hosts, banks = cfg.host_channels, cfg.planes
+    cph, dph = cfg.core_channels_per_host, cfg.dies_per_host_channel
     channel, rest = device % cfg.channels, device // cfg.channels
     chip, rest = rest % cfg.chips, rest // cfg.chips
     bank, offset = rest % banks, rest // banks
-    host, die = channel // 2, channel % 2 + 2 * chip
-    local = bank + banks * (die + OCP_DIES_PER_HOST_CHANNEL * offset)
+    host, die = channel // cph, channel % cph + cph * chip
+    local = bank + banks * (die + dph * offset)
     return host + hosts * local
 
 
@@ -72,11 +74,12 @@ def device_lpas(cfg, lpa):
     if cfg.address_map == "cwdp":
         return lpa
     hosts, banks = cfg.host_channels, cfg.planes
+    cph, dph = cfg.core_channels_per_host, cfg.dies_per_host_channel
     host, local = lpa % hosts, lpa // hosts
     bank = local % banks
-    die = local // banks % OCP_DIES_PER_HOST_CHANNEL
-    offset = local // (banks * OCP_DIES_PER_HOST_CHANNEL)
-    channel, chip = 2 * host + die % 2, die // 2
+    die = local // banks % dph
+    offset = local // (banks * dph)
+    channel, chip = cph * host + die % cph, die // cph
     return channel + cfg.channels * (chip + cfg.chips * (bank + banks * offset))
 
 
@@ -87,11 +90,12 @@ def host_lpas(cfg, device):
     if cfg.address_map == "cwdp":
         return device
     hosts, banks = cfg.host_channels, cfg.planes
+    cph, dph = cfg.core_channels_per_host, cfg.dies_per_host_channel
     channel, rest = device % cfg.channels, device // cfg.channels
     chip, rest = rest % cfg.chips, rest // cfg.chips
     bank, offset = rest % banks, rest // banks
-    host, die = channel // 2, channel % 2 + 2 * chip
-    local = bank + banks * (die + OCP_DIES_PER_HOST_CHANNEL * offset)
+    host, die = channel // cph, channel % cph + cph * chip
+    local = bank + banks * (die + dph * offset)
     return host + hosts * local
 
 

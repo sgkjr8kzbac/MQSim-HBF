@@ -89,6 +89,7 @@ RUN_KEY_MAP = {
 # Mapping from dotted config key -> hbf lifetime option key.
 LIFETIME_KEY_MAP = {
     # [device]
+    "device.topology": "topology",
     "device.pages_per_block": "pages_per_block",
     "device.capacity_gib": "capacity_gib",
     "device.stacks": "stacks",
@@ -309,11 +310,11 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
                         check_writes, kv_spec, backend_name):
     """Build the structured resolved config dict written to ``config.json`` for every run."""
     from dataclasses import asdict
+    from .device.config import topology_name
     from .frontend.kv.placement import BatchSpec
     return {
         "device": {
-            "topology": f"ocp-{cfg.host_channels}ch" if cfg.address_map == "ocp" and cfg.host_channels != 16
-                        else ("ocp" if cfg.address_map == "ocp" else f"{cfg.channels}x{cfg.chips}"),
+            "topology": topology_name(cfg),
             "channels": cfg.channels,
             "chips": cfg.chips,
             "dies": cfg.dies,
@@ -398,6 +399,7 @@ def resolved_lifetime_config(config):
     """Build the structured resolved config dict written to ``config.json`` for lifetime runs."""
     return {
         "device": {
+            "topology": config.get("topology", "ocp"),
             "pages_per_block": config["pages_per_block"],
             "capacity_gib": config["capacity_gib"],
             "stacks": config["stacks"],

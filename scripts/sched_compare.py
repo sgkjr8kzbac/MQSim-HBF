@@ -805,6 +805,8 @@ class ObservedSimulator(Simulator):
         self.exported_events: list[tuple] = []
         self.obs_batch_sizes: list[int] = []
         self.obs_batch_weights: list[int] = []
+        self.obs_batch_time_sizes: list[int] = []
+        self.obs_batch_time_weights: list[float] = []
         self.obs_prefill_toks: list[int] = []
         self.obs_prefill_iters: int = 0
         self.obs_decode_iters: int = 0
@@ -838,9 +840,10 @@ class ObservedSimulator(Simulator):
         pf_toks = req.input + (0 if pre_exists else pre_tok) + (0 if sess_exists else req.history)
 
         dt_est = 0.0
-        if self.opt.prefill == "colocated":
+        if self.opt.prefill == "colocated" and pf_toks > 0:
+            cached = start_ctx - pf_toks
             dt_est = self.opt.stacks * pf_toks / resolve_prefill_tok_s(
-                self.model, self.gpu, start_ctx, prefill_rate=self.opt.prefill_rate
+                self.model, self.gpu, cached + start_ctx, prefill_rate=self.opt.prefill_rate
             )
         pf_start = max(self.t, self._last_prefill_end)
         pf_end = pf_start + dt_est
@@ -862,6 +865,9 @@ class ObservedSimulator(Simulator):
 
         if self.opt.prefill == "colocated":
             assert abs((self.prefill_dt - pf_dt_before) - dt_est) <= 1e-9
+            if dt_est > 0:
+                self.obs_batch_time_sizes.append(int(self.n_running))
+                self.obs_batch_time_weights.append(float(dt_est))
         self._last_prefill_end = pf_end
         self._req_first_token_s[id(req)] = pf_end
         self.obs_total_prompt_tokens += pre_tok + req.input
@@ -940,6 +946,8 @@ class ObservedSimulator(Simulator):
             self.obs_decode_iters += int(k)
             self.obs_batch_sizes.append(int(len(on)))
             self.obs_batch_weights.append(int(k))
+            self.obs_batch_time_sizes.append(int(len(on)))
+            self.obs_batch_time_weights.append(float(k * T))
             self.obs_step_decode_ms.append(float(T) * 1000.0)
             self.obs_step_decode_weights.append(int(k))
             if self.record_events:
@@ -1059,6 +1067,9 @@ def run_ours(
         "batch_p90": _weighted_pct(sim_1e5.obs_batch_sizes, sim_1e5.obs_batch_weights, 90),
         "batch_max": float(max(sim_1e5.obs_batch_sizes)) if sim_1e5.obs_batch_sizes else 0.0,
         "batch_mean": _weighted_mean(sim_1e5.obs_batch_sizes, sim_1e5.obs_batch_weights),
+        "batch_tw_median": _weighted_pct(sim_1e5.obs_batch_time_sizes, sim_1e5.obs_batch_time_weights, 50),
+        "batch_tw_p90": _weighted_pct(sim_1e5.obs_batch_time_sizes, sim_1e5.obs_batch_time_weights, 90),
+        "batch_tw_mean": _weighted_mean(sim_1e5.obs_batch_time_sizes, sim_1e5.obs_batch_time_weights),
         "prefill_tok_median_pos": _pct(sim_1e5.obs_prefill_toks, 50),
         "prefill_tok_p90_pos": _pct(sim_1e5.obs_prefill_toks, 90),
         "prefill_tok_max": float(max(sim_1e5.obs_prefill_toks)) if sim_1e5.obs_prefill_toks else 0.0,
@@ -1372,6 +1383,7 @@ def run_serveloop_scenario(
                              compiler=comp, executor=ex, policy=policy)
 
     batch_sizes: list[int] = []
+    batch_dur_ms: list[float] = []
     prefill_toks_pos: list[int] = []
     prefill_toks_sum = 0
     prefill_iters = 0
@@ -1442,6 +1454,7 @@ def run_serveloop_scenario(
         # 5. Process slices: writes (prefill vs decode) & exact reads (private + exact hit prefix groups)
         b_size = len(sched.slices)
         batch_sizes.append(b_size)
+        batch_dur_ms.append(dur_ms)
         pf_toks = 0
         has_decode = False
         iter_written_toks = 0
@@ -1555,6 +1568,9 @@ def run_serveloop_scenario(
         "batch_p90": _pct(batch_sizes, 90),
         "batch_max": float(max(batch_sizes)) if batch_sizes else 0.0,
         "batch_mean": float(np.mean(batch_sizes)) if batch_sizes else 0.0,
+        "batch_tw_median": _weighted_pct(batch_sizes, batch_dur_ms, 50),
+        "batch_tw_p90": _weighted_pct(batch_sizes, batch_dur_ms, 90),
+        "batch_tw_mean": _weighted_mean(batch_sizes, batch_dur_ms),
         "prefill_tok_median_pos": _pct(prefill_toks_pos, 50),
         "prefill_tok_p90_pos": _pct(prefill_toks_pos, 90),
         "prefill_tok_max": float(max(prefill_toks_pos)) if prefill_toks_pos else 0.0,

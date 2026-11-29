@@ -22,8 +22,13 @@ def report_lines(rows, config, calibrations=()):
              "layer_major": "静态批次波（layer_major）", "hbm_decode": "生成的 KV 留在 HBM（hbm_decode）",
              "vllm_pool": "vLLM 空闲块池（vllm_pool，规范下不合法）"}
     kv_spec_note = f"；KV 规格 `{config['kv_spec']}`" if config.get("kv_spec") else ""
+    topo = config.get("topology", "ocp")
+    dies = config.get("dies", 64)
+    bpd = config.get("banks_per_die", 16)
+    banks = config.get("banks", dies * bpd)
     lines = ["# 寿命评估（解析稳态）", "",
              f"分配方式：{names[policy]}，分区 `{partition}`；读取方式 `{config['mode']}`{kv_spec_note}；"
+             f"拓扑 `{topo}`（{dies} die × {bpd} bank = {banks:,} bank），"
              f"每个 stack 容量 {config['capacity_gib']:g} GiB，{config['stacks']} 个 stack 分担请求，"
              f"tPROG {config['t_prog'] / 1e3:g} µs，tBERS {config['t_bers'] / 1e3:g} µs，"
              f"保持刷新间隔 {config['retention_s'] / 3600:g} h（0 表示关闭），持续读偏斜 h = {config['hot']:g}。", ""]
@@ -32,14 +37,20 @@ def report_lines(rows, config, calibrations=()):
     lines += ["", "下表每行是一个 stack 的稳态（写入速率、P/E 均按每个 stack 计）。P/E 每天按理想磨损均衡（AVGPEC）。"
               "“到 N 的天数”= N_PE / 每天 P/E。阈值步数 = X / (ppb × 读比例 × h)。写放大 = 编程页 / 主机 KV 页；"
               "擦除放大 = 擦除容量 / 编程页（dedicated 与 layer_major 大于 1）。等量 X：读扰刷新写入等于 KV 写入时的 X"
-              "（连续近似）。批是每个 stack 平均同时解码的请求数。", "",
-              "| 模型 | 格式 | 负载 | ppb | X | 批 | TPOT ms | TPOT′ ms | KV 写 GB/s | 读扰刷新 GB/s | 保持刷新 GB/s "
+              "（连续近似）。批是每个 stack 平均同时解码的请求数。写入干扰同时给出按 die 阻塞（保守端，§11.5）与"
+              "按 bank/plane 阻塞（乐观端）的 TPOT′ 与单步最大额外时延。", "",
+              "| 模型 | 格式 | 负载 | ppb | X | 批 | TPOT ms | TPOT′(die) ms | 最大单步(die) ms "
+              "| TPOT′(bank) ms | 最大单步(bank) ms | KV 写 GB/s | 读扰刷新 GB/s | 保持刷新 GB/s "
               "| 重放 GB/s | 编程 GB/s | 刷新/KV | 写放大 | 擦除放大 | P/E 每天 | "
               + " | ".join(f"到 {sci(limit)} 天" for limit in limits) + " | 阈值步数 | 刷新/请求 | 等量 X |",
-              "|" + "---|" * 3 + "---:|" * (18 + len(limits))]
+              "|" + "---|" * 3 + "---:|" * (21 + len(limits))]
     for row in rows:
         cells = [row["model"], row["format"], row["workload"], str(row["pages_per_block"]), sci(row["x"]),
-                 str(row["mean_batch"]), _fmt(row["mean_tpot_ms"]), _fmt(row["tpot_m5_ms"]),
+                 str(row["mean_batch"]), _fmt(row["mean_tpot_ms"]),
+                 _fmt(row.get("tpot_m5_die_ms", row["tpot_m5_ms"])),
+                 _fmt(row.get("max_step_extra_die_ms", row["max_step_extra_ms"])),
+                 _fmt(row.get("tpot_m5_bank_ms", row["tpot_m5_ms"])),
+                 _fmt(row.get("max_step_extra_bank_ms", row["max_step_extra_ms"])),
                  _fmt(row["kv_write_gb_s"], 3), _fmt(row["refresh_rd_gb_s"], 3), _fmt(row["refresh_ret_gb_s"], 3),
                  _fmt(row["replay_gb_s"], 3), _fmt(row["program_gb_s"], 3), _fmt(row["refresh_to_kv"]),
                  _fmt(row["wa"]), _fmt(row["erase_amp"]), _fmt(row["avg_pec_per_day"], 1)]
@@ -106,30 +117,40 @@ def sim_report_lines(rows, config, calibrations=()):
     if config["policy"] == "vllm_pool":
         extras.append(f"vLLM 重用 `{config.get('vllm_reuse', 'fifo')}`、空闲顺序 `{config.get('free_order', 'fresh')}`")
     extra_note = ("；" + "，".join(extras)) if extras else ""
+    topo = config.get("topology", "ocp")
+    dies = config.get("dies", 64)
+    bpd = config.get("banks_per_die", 16)
+    banks = config.get("banks", dies * bpd)
     lines = ["# 寿命评估（事件模拟）", "",
              f"分配方式：{SIM_NAMES[config['policy']]}，分区 `{config['partition']}`；读取方式 `{config['mode']}`；"
+             f"拓扑 `{topo}`（{dies} die × {bpd} bank = {banks:,} bank），"
              f"每个 stack 容量 {config['capacity_gib']:g} GiB，{config['stacks']} 个 stack 分担请求（模拟其中一个）；"
              f"tPROG {config['t_prog'] / 1e3:g} µs，tBERS {config['t_bers'] / 1e3:g} µs；"
              f"保持刷新间隔 {config['retention_s'] / 3600:g} h（0 表示关闭），持续读偏斜 h = {config['hot']:g}；"
              f"模拟 {config['hours']:g} h，前 {config['warmup_h']:g} h 预热不计入速率；"
              f"磨损分配 `{config['wear']}`，刷新 `{config['refresh']}`，空闲条目刷新时 `{config['refresh_idle']}`，"
-             f"回收 `{config['reclaim']}`，写入干扰 `{config['m5']}`（以 {config['block_unit']} 为阻塞单位）"
+             f"回收 `{config['reclaim']}`，写入干扰 `{config['m5']}`（主反馈以 {config['block_unit']} 为阻塞单位，同时报告 die 与 bank 口径）"
              f"{extra_note}。", ""]
     for w in config["workloads"]:
         lines.append(f"- 负载 {w.describe()}。来源：{w.source}")
     lines += ["", "下表每行是一次模拟（一个 stack，预热之后的速率）。P/E 每天取各段 PEC 的增量：平均即 AVGPEC，"
               "最大即 MAXPEC（第 5.9.2.17–18 节）；“到 N 的天数”= N_PE / 每天 P/E。写放大 = 编程页 / 主机 KV 页；"
-              "擦除放大 = 擦除的页 / 主机 KV 页。TPOT′ 含写入干扰（M5，滞后一个量子反馈到步时）。"
-              "“解析”两列是同一设置下 `--analytic` 的值，用来对照。", "",
-              "| 模型 | 格式 | 负载 | ppb | X | 批 | TPOT ms | TPOT′ ms | 最大单步拖慢 ms | KV 写 GB/s | 读扰刷新 GB/s "
+              "擦除放大 = 擦除的页 / 主机 KV 页。TPOT′ 含写入干扰（M5，滞后一个量子反馈到步时），同时给出按 die（保守端）"
+              "与按 bank/plane（乐观端）的均值与单步最大额外时延。“解析”两列是同一设置下 `--analytic` 的值，用来对照。", "",
+              "| 模型 | 格式 | 负载 | ppb | X | 批 | TPOT ms | TPOT′(die) ms | 最大单步(die) ms "
+              "| TPOT′(bank) ms | 最大单步(bank) ms | KV 写 GB/s | 读扰刷新 GB/s "
               "| 保持刷新 GB/s | 搬移 GB/s | 重放 GB/s | 编程 GB/s | 刷新/KV | 写放大 | 擦除放大 | P/E 每天（平均） "
               "| P/E 每天（最大） | " + " | ".join(f"到 {sci(limit)} 天（最大）" for limit in limits)
               + " | 驱逐 GB | 解析 P/E 每天 | 解析 刷新/KV |",
-              "|" + "---|" * 3 + "---:|" * (20 + len(limits))]
+              "|" + "---|" * 3 + "---:|" * (22 + len(limits))]
     for row in rows:
         cells = [row["model"], row["format"], row["workload"], str(row["pages_per_block"]), sci(row["x"]),
-                 _fmt(row["mean_batch"]), _fmt(row["mean_tpot_ms"]), _fmt(row["tpot_m5_ms"]),
-                 _fmt(row["max_step_extra_ms"]), _fmt(row["kv_write_gb_s"], 3), _fmt(row["refresh_rd_gb_s"], 3),
+                 _fmt(row["mean_batch"]), _fmt(row["mean_tpot_ms"]),
+                 _fmt(row.get("tpot_m5_die_ms", row["tpot_m5_ms"])),
+                 _fmt(row.get("max_step_extra_die_ms", row["max_step_extra_ms"])),
+                 _fmt(row.get("tpot_m5_bank_ms", row["tpot_m5_ms"])),
+                 _fmt(row.get("max_step_extra_bank_ms", row["max_step_extra_ms"])),
+                 _fmt(row["kv_write_gb_s"], 3), _fmt(row["refresh_rd_gb_s"], 3),
                  _fmt(row["refresh_ret_gb_s"], 3), _fmt(row["compaction_gb_s"], 3), _fmt(row["replay_gb_s"], 3),
                  _fmt(row["program_gb_s"], 3), _fmt(row["refresh_to_kv"]), _fmt(row["wa"]), _fmt(row["erase_wa"]),
                  _fmt(row["avg_pec_per_day"], 1), _fmt(row["max_pec_per_day"], 1)]

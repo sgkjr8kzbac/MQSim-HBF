@@ -31,8 +31,108 @@ def _read_metrics(comp_path, read_batches):
     return durs, last_done
 
 
+def _wave_lpas(cfg, wave_banks, offset):
+    """Host LPAs for ``wave_banks`` banks starting from die 0 plane 0 at plane-local ``offset``."""
+    units = cfg.units
+    if wave_banks == units:
+        return tuple(u + units * offset for u in range(units))
+    if cfg.address_map == "ocp":
+        return tuple(u + units * offset for u in range(wave_banks))
+    # Chip-as-plane (dies=1, planes=1): (channel=die, chip=plane)
+    lpas = []
+    for idx in range(wave_banks):
+        die, plane = divmod(idx, cfg.banks_per_die)
+        lpas.append(cfg.inverse((die, plane, 0, 0), k=offset))
+    return tuple(lpas)
+
+
+def _read_lpas(cfg, spec, layer):
+    """Host LPAs read in ``layer`` (all units, or same-die non-writing planes for partial-plane point)."""
+    if spec.get("read_other_planes_same_die"):
+        if cfg.address_map == "ocp":
+            return tuple(u + cfg.units * layer for u in range(1, cfg.banks_per_die))
+        return tuple(cfg.inverse((0, p, 0, 0), k=layer) for p in range(1, cfg.banks_per_die))
+    return tuple(u + cfg.units * layer for u in range(cfg.units))
+
+
+def _run_mqsim_topology(binary, tmp_root, cfg, spec, tag):
+    """Run probe, read-only, fifo, and read_first on ``cfg``; return (ro_ns, fifo_extra, rf_extra, fifo_stats)."""
+    units = cfg.units
+    ppb = cfg.pages_per_block
+    layers = spec["layers"]
+    gap_ns = spec["gap_ns"]
+    wave_banks = spec["wave_banks"]
+    prog_waves = spec["prog_waves"]
+    erase_waves = spec["erase_waves"]
+
+    t = 0
+    prefill = []
+    for p in range(layers):
+        reqs = tuple(Request(u + units * p, "W") for u in range(units))
+        prefill.append(Batch(-1, -1, len(prefill), t, reqs))
+        t += 10_000_000
+    for e in range(erase_waves):
+        blk = 1 + e
+        reqs = tuple(Request(lpa, "W") for lpa in _wave_lpas(cfg, wave_banks, blk * ppb))
+        prefill.append(Batch(-1, -1, len(prefill), t, reqs))
+        t += 10_000_000
+
+    probe_dir = tmp_root / f"{tag}-probe"
+    probe_batches = prefill + [Batch(0, 0, 0, t, tuple(Request(lpa, "R") for lpa in _read_lpas(cfg, spec, 0)))]
+    simulate(cfg, probe_batches, probe_dir, binary, hbf_write=True)
+    layer_read_solo_ns = _read_metrics(probe_dir / "completions.csv", [probe_batches[-1]])[0][0]
+
+    step_start = t + 20_000_000
+    ro_reads = []
+    ww_events = []
+
+    write_slots = []
+    next_prog_page = 0
+    for e in range(erase_waves):
+        blk = 1 + e
+        write_slots.append(("E", tuple(Request(lpa, "W") for lpa in _wave_lpas(cfg, wave_banks, blk * ppb))))
+    for _ in range(prog_waves - erase_waves):
+        blk = 1 + erase_waves + (next_prog_page // ppb)
+        pg = next_prog_page % ppb
+        next_prog_page += 1
+        write_slots.append(("W", tuple(Request(lpa, "W") for lpa in _wave_lpas(cfg, wave_banks, blk * ppb + pg))))
+
+    by_layer_writes = {l: [] for l in range(layers)}
+    for idx, item in enumerate(write_slots):
+        target_l = 0 if spec.get("burst_in_layer0") else (idx % layers)
+        by_layer_writes[target_l].append(item)
+
+    window_stride = max(gap_ns + layer_read_solo_ns + 50_000, 5_000_000)
+    for l in range(layers):
+        read_arrival = step_start + l * window_stride + max(gap_ns, 50_000)
+        if by_layer_writes[l]:
+            lead = gap_ns if gap_ns > 0 else 200
+            w_t = read_arrival - lead
+            for k_idx, (_, reqs) in enumerate(by_layer_writes[l]):
+                ww_events.append(Batch(0, l, k_idx, w_t + k_idx * 10, reqs))
+        r_batch = Batch(0, l, 100, read_arrival, tuple(Request(lpa, "R") for lpa in _read_lpas(cfg, spec, l)))
+        ro_reads.append(r_batch)
+        ww_events.append(r_batch)
+
+    ww_events.sort(key=lambda b: b.arrival_ns)
+
+    ro_dir = tmp_root / f"{tag}-ro"
+    simulate(cfg, prefill + ro_reads, ro_dir, binary, hbf_write=True)
+    ro_durs, _ = _read_metrics(ro_dir / "completions.csv", ro_reads)
+
+    fifo_dir = tmp_root / f"{tag}-fifo"
+    _, _, _, fifo_stats = simulate(cfg, prefill + ww_events, fifo_dir, binary, hbf_write=True, write_order="fifo")
+    fifo_durs, _ = _read_metrics(fifo_dir / "completions.csv", ro_reads)
+
+    rf_dir = tmp_root / f"{tag}-rf"
+    _, _, _, _ = simulate(cfg, prefill + ww_events, rf_dir, binary, hbf_write=True, write_order="read_first")
+    rf_durs, _ = _read_metrics(rf_dir / "completions.csv", ro_reads)
+
+    return sum(ro_durs), sum(a - b for a, b in zip(fifo_durs, ro_durs)), sum(a - b for a, b in zip(rf_durs, ro_durs)), fifo_stats, len(prefill)
+
+
 def run_point(binary, tmp_root, spec):
-    """Run read-only, with-writes (fifo), and with-writes (read_first) on MQSim and compare to interference.py."""
+    """Run die-blocking (ocp) and plane-blocking (chip-as-plane) on MQSim and compare to interference.py."""
     name = spec["name"]
     cfg = load(
         spec["topology"],
@@ -43,100 +143,30 @@ def run_point(binary, tmp_root, spec):
         coalesce_ns=spec.get("coalesce_ns", 5_000), read_plane_ns=spec.get("read_plane_ns", 0),
         cache_read=spec.get("cache_read", True),
     )
-    units = cfg.units
-    ppb = cfg.pages_per_block
+    dies = cfg.hbf_dies
+    banks_per_die = cfg.banks_per_die
+    mqsim_ro_ns, mqsim_fifo_extra, mqsim_rf_extra, fifo_stats, n_prefill = _run_mqsim_topology(
+        binary, tmp_root, cfg, spec, f"{name}-die"
+    )
+
+    # MQSim chip-as-plane contrast: each bank is an independent MQSim chip (per-plane blocking).
+    cfg_cap = load(
+        f"{dies}x{banks_per_die}",
+        blocks_per_plane=spec["blocks"], pages_per_block=spec["ppb"],
+        aggregate_gb_s=spec["gb_s"],
+        program_ns=spec["t_prog"], erase_ns=spec["t_bers"],
+        coalesce_ns=spec.get("coalesce_ns", 5_000),
+        cache_read=spec.get("cache_read", True),
+    )
+    _, cap_fifo_extra, cap_rf_extra, _, _ = _run_mqsim_topology(
+        binary, tmp_root, cfg_cap, spec, f"{name}-plane"
+    )
+
     layers = spec["layers"]
     gap_ns = spec["gap_ns"]
     wave_banks = spec["wave_banks"]
     prog_waves = spec["prog_waves"]
     erase_waves = spec["erase_waves"]
-
-    # Prefill step -1: write block 0 (pages 0..layers-1) for reads, and if erase_waves > 0 also
-    # write page 0 of target erase block(s) (block 1..) so rewriting page 0 triggers T-HBFW2 auto-erase.
-    t = 0
-    prefill = []
-    for p in range(layers):
-        reqs = tuple(Request(u + units * p, "W") for u in range(units))
-        prefill.append(Batch(-1, -1, len(prefill), t, reqs))
-        t += 10_000_000
-    for e in range(erase_waves):
-        blk = 1 + e
-        reqs = tuple(Request(u + units * (blk * ppb), "W") for u in range(wave_banks))
-        prefill.append(Batch(-1, -1, len(prefill), t, reqs))
-        t += 10_000_000
-
-    # Measure solo read duration of one layer.
-    probe_dir = tmp_root / f"{name}-probe"
-    probe_batches = prefill + [Batch(0, 0, 0, t, tuple(Request(u, "R") for u in range(units)))]
-    simulate(cfg, probe_batches, probe_dir, binary, hbf_write=True)
-    layer_read_solo_ns = _read_metrics(probe_dir / "completions.csv", [probe_batches[-1]])[0][0]
-
-    # Build step-0 trace: L layers; each layer l has an HBF-idle gap gap_ns before its read.
-    # For multi-layer traces where a write overflows a single layer's gap, we space layers by
-    # max(gap_ns, layer_pad_ns) when independent_layers=True so each layer's stall is measured
-    # cleanly without artificial open-loop timestamp pile-up, while writes STILL start exactly
-    # `gap_ns` before that layer's read!
-    step_start = t + 20_000_000
-    ro_reads = []
-    ww_events = []
-
-    write_slots = []
-    next_prog_page = 0
-    for e in range(erase_waves):
-        blk = 1 + e
-        write_slots.append(("E", tuple(Request(u + units * (blk * ppb), "W") for u in range(wave_banks))))
-    for _ in range(prog_waves - erase_waves):
-        blk = 1 + erase_waves + (next_prog_page // ppb)
-        pg = next_prog_page % ppb
-        next_prog_page += 1
-        write_slots.append(("W", tuple(Request(u + units * (blk * ppb + pg), "W") for u in range(wave_banks))))
-
-    by_layer_writes = {l: [] for l in range(layers)}
-    for idx, item in enumerate(write_slots):
-        target_l = 0 if spec.get("burst_in_layer0") else (idx % layers)
-        by_layer_writes[target_l].append(item)
-
-    # Space layer windows generously enough that one layer's overflow never bleeds into the next
-    # layer's read timestamp, while keeping the write-to-read lead time equal to exactly `gap_ns`
-    # (or 200 ns before read when gap_ns == 0 so the write arrives immediately ahead of the read).
-    window_stride = max(gap_ns + layer_read_solo_ns + 50_000, 5_000_000)
-    for l in range(layers):
-        read_arrival = step_start + l * window_stride + max(gap_ns, 50_000)
-        if by_layer_writes[l]:
-            lead = gap_ns if gap_ns > 0 else 200
-            w_t = read_arrival - lead
-            for k_idx, (_, reqs) in enumerate(by_layer_writes[l]):
-                # Space consecutive burst waves by 100 ns (within coalesce window? No: outside coalesce_ns
-                # if we want distinct waves, or distinct page offsets on the same block so T-PLANE lockstep
-                # naturally issues them as separate multi-plane program commands!).
-                ww_events.append(Batch(0, l, k_idx, w_t + k_idx * 10, reqs))
-        r_batch = Batch(0, l, 100, read_arrival, tuple(Request(u + units * l, "R") for u in range(units)))
-        ro_reads.append(r_batch)
-        ww_events.append(r_batch)
-
-    ww_events.sort(key=lambda b: b.arrival_ns)
-
-    # 1. Read-only run (exact same read trace, no step-0 writes)
-    ro_dir = tmp_root / f"{name}-ro"
-    simulate(cfg, prefill + ro_reads, ro_dir, binary, hbf_write=True)
-    ro_durs, _ = _read_metrics(ro_dir / "completions.csv", ro_reads)
-
-    # 2. With-writes (fifo)
-    fifo_dir = tmp_root / f"{name}-fifo"
-    _, _, _, fifo_stats = simulate(cfg, prefill + ww_events, fifo_dir, binary, hbf_write=True, write_order="fifo")
-    fifo_durs, _ = _read_metrics(fifo_dir / "completions.csv", ro_reads)
-
-    # 3. With-writes (read_first)
-    rf_dir = tmp_root / f"{name}-rf"
-    _, _, _, rf_stats = simulate(cfg, prefill + ww_events, rf_dir, binary, hbf_write=True, write_order="read_first")
-    rf_durs, _ = _read_metrics(rf_dir / "completions.csv", ro_reads)
-
-    mqsim_ro_ns = sum(ro_durs)
-    mqsim_fifo_extra = sum(a - b for a, b in zip(fifo_durs, ro_durs))
-    mqsim_rf_extra = sum(a - b for a, b in zip(rf_durs, ro_durs))
-
-    dies = cfg.channels * cfg.chips * cfg.dies
-    banks_per_die = cfg.planes
     step_in = {
         "programs": prog_waves * wave_banks,
         "erases": erase_waves * wave_banks,
@@ -159,12 +189,17 @@ def run_point(binary, tmp_root, spec):
         "prog_waves": prog_waves,
         "erase_waves": erase_waves,
         "ro_step_ns": mqsim_ro_ns,
-        "mqsim_fifo_extra_ns": mqsim_fifo_extra,
-        "analytic_fifo_ns": round(an_fifo["extra_step_ns"]),
-        "mqsim_read_first_extra_ns": mqsim_rf_extra,
-        "analytic_gaps_ns": round(an_gaps["extra_step_ns"]),
-        "analytic_gaps_max_ns": round(an_gaps["max_step_extra_ns"]),
-        "prog_cmds_fifo": fifo_stats["program_commands"] - len(prefill) * (dies if wave_banks == units else 1),
+        "mqsim_die_fifo_extra_ns": mqsim_fifo_extra,
+        "mqsim_die_rf_extra_ns": mqsim_rf_extra,
+        "mqsim_plane_fifo_extra_ns": cap_fifo_extra,
+        "mqsim_plane_rf_extra_ns": cap_rf_extra,
+        "analytic_fifo_die_ns": round(an_fifo["extra_step_die_ns"]),
+        "analytic_fifo_bank_ns": round(an_fifo["extra_step_bank_ns"]),
+        "analytic_gaps_die_ns": round(an_gaps["extra_step_die_ns"]),
+        "analytic_gaps_die_max_ns": round(an_gaps["max_step_extra_die_ns"]),
+        "analytic_gaps_bank_ns": round(an_gaps["extra_step_bank_ns"]),
+        "analytic_gaps_bank_max_ns": round(an_gaps["max_step_extra_bank_ns"]),
+        "prog_cmds_fifo": fifo_stats["program_commands"] - n_prefill * (dies if wave_banks == cfg.units else 1),
         "erases_issued": fifo_stats["erase_commands"],
     }
 
@@ -206,6 +241,10 @@ POINTS = [
     {"name": "P9_p2_coalesce_1ns", "topology": "ocp", "channels": 2, "chips": 2, "planes": 16,
      "blocks": 8, "ppb": 16, "gb_s": 100, "layers": 4, "t_prog": 100_000, "t_bers": 1_000_000,
      "gap_ns": 40_000, "wave_banks": 64, "prog_waves": 1, "erase_waves": 0, "coalesce_ns": 1},
+    # 10. Partial-plane wave (1 plane of die 0 writes while planes 1..15 of die 0 read): die vs plane contrast
+    {"name": "P10_partial_1plane_wave", "topology": "ocp", "channels": 2, "chips": 2, "planes": 16,
+     "blocks": 8, "ppb": 16, "gb_s": 100, "layers": 1, "t_prog": 100_000, "t_bers": 1_000_000,
+     "gap_ns": 40_000, "wave_banks": 1, "prog_waves": 1, "erase_waves": 0, "read_other_planes_same_die": True},
 ]
 
 
@@ -217,10 +256,10 @@ def main():
         for spec in POINTS:
             row = run_point(binary, tmp_root, spec)
             rows.append(row)
-            print(f"{row['point']:24s}  MQSim(fifo)={row['mqsim_fifo_extra_ns']:>9d}  "
-                  f"an(fifo)={row['analytic_fifo_ns']:>9d}  "
-                  f"MQSim(rf)={row['mqsim_read_first_extra_ns']:>9d}  "
-                  f"an(gaps)={row['analytic_gaps_ns']:>9d}")
+            print(f"{row['point']:24s}  MQ_die(rf)={row['mqsim_die_rf_extra_ns']:>8d}  "
+                  f"MQ_pln(rf)={row['mqsim_plane_rf_extra_ns']:>8d}  "
+                  f"an_die(gaps/max)={row['analytic_gaps_die_ns']:>7d}/{row['analytic_gaps_die_max_ns']:>7d}  "
+                  f"an_bnk(gaps/max)={row['analytic_gaps_bank_ns']:>7d}/{row['analytic_gaps_bank_max_ns']:>7d}")
     OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
     with OUT_CSV.open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))

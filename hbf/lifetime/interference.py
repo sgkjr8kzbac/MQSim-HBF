@@ -174,29 +174,11 @@ def _extra(mode, gaps, k, m, t_prog, t_bers, suspend_ns, step_ns, units):
     raise ValueError(f"mode must be one of {', '.join(MODES)}")
 
 
-def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, banks_per_die=16, block_unit="die"):
-    """Extra read time per decode step caused by programs and erases (see the module docstring).
-
-    Returns a dict: ``extra_step_ns``, ``extra_layer_ns`` (list, one per layer), ``max_step_extra_ns``
-    (a step that carries whole operations plus any unspread burst; an approximate p99), and the
-    inputs it derived: ``program_ops`` and ``erase_ops`` per unit and step, ``busy_ns`` (W),
-    ``idle_ns`` (G), ``overflow_ns`` (suspend: work that does not fit in idle time).
-    """
-    if mode not in MODES:
-        raise ValueError(f"mode must be one of {', '.join(MODES)}")
-    if t_prog < 0 or t_bers < 0:
-        raise ValueError("t_prog and t_bers must be non-negative")
-    step = dict(step_inputs)
+def _eval_unit(mode, gaps, programs, erases, burst, wave, t_prog, t_bers, suspend_ns, step_ns,
+               dies, banks_per_die, block_unit):
     units, per_unit = blocking_units(dies, banks_per_die, block_unit)
-    gaps = _gaps(step)
-    wave = step.get("wave_banks", dies * banks_per_die)
-    programs, erases = float(step.get("programs", 0) or 0), float(step.get("erases", 0) or 0)
-    burst = float(step.get("burst_programs", 0) or 0)
-    if programs < 0 or erases < 0 or burst < 0:
-        raise ValueError("programs, erases and burst_programs must be non-negative")
     k = unit_ops(programs, wave, units, per_unit)
     m = unit_ops(erases, wave, units, per_unit)
-    step_ns = step.get("step_ns")
     extra, overflow = _extra(mode, gaps, k, m, t_prog, t_bers, suspend_ns, step_ns, units)
     k_max = (math.ceil(k - 1e-12) if k > 0 else 0) + unit_ops(burst, wave, units, per_unit)
     m_max = math.ceil(m - 1e-12) if m > 0 else 0
@@ -205,8 +187,41 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
     else:
         worst = float(_extra(mode, gaps, k_max, m_max, t_prog, t_bers, suspend_ns, step_ns, units)[0].sum())
     total = float(extra.sum())
+    return total, extra, max(worst, total), k, m, overflow
+
+
+def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, banks_per_die=16, block_unit="die"):
+    """Extra read time per decode step caused by programs and erases (see the module docstring).
+
+    Returns a dict: ``extra_step_ns``, ``extra_layer_ns`` (list, one per layer), ``max_step_extra_ns``
+    (a step that carries whole operations plus any unspread burst; an approximate p99), companion
+    both-blocking-unit metrics (``extra_step_die_ns``, ``max_step_extra_die_ns``,
+    ``extra_step_bank_ns``, ``max_step_extra_bank_ns``), and the derived inputs: ``program_ops`` and
+    ``erase_ops`` per unit and step, ``busy_ns`` (W), ``idle_ns`` (G), ``overflow_ns``.
+    """
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {', '.join(MODES)}")
+    if t_prog < 0 or t_bers < 0:
+        raise ValueError("t_prog and t_bers must be non-negative")
+    step = dict(step_inputs)
+    blocking_units(dies, banks_per_die, block_unit)
+    gaps = _gaps(step)
+    wave = step.get("wave_banks", dies * banks_per_die)
+    programs, erases = float(step.get("programs", 0) or 0), float(step.get("erases", 0) or 0)
+    burst = float(step.get("burst_programs", 0) or 0)
+    if programs < 0 or erases < 0 or burst < 0:
+        raise ValueError("programs, erases and burst_programs must be non-negative")
+    step_ns = step.get("step_ns")
+    die_res = _eval_unit(mode, gaps, programs, erases, burst, wave, t_prog, t_bers, suspend_ns, step_ns,
+                         dies, banks_per_die, "die")
+    bank_res = _eval_unit(mode, gaps, programs, erases, burst, wave, t_prog, t_bers, suspend_ns, step_ns,
+                          dies, banks_per_die, "bank")
+    total, extra, max_extra, k, m, overflow = die_res if block_unit == "die" else bank_res
     return {"extra_step_ns": total, "extra_layer_ns": [float(value) for value in extra],
-            "max_step_extra_ns": max(worst, total), "program_ops": k, "erase_ops": m,
+            "max_step_extra_ns": max_extra,
+            "extra_step_die_ns": die_res[0], "max_step_extra_die_ns": die_res[2],
+            "extra_step_bank_ns": bank_res[0], "max_step_extra_bank_ns": bank_res[2],
+            "program_ops": k, "erase_ops": m,
             "busy_ns": k * t_prog + m * t_bers, "idle_ns": float(gaps.sum()), "overflow_ns": overflow}
 
 
@@ -253,11 +268,57 @@ def _float(text):
     return None if text in (None, "") else float(text)
 
 
+def _infer_geometry(run_dir, topology=None, dies=None, banks_per_die=None, wave_banks=None, page_bytes=None):
+    """Resolve ``(dies, banks_per_die, wave_banks, page_bytes)`` from explicit args, topology, or run_dir."""
+    from ..device.config import load as load_cfg
+    d_def, bpd_def, pb_def = 64, 16, 4096
+    if topology is not None:
+        cfg = load_cfg(topology)
+        d_def, bpd_def, pb_def = cfg.hbf_dies, cfg.banks_per_die, cfg.page_bytes
+    else:
+        p_path = Path(run_dir) / "parameters.json"
+        if p_path.is_file():
+            p = json.loads(p_path.read_text())
+            ch, chips = int(p.get("channels", 32)), int(p.get("chips", 2))
+            d_cnt, pl = int(p.get("dies", 1)), int(p.get("planes", 16))
+            pb_def = int(p.get("page_bytes", 4096))
+            if d_cnt == 1 and pl == 1:
+                d_def, bpd_def = ch, chips
+            else:
+                d_def, bpd_def = ch * chips * d_cnt, pl
+    d_val = d_def if dies is None else dies
+    bpd_val = bpd_def if banks_per_die is None else banks_per_die
+    wb_val = d_val * bpd_val if wave_banks is None else wave_banks
+    pb_val = pb_def if page_bytes is None else page_bytes
+    return d_val, bpd_val, wb_val, pb_val
+
+
+def _fixed_point(tpot, gaps, *, mode, write_gb_s, erases_per_s, programs_per_step, erases_per_step,
+                 t_prog, t_bers, suspend_ns, wave_banks, page_bytes, dies, banks_per_die, block_unit, iterations):
+    current, result, converged = tpot, None, False
+    for _ in range(iterations):
+        load = {"programs": programs_per_step + write_gb_s * 1e9 / page_bytes * current / 1e9,
+                "erases": erases_per_step + erases_per_s * current / 1e9,
+                "wave_banks": wave_banks, "gaps_ns": gaps, "step_ns": current}
+        result = interference(load, mode, t_prog, t_bers, suspend_ns, dies, banks_per_die, block_unit)
+        following = tpot + result["extra_step_ns"]
+        if abs(following - current) <= 1e-6 * tpot:
+            current, converged = following, True
+            break
+        if following > 1e3 * tpot:
+            break
+        current = following
+    return (current if converged else math.inf), converged, load, result
+
+
 def retime(run_dir, *, mode="gaps", write_gb_s=0.0, erases_per_s=0.0, programs_per_step=0.0,
-           erases_per_step=0.0, t_prog=None, t_bers=None, suspend_ns=None, wave_banks=1024, page_bytes=4096,
-           dies=64, banks_per_die=16, block_unit="die", iterations=500):
+           erases_per_step=0.0, t_prog=None, t_bers=None, suspend_ns=None, wave_banks=None, page_bytes=None,
+           dies=None, banks_per_die=None, topology=None, block_unit="die", iterations=500):
     """interference_steps rows for a finished phase A run with the system model.
 
+    Reports both conservative die-level blocking (OCP §11.5) and optimistic bank/plane-level
+    blocking alongside tail latency ``max_step_extra_ns``. Primary columns (``tpot_m5_ns``,
+    ``extra_step_ns``, ``max_step_extra_ns``) reflect ``block_unit`` (default ``die``).
     Time-driven loads (``write_gb_s``, ``erases_per_s``) scale with TPOT', so TPOT' is a fixed point
     TPOT' = TPOT + extra(load x TPOT'); step-driven loads (``*_per_step``) do not. A load that
     the idle time cannot absorb has no fixed point and gets an infinite TPOT'.
@@ -266,6 +327,9 @@ def retime(run_dir, *, mode="gaps", write_gb_s=0.0, erases_per_s=0.0, programs_p
     params = json.loads(PARAMETERS.read_text())
     t_prog = params["program_ns"] if t_prog is None else t_prog
     t_bers = params["erase_ns"] if t_bers is None else t_bers
+    dies, banks_per_die, wave_banks, page_bytes = _infer_geometry(
+        run_dir, topology=topology, dies=dies, banks_per_die=banks_per_die,
+        wave_banks=wave_banks, page_bytes=page_bytes)
     meta = json.loads((run_dir / "meta.json").read_text())
     system = meta.get("system") or {}
     overlap = system.get("overlap") or "serial"
@@ -284,44 +348,62 @@ def retime(run_dir, *, mode="gaps", write_gb_s=0.0, erases_per_s=0.0, programs_p
         attn = [float(row["attn_staged_ns" if staged else "attn_ns"]) for row in rows]
         gaps = hbf_gaps(h, pre, attn, post, overlap, staged)
         gaps[0] += max(0.0, tpot - sum(h) - sum(gaps))  # lm_head and layer overheads
-        current, result, converged = tpot, None, False
-        for _ in range(iterations):
-            load = {"programs": programs_per_step + write_gb_s * 1e9 / page_bytes * current / 1e9,
-                    "erases": erases_per_step + erases_per_s * current / 1e9,
-                    "wave_banks": wave_banks, "gaps_ns": gaps, "step_ns": current}
-            result = interference(load, mode, t_prog, t_bers, suspend_ns, dies, banks_per_die, block_unit)
-            following = tpot + result["extra_step_ns"]
-            if abs(following - current) <= 1e-6 * tpot:
-                current, converged = following, True
-                break
-            if following > 1e3 * tpot:
-                break
-            current = following
+        by_unit = {}
+        for unit in BLOCK_UNITS:
+            by_unit[unit] = _fixed_point(
+                tpot, gaps, mode=mode, write_gb_s=write_gb_s, erases_per_s=erases_per_s,
+                programs_per_step=programs_per_step, erases_per_step=erases_per_step,
+                t_prog=t_prog, t_bers=t_bers, suspend_ns=suspend_ns, wave_banks=wave_banks,
+                page_bytes=page_bytes, dies=dies, banks_per_die=banks_per_die,
+                block_unit=unit, iterations=iterations)
+        current, converged, load, result = by_unit[block_unit]
+        t_die, c_die, _, r_die = by_unit["die"]
+        t_bank, c_bank, _, r_bank = by_unit["bank"]
         out.append({"step": step, "mode": mode, "tpot_ns": tpot,
-                    "tpot_m5_ns": current if converged else math.inf,
+                    "tpot_m5_ns": current,
                     "extra_step_ns": result["extra_step_ns"] if converged else math.inf,
                     "max_step_extra_ns": result["max_step_extra_ns"] if converged else math.inf,
+                    "tpot_m5_die_ns": t_die,
+                    "extra_step_die_ns": r_die["extra_step_ns"] if c_die else math.inf,
+                    "max_step_extra_die_ns": r_die["max_step_extra_ns"] if c_die else math.inf,
+                    "tpot_m5_bank_ns": t_bank,
+                    "extra_step_bank_ns": r_bank["extra_step_ns"] if c_bank else math.inf,
+                    "max_step_extra_bank_ns": r_bank["max_step_extra_ns"] if c_bank else math.inf,
                     "programs_per_step": load["programs"],
                     "erases_per_step": load["erases"], "busy_ns": result["busy_ns"], "idle_ns": result["idle_ns"],
                     "overflow_ns": result["overflow_ns"], "t_prog_ns": t_prog, "t_bers_ns": t_bers,
-                    "suspend_ns": suspend_ns, "wave_banks": wave_banks, "block_unit": block_unit})
+                    "suspend_ns": suspend_ns, "dies": dies, "banks_per_die": banks_per_die,
+                    "wave_banks": wave_banks, "block_unit": block_unit})
     return out
 
 
 def report_lines(rows, mode, write_gb_s, erases_per_s):
+    first = rows[0] if rows else {}
+    dies = first.get("dies", 64)
+    bpd = first.get("banks_per_die", 16)
+    total_banks = dies * bpd
     lines = ["# 写入与擦除对读的干扰（M5）", "",
-             f"模式 `{mode}`，写入 {write_gb_s:g} GB/s，擦除 {erases_per_s:g} 块/s。"
-             "OCP v0.7.0 没有编程或擦除挂起（suspend）；第 11.5 节只要求刷新命令与读命令不同时发往同一个 die，"
-             "因此默认阻塞单位是 die（16 个 bank）。", "",
-             "| Step | TPOT ms | TPOT′ ms | 每步额外 µs | 单步最大额外 µs | 每步编程页 | 每步擦除块 |",
-             "|---:|---:|---:|---:|---:|---:|---:|"]
+             f"模式 `{mode}`，写入 {write_gb_s:g} GB/s，擦除 {erases_per_s:g} 块/s，"
+             f"几何 {dies} die × {bpd} bank = {total_banks:,} bank。"
+             "OCP v0.7.0 没有编程或擦除挂起（suspend）；第 11.5 节要求刷新命令与读命令不同时发往同一个 die，"
+             "以下同时给出按 die 阻塞（保守端）与按 bank/plane 阻塞（乐观端）两种口径的均值和单步最大额外时延。", "",
+             "| Step | TPOT ms | TPOT′(die) ms | 每步额外(die) µs | 单步最大(die) µs | "
+             "TPOT′(bank) ms | 每步额外(bank) µs | 单步最大(bank) µs | 每步编程页 | 每步擦除块 |",
+             "|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for row in rows:
-        lines.append(f"| {row['step']} | {row['tpot_ns'] / 1e6:.3f} | {row['tpot_m5_ns'] / 1e6:.3f} | "
-                     f"{row['extra_step_ns'] / 1e3:.1f} | {row['max_step_extra_ns'] / 1e3:.1f} | "
-                     f"{row['programs_per_step']:.1f} | {row['erases_per_step']:.3f} |")
+        lines.append(
+            f"| {row['step']} | {row['tpot_ns'] / 1e6:.3f} | "
+            f"{row.get('tpot_m5_die_ns', row['tpot_m5_ns']) / 1e6:.3f} | "
+            f"{row.get('extra_step_die_ns', row['extra_step_ns']) / 1e3:.1f} | "
+            f"{row.get('max_step_extra_die_ns', row['max_step_extra_ns']) / 1e3:.1f} | "
+            f"{row.get('tpot_m5_bank_ns', row['tpot_m5_ns']) / 1e6:.3f} | "
+            f"{row.get('extra_step_bank_ns', row['extra_step_ns']) / 1e3:.1f} | "
+            f"{row.get('max_step_extra_bank_ns', row['max_step_extra_ns']) / 1e3:.1f} | "
+            f"{row['programs_per_step']:.1f} | {row['erases_per_step']:.3f} |"
+        )
     lines += ["", "假设：", "",
-              "- 编程、擦除按波次进行；条带化写入一个波次覆盖全部 1,024 个 bank，每个 die 阻塞一次 tPROG（或 tBERS）。",
-              "- 每层读都覆盖所有 die，所以最忙的 die 决定延迟。",
+              f"- 编程、擦除按波次进行；条带化写入一个波次覆盖全部 {total_banks:,} 个 bank，按 die 阻塞时每 die 阻塞一次 tPROG（或 tBERS）。",
+              "- 每层读都覆盖所有 die，所以最忙的阻塞单元决定延迟。",
               "- 时间驱动的负载（GB/s、块/s）随 TPOT′ 增长，取不动点；不动点不存在时 TPOT′ 记为无穷大。",
               "- tPROG、tBERS 默认值取自 hbf/configs/parameters.json（SPLASH 表 1：100 µs、1 ms）。"]
     return lines
@@ -339,15 +421,20 @@ def main(argv=None):
     parser.add_argument("--suspend-ns", type=float, help="suspend latency (suspend mode; product specific)")
     parser.add_argument("--program-ns", type=float, help="tPROG (default from hbf/configs/parameters.json)")
     parser.add_argument("--erase-ns", type=float, help="tBERS (default from hbf/configs/parameters.json)")
-    parser.add_argument("--wave-banks", type=int, default=1024, help="banks per write wave (default 1024)")
-    parser.add_argument("--block-unit", choices=BLOCK_UNITS, default="die")
+    parser.add_argument("--topology", help="optional topology preset (default: inferred from RUN_DIR/parameters.json)")
+    parser.add_argument("--dies", type=int, help="override HBF die count")
+    parser.add_argument("--banks-per-die", type=int, help="override HBF banks per die")
+    parser.add_argument("--wave-banks", type=int, help="banks per write wave (default: dies * banks_per_die)")
+    parser.add_argument("--block-unit", choices=BLOCK_UNITS, default="die",
+                        help="primary blocking unit for tpot_m5_ns (both die and bank are always reported)")
     parser.add_argument("--output", type=Path, help="output directory (default: RUN_DIR)")
     args = parser.parse_args(argv)
     try:
         rows = retime(args.run_dir, mode=args.mode, write_gb_s=args.write_gb_s, erases_per_s=args.erases_per_s,
                       programs_per_step=args.programs_per_step, erases_per_step=args.erases_per_step,
                       t_prog=args.program_ns, t_bers=args.erase_ns, suspend_ns=args.suspend_ns,
-                      wave_banks=args.wave_banks, block_unit=args.block_unit)
+                      wave_banks=args.wave_banks, dies=args.dies, banks_per_die=args.banks_per_die,
+                      topology=args.topology, block_unit=args.block_unit)
     except (OSError, KeyError, ValueError) as error:
         parser.error(str(error))
     output = args.output or args.run_dir

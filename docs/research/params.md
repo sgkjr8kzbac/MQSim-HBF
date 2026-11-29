@@ -38,7 +38,7 @@ Local text: `scratchpad/hbf-spec.txt`. Spec dated 03 AUG 2026.
 | Write granularity / ordering | 4 KiB writes. Addresses consecutive within a NAND block, no skipping. Auto-erase when page 0 (WL-0, STR-0) of a block is written. | §5.4.1 items 3, 4, 5, 9 | [P] |
 | NAND block size (pages per block) | "defined in the product specification" | §5.4.1 item 9 | [P] |
 | Read granularity | 64 B to 4 KiB, must not cross a 4 KiB page. 2 cache buffers per bank. Strict sense order within a bank. | §4.1, §5.3.1 items 5–7 | [P] |
-| Stack organisation | 16 host channels. 16-die stack (8-high for grade 1). Table 3: "16 dies/cube, 16 banks/channel, 4096 B page, 512 GiB". §4.6 / Fig. 4 example: 16 banks/die, 4 dies per host channel, so 1,024 banks per stack (what the repo models). | §4, §4.2 Table 3, §4.6 (Fig. 4), Table 4 | [P] |
+| Stack organisation | **Spec-internal inconsistency**: Table 3 (p. 16: "16 dies/cube, 16 banks/channel") and §4.3 (p. 18) imply 256 banks/stack, whereas §4.6 and Fig. 4 (p. 23, marked "for example") show 16 host channels × 4 dies/channel × 16 banks/die = 1,024 banks/stack. Surveyed HBF papers all use 16 dies × 25–96 planes (512–1,024 planes/stack; none use 256). Repo does not add a 256-bank preset; it sweeps `ocp` (64 dies × 16 banks = 1,024), `ocp-16x64` (16 dies × 64 banks = 1,024, SPLASH grouping), and `ocp-16x32` (16 dies × 32 banks = 512, FLINT/HBFlex grouping). **Assumption for `ocp-16x64` / `ocp-16x32`**: 1 die per host channel, §4.6 die bits empty (0 bits), bank bits = `log2(banks_per_die)` (6 / 5 bits) [D]. | §4, §4.2 Table 3 (p. 16), §4.3 (p. 18), §4.6 Fig. 4 (p. 23), Table 4 | [P]/[D] |
 | Host bandwidth grades | 0.384 / 1.536 / 3.072 TB/s per stack (UCIe x64 at 8 / 16 / 32 GT/s, 75 % AXI efficiency) | §4.2 Tables 2, 4 | [P] |
 | Capacity | "512 GiB density or higher" per stack | §4, Table 3 | [P] |
 | Positioning | "8x to 16x of the capacity of HBM, while delivering the same read bandwidth" | §3 (Introduction) | [P] |
@@ -48,6 +48,7 @@ Local text: `scratchpad/hbf-spec.txt`. Spec dated 03 AUG 2026.
 | Read disturb | "Product Specific". Host refreshes a block after X reads. Base die keeps a per-block page-read counter. CECC/UECC carry "Read Count > Max_Read_Threshold". | Table 33 note 3, §4.4, §11.5, §11.5.1.4–5, §5.5 Table 12 | [P] |
 | Lifespan / UBER / MTBF | 10 years or endurance indicator 100 %. UBER 1e-16. MTBF 20 M h, AFR 0.04 %. | §9 Table 33 | [P] |
 | Garbage collection | None. Only zone remapping for wear levelling, at block-multiple granularity. | §11.4, §11.4.1 | [P] |
+| Refresh / read blocking | When interleaving refresh with host work, the host "shall ensure that refresh commands and read commands are not issued to the same die at the same time" (no program/erase suspend in spec). Repo reports **both** die-level blocking (conservative bound, §11.5) and bank/plane-level blocking (optimistic bound matching papers such as SPLASH §5). | §11.5 (p. 118) | [P] |
 | tR, tPROG, tBERS, planes per die | Not given | — | [P] |
 
 ## 1. HBF and NAND timing and geometry

@@ -28,6 +28,17 @@ from .parse import (
 
 HBFSIM_OCP_CFG = CONFIG_DIR / "hbfsim-ocp.cfg"
 DEFAULT_OOB_BYTES = 224
+# Frozen HBFSim fine-v1 frontend overlay (configs/overlays/hbf/frontend/fine-v1.cfg).
+FINE_V1_OVERLAY: dict[str, object] = {
+    "hbf-mapping-compute-workers": 64,
+    "hbf-read-buffer-coalescing": "true",
+    "hbf-read-mshr-entries-per-stack": "auto",
+    "hbf-read-mshr-targets-per-entry": 64,
+    "hbf-read-mshr-check-ns": 0.03125,
+    "hbf-read-mshr-admission-timed": "true",
+    "hbf-ingress-buffer-tags": "true",
+    "hbf-write-buffer-shared-hbm": "true",
+}
 
 
 def _channel_raw_bw_gb_s(cfg, geom: HbfSimGeometry, oob_bytes: int = DEFAULT_OOB_BYTES) -> float:
@@ -45,6 +56,7 @@ def write_config(
     die_blocking: bool = False,
     match_core_bw: bool = True,
     initial_free_blocks_erased: bool = False,
+    fine_v1: bool = False,
     overrides: dict[str, object] | None = None,
 ) -> HbfSimGeometry:
     """Generate a raw-physical HBFSim ``.cfg`` file corresponding to ``cfg``."""
@@ -92,6 +104,8 @@ def write_config(
         "hbf-initial-free-blocks-erased": "true" if initial_free_blocks_erased else "false",
         "hbf-die-blocking": "true" if die_blocking else "false",
     }
+    if fine_v1:
+        kv.update(FINE_V1_OVERLAY)
     if overrides:
         for k, v in overrides.items():
             if isinstance(v, bool):
@@ -280,6 +294,7 @@ def simulate_batches(
     die_blocking: bool = False,
     match_core_bw: bool = True,
     initial_free_blocks_erased: bool = False,
+    fine_v1: bool = False,
     static_blocks: int | None = None,
     published_blocks: int | None = None,
     heatmap_bins: int = 0,
@@ -304,6 +319,7 @@ def simulate_batches(
         die_blocking=die_blocking,
         match_core_bw=match_core_bw,
         initial_free_blocks_erased=initial_free_blocks_erased,
+        fine_v1=fine_v1,
         overrides=overrides,
     )
     if write_replay:
@@ -404,7 +420,10 @@ def simulate_batches(
     if collect_completions:
         stats["completions"] = all_completions
 
-    ver = version(patches=["0001-die-blocking.patch"] if die_blocking else [])
+    enabled_patches = ["0002-relax-geometry-limits.patch"]
+    if die_blocking:
+        enabled_patches.insert(0, "0001-die-blocking.patch")
+    ver = version(patches=enabled_patches)
     dump(directory / "meta.json", {
         "backend": "hbfsim",
         "hbfsim_commit": ver["hbfsim_commit"],
@@ -412,6 +431,7 @@ def simulate_batches(
         "binary_sha256": sha256(binary),
         "geometry": asdict(geom),
         "die_blocking": die_blocking,
+        "fine_v1": fine_v1,
         "cls_counts": stats["cls_counts"],
     })
     dump(directory / "statistics.json", {k: v for k, v in stats.items() if k != "completions"})
@@ -426,6 +446,7 @@ def simulate_trace(cfg, trace, directory: Path, **kwargs):
     from .convert import convert_trace
 
     speed_grade = kwargs.pop("speed_grade", None)
+    read_bytes = kwargs.pop("read_bytes", "burst")
     geom = hbfsim_geometry(cfg, speed_grade=speed_grade)
-    converted = convert_trace(cfg, trace, geom=geom)
+    converted = convert_trace(cfg, trace, geom=geom, read_bytes=read_bytes)
     return simulate_batches(cfg, converted, directory, **kwargs)
