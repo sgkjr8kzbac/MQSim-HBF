@@ -40,7 +40,6 @@ stays in HBM (staging) and is written when it fills, like every generated page, 
 request's write stream. Snapshot reads cover each request's live full pages; the staged tail (under
 one page per head and tensor) is left out.
 """
-import hashlib
 from dataclasses import dataclass, field, replace
 from random import Random
 
@@ -50,6 +49,7 @@ from ...device.address import block_and_page, join_stacks, place
 from ..trace.synthetic import share
 from ..trace.tokens import Access
 from .layouts import LAYOUTS, Layout
+from .policy import PREFIX_SCOPES, STACK_ASSIGNMENTS, STACK_POLICIES, choose_partition, frontier_bucket, prefix_key
 from .tensors import Shape, default_tensors
 
 ALLOCATIONS = ("dedicated", "packed", "vllm_pool")
@@ -58,9 +58,6 @@ FLUSH_ORDERS = ("layer", "rotate")
 ALIGNS = ("stagger", "row")
 FRONTIERS = ("single", "class", "output_len", "start_time")
 PREFIX_READS = ("coalesced", "per_request")
-PREFIX_SCOPES = ("stack", "global")
-STACK_POLICIES = ("striped", "per_request")
-STACK_ASSIGNMENTS = ("least_loaded", "hash")
 OCP_BANKS_PER_DIE = 16
 OCP_DIES_PER_HOST = 4
 
@@ -136,16 +133,6 @@ class BatchSpec:
             from ...registry import REGISTRY
             REGISTRY.get_hook("placement_k7", required=True).validate_spec(self)
 
-
-
-def _hash_stack(key, stacks):
-    """Deterministic stack index in ``[0, stacks)`` from a request/conversation key."""
-    if isinstance(key, int):
-        raw = str(key).encode("utf-8")
-    else:
-        raw = str(key).encode("utf-8")
-    digest = hashlib.blake2b(raw, digest_size=8).digest()
-    return int.from_bytes(digest, "little") % stacks
 
 
 def partition_geometry(cfg, partition, stack_policy="striped"):
@@ -853,27 +840,13 @@ class Segments(Placer):
         super().run(timeline)
 
     def _choose_partition(self, r):
-        """Select partition ``p`` for request ``r`` (stack-first for ``per_request``, least-loaded intra-partition)."""
-        if self.cfg.stacks > 1 and self.spec.stack_policy == "per_request":
-            if self.spec.stack_assign == "hash":
-                req = self.spec.requests[r]
-                if req.key is not None:
-                    key = req.key
-                elif self.spec.prefix_tokens > 0:
-                    key = r % self.spec.prefix_groups
-                else:
-                    key = r
-                st = _hash_stack(key, self.cfg.stacks)
-            else:
-                stack_loads = [
-                    sum(self.load[s * self.intra_parts:(s + 1) * self.intra_parts])
-                    for s in range(self.cfg.stacks)
-                ]
-                st = min(range(self.cfg.stacks), key=lambda s: (stack_loads[s], s))
-            lo = st * self.intra_parts
-            hi = lo + self.intra_parts
-            return min(range(lo, hi), key=lambda q: (self.load[q], q))
-        return min(range(self.parts), key=lambda q: (self.load[q], q))
+        spec = self.spec
+        stacks = self.cfg.stacks if spec.stack_policy == "per_request" else 1
+        key = None
+        if stacks > 1 and spec.stack_assign == "hash":
+            req = spec.requests[r]
+            key = req.key if req.key is not None else (r % spec.prefix_groups if spec.prefix_tokens else r)
+        return choose_partition(self.load, stacks=stacks, stack_policy=spec.stack_policy, hash_key=key)
 
     def _class_of(self, t):
         if self.spec.frontiers != "class":
@@ -881,14 +854,13 @@ class Segments(Placer):
         return "short" if self.meta[t].short_lived else "long"
 
     def _bucket_of(self, r):
-        if self.spec.frontiers == "output_len":
-            gen = self.spec.requests[r].generated
-            return sum(1 for b in self.spec.lifetime_bucket_bounds if gen > b)
-        if self.spec.frontiers == "start_time":
-            longest = max(req.generated for req in self.spec.requests)
-            admitted = longest - self.spec.requests[r].generated
-            return admitted // self.spec.lifetime_bucket_window
-        return 0
+        request = self.spec.requests[r]
+        longest = max(req.generated for req in self.spec.requests) if self.spec.frontiers == "start_time" else 0
+        bucket, _ = frontier_bucket(
+            self.spec.frontiers, start=longest - request.generated, output=request.generated,
+            bounds=self.spec.lifetime_bucket_bounds, window=self.spec.lifetime_bucket_window,
+        )
+        return bucket
 
     def _frontier_key(self, r, cls):
         if self.spec.allocation == "packed":
@@ -1023,7 +995,7 @@ class Segments(Placer):
             req_st = p // self.intra_parts
             if self.spec.prefix_tokens > 0:
                 g = r % self.spec.prefix_groups
-                pref_key = (req_st, g) if self.spec.prefix_scope == "stack" else g
+                pref_key = prefix_key(g, req_st, self.cfg.stacks, self.spec.stack_policy, self.spec.prefix_scope)
                 self._write_prefix(r, g, p=p, pref_key=pref_key)
                 self._alias_prefix_to_request(r, g, pref_key=pref_key, req_stack=req_st)
         else:

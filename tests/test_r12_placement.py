@@ -496,3 +496,23 @@ def test_lifetime_cli_accepts_timed_prefill_and_rejects_missing_link():
         "arrival", .25, 409_600)
     with pytest.raises(ValueError, match="prefill_transfer_gb_s"):
         SimOptions(prefill_write_model="arrival")
+
+
+def test_verification_timeline_uses_bucketed_frontiers_and_requires_one_stack(prefill_geometry):
+    from dataclasses import replace
+
+    cfg, geo = prefill_geometry
+    workload = scripted([
+        {"arrival": 0, "input": 64, "output": 2},
+        {"arrival": 0, "input": 64, "output": 16},
+    ], max_batch=2)
+    for bucket, expected in (("none", 1), ("output_len", 2)):
+        trace, _ = build_timeline(cfg, geo, workload, steps=2, step_s=.01,
+                                  lifetime_bucket=bucket, lifetime_bucket_bounds=(4,))
+        segment_size = cfg.units * cfg.pages_per_block
+        segments = {int(page) // segment_size for chunk in trace.chunks
+                    for page in chunk.lpa[(chunk.op == "W") & (chunk.cls == "prefill")]}
+        assert len(segments) == expected
+
+    with pytest.raises(ValueError, match="one stack only"):
+        build_timeline(replace(cfg, stacks=2), geo, workload, steps=2, step_s=.01)

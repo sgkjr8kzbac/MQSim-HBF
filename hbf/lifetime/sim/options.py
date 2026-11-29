@@ -2,6 +2,7 @@
 import math
 from dataclasses import dataclass
 
+from ...frontend.kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, STACK_ASSIGNMENTS, STACK_POLICIES
 from ..geometry import CAUSES
 from ..interference import MODES as M5_MODES, WRITE_MODELS
 
@@ -9,13 +10,9 @@ SIM_POLICIES = ("packed", "dedicated", "hbm_decode", "vllm_pool")
 WEAR = ("none", "dynamic", "ideal", "remap")
 REFRESH = ("auto", "relocate", "replay")
 VICTIMS = ("greedy", "cost_benefit")
-STACK_POLICIES = (None, "per_request", "striped")
-STACK_ASSIGNMENTS = ("least_loaded", "hash")
 STACK_HASH_KEYS = ("session", "prefix", "request")
-LIFETIME_BUCKETS = ("none", "start_time", "output_len")
 PREFIX_CACHE_MODES = ("group", "block")
 RETAIN_KV_MODES = ("none", "prompt", "all")
-PREFIX_SCOPES = ("stack", "global")
 CAUSE = {cause: index for index, cause in enumerate(CAUSES)}
 EPS = 1e-6
 OPEN, FULL = 1, 2  # segment states (0: never written)
@@ -144,8 +141,8 @@ class SimOptions:
             raise ValueError("vllm_reuse must be fifo or lifo")
         if type(self.stacks) is not int or self.stacks < 1:
             raise ValueError("stacks must be a positive integer")
-        if self.stack_policy not in STACK_POLICIES:
-            raise ValueError(f"stack_policy must be one of {STACK_POLICIES}")
+        if self.stack_policy not in (None, *STACK_POLICIES):
+            raise ValueError(f"stack_policy must be one of {(None, *STACK_POLICIES)}")
         if self.stack_assign not in STACK_ASSIGNMENTS:
             raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")
         if self.stack_hash_key not in STACK_HASH_KEYS:

@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 
+from ...frontend.kv.policy import prefix_key
 from ..geometry import resolve_prefill_tok_s
 from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, CapacityError
 
@@ -55,16 +56,8 @@ class _OpsMixin:
         start = pre_tokens + req.history + req.input
         end = start + req.output
         sess = self.session_entry.get(req.session, -1) if req.session >= 0 else -1
-        if sess >= 0:
-            part = int(self.e_part[sess])
-            st = part // self.intra_parts
-        elif self.multi_stack and not self.striped_stacks:
-            st = self._choose_stack(req)
-            part = self._partition(stack=st)
-        else:
-            part = self._partition()
-            st = 0
-        per_stack_prefix = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "stack"
+        part = int(self.e_part[sess]) if sess >= 0 else self._partition(req)
+        st = part // self.intra_parts
         cross_global = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
 
         use_block_prefix = self.opt.prefix_mode == "block" and sess < 0
@@ -75,7 +68,7 @@ class _OpsMixin:
             chain = self._req_block_chain(req, pre_tokens, start)
             hit_entries = []
             for chash, _, _ in chain:
-                bkey = (st, chash) if per_stack_prefix else chash
+                bkey = prefix_key(chash, st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
                 be = self.block_prefix_entry.get(bkey, -1)
                 if be < 0:
                     break
@@ -117,7 +110,7 @@ class _OpsMixin:
             for offset_k, ((chash, lo, hi), bp) in enumerate(zip(miss_chain, miss_pages)):
                 be = self._new_entry(PREFIX, part, hi - lo, bucket=pre_bucket, epoch=pre_epoch)
                 self.e_depth[be] = hit_n + offset_k
-                bkey = (st, chash) if per_stack_prefix else chash
+                bkey = prefix_key(chash, st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
                 self.block_prefix_entry[bkey] = be
                 self.e_key[be] = ("block_prefix", bkey)
                 if bp > EPS:
@@ -146,7 +139,7 @@ class _OpsMixin:
             self.n["admitted"] += 1
             return True
 
-        pre_key = (st, req.prefix) if per_stack_prefix else req.prefix
+        pre_key = prefix_key(req.prefix, st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
         pre = self.prefix_entry.get(pre_key, -1) if req.prefix >= 0 else -1
         new_prefix = req.prefix >= 0 and pre < 0
         # A session's history is on HBF up to e_stored (under hbm_decode the last call's output is not:

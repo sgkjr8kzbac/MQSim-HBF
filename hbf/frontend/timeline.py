@@ -21,6 +21,7 @@ import numpy as np
 
 from ..device.address import block_page
 from .addrtrace import AddressTrace, LayerChunk, make_meta, validate
+from .kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, frontier_bucket, prefix_key
 from .trace.requests import Stream
 
 
@@ -40,6 +41,8 @@ class _Entry:
     owned_segs: list = None
     dseg: int = -1
     key: tuple | None = None
+    bucket: int = 0
+    epoch: int = -1
 
     def __post_init__(self):
         if self.seg_lpas is None:
@@ -89,7 +92,9 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                    align="row", prefix_reads="per_request", low_watermark=None,
                    reclaim="evict", refresh_idle="relocate", stagger=True,
                    slots=None, max_segments=None, validate_trace=True,
-                   prefill_mode="instant", prefill_rate=None, prefill_transfer_gb_s=None):
+                   prefill_mode="instant", prefill_rate=None, prefill_transfer_gb_s=None,
+                   prefix_scope="stack", separate_prefix=False, lifetime_bucket="none",
+                   lifetime_bucket_bounds=(64, 256, 1024), lifetime_bucket_count=4, lifetime_bucket_window_s=10.0):
     """Expand ``workload`` over ``steps`` decode steps into ``(AddressTrace, stats)``.
 
     ``geometry`` is any object with ``layers``, ``stored_pages(np.ndarray)`` (e.g.
@@ -102,9 +107,16 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
     boundary at or after its prefill finishes. Other requests can decode during that interval.
     Timed modes use a fixed step calendar, including empty steps. They return ``prefill_events``
     as (start_s, end_s, KV pages) for the M5 model. Allocator padding is accounted separately.
+    The verification timeline supports one stack across all its banks.
     """
     if policy not in ("packed", "dedicated"):
         raise ValueError(f"timeline supports policy 'packed' or 'dedicated', got {policy!r}")
+    if cfg.stacks != 1:
+        raise ValueError("The page-level verification timeline supports one stack only (cfg.stacks=1)")
+    if prefix_scope not in PREFIX_SCOPES or lifetime_bucket not in LIFETIME_BUCKETS:
+        raise ValueError(f"timeline prefix_scope must be one of {PREFIX_SCOPES} and lifetime_bucket one of {LIFETIME_BUCKETS}")
+    if lifetime_bucket == "start_time" and (lifetime_bucket_count < 2 or lifetime_bucket_window_s <= 0):
+        raise ValueError("time frontiers need at least two buckets and a positive window")
     if refresh not in ("relocate", "replay"):
         raise ValueError(f"refresh must be 'relocate' or 'replay', got {refresh!r}")
     if wear not in ("dynamic", "none"):
@@ -151,6 +163,7 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
     seg_pec = [0] * S  # opens (for wear-leveling heap key)
     seg_ever_written = [False] * S  # True once written at least once (for auto-erase counting)
     seg_owner = [-1] * S  # entry id for dedicated, -1 for shared
+    seg_frontier = [None] * S
     seg_busy = [False] * S
     seg_padding = [[] for _ in range(S)]  # written padding LPAs awaiting release on segment free
     # Per-block read counts within each segment (length row per segment)
@@ -165,7 +178,9 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
     free_heap = [_heap_key(s) for s in range(S)]
     heapq.heapify(free_heap)
     free_set = set(range(S))
-    frontier = -1
+    frontiers = {}
+    frontier_epochs = {}
+    n_buckets = (len(lifetime_bucket_bounds) + 1 if lifetime_bucket == "output_len" else lifetime_bucket_count)
 
     entries = {}
     next_eid = 0
@@ -199,7 +214,6 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
             cur_ops.append((op, cls_name, int(lpa)))
 
     def _release_segment_if_empty(s):
-        nonlocal frontier
         if s in free_set or seg_busy[s] or seg_state[s] == "open" or seg_owner[s] != -1 or seg_live[s] > 0:
             return
         if seg_padding[s]:
@@ -213,10 +227,11 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
         heapq.heappush(free_heap, _heap_key(s))
 
     def _close_segment(s):
-        nonlocal frontier
         seg_state[s] = "full"
-        if frontier == s:
-            frontier = -1
+        key = seg_frontier[s]
+        if key is not None and frontiers.get(key) == s:
+            del frontiers[key]
+        seg_frontier[s] = None
         o = seg_owner[s]
         if o >= 0 and o in entries and entries[o].dseg == s:
             entries[o].dseg = -1
@@ -230,13 +245,13 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                 return s
         return -1
 
-    def _open_segment(cause, owner=-1):
-        nonlocal frontier, seg_opens, seg_erases_actual
+    def _open_segment(cause, owner=-1, key=0, epoch=-1):
+        nonlocal seg_opens, seg_erases_actual
         s = _take_free()
         if s < 0:
             _reclaim(force=True)
-            if owner < 0 and frontier >= 0:
-                return frontier
+            if owner < 0 and key in frontiers:
+                return frontiers[key]
             s = _take_free()
         if s < 0:
             raise RuntimeError(f"No free segment available ({S} segments of {P} pages); increase blocks_per_plane")
@@ -252,12 +267,13 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
         if owner >= 0:
             entries[owner].owned_segs.append(s)
         else:
-            frontier = s
+            frontiers[key] = s
+            seg_frontier[s] = key
+            frontier_epochs[key] = max(epoch, frontier_epochs.get(key, -1))
         return s
 
     def _write_pages(entry, n, cause, now_s, do_align=False):
         """Append ``n`` pages for ``entry`` and emit ``op='W'`` records."""
-        nonlocal frontier
         if n <= 0:
             return
         cls_map = {
@@ -269,6 +285,7 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
             "replay": "relocate",
         }
         cls_name = cls_map[cause]
+        key = -1 if separate_prefix and entry.kind == "prefix" else entry.bucket
         rem = int(n)
         while rem > 0:
             if policy == "dedicated":
@@ -277,7 +294,10 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                     s = _open_segment(cause, owner=entry.eid)
                     entry.dseg = s
             else:
-                s = frontier
+                s = frontiers.get(key, -1)
+                if s >= 0 and cause == "prefill" and entry.epoch > frontier_epochs[key]:
+                    _close_segment(s)
+                    s = -1
                 if s >= 0 and do_align and align == "row":
                     pad = (-seg_fill[s]) % row
                     if pad > 0:
@@ -291,7 +311,7 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                             _close_segment(s)
                             s = -1
                 if s < 0:
-                    s = _open_segment(cause)
+                    s = _open_segment(cause, key=key, epoch=entry.epoch)
                 do_align = False
             k = min(rem, P - seg_fill[s])
             lpas = [s * P + seg_fill[s] + i for i in range(k)]
@@ -467,11 +487,14 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                 if val > seg_max_reads[b]:
                     seg_max_reads[b] = val
 
-    def _new_entry(kind, key=None):
+    def _new_entry(kind, req, now_s, key=None):
         nonlocal next_eid
         eid = next_eid
         next_eid += 1
-        ent = _Entry(eid=eid, kind=kind, key=key)
+        bucket, epoch = frontier_bucket(lifetime_bucket, start=now_s, output=req.output, bounds=lifetime_bucket_bounds,
+                                        window=lifetime_bucket_window_s, slots=n_buckets, prefix=kind == "prefix",
+                                        separate_prefix=separate_prefix)
+        ent = _Entry(eid=eid, kind=kind, key=key, bucket=bucket, epoch=epoch)
         entries[eid] = ent
         return ent
 
@@ -481,7 +504,8 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
         start = pre_tokens + req.history + req.input
         end = start + req.output
         sess = session_map.get(req.session) if req.session >= 0 else None
-        pre = prefix_map.get(req.prefix) if req.prefix >= 0 else None
+        group = prefix_key(req.prefix, 0, cfg.stacks, "per_request", prefix_scope)
+        pre = prefix_map.get(group) if req.prefix >= 0 else None
         new_prefix = req.prefix >= 0 and pre is None
         have = sess.stored_tokens if sess is not None else pre_tokens
         own = max(0, stored_pages(start) - stored_pages(have)) if have > 0 else stored_pages(start)
@@ -490,13 +514,13 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
         protected.update(keep)
         try:
             # Ensure free space before admitting.
-            free_pages = len(free_set) * P + (P - seg_fill[frontier] if frontier >= 0 else 0)
+            free_pages = len(free_set) * P + sum(P - seg_fill[s] for s in frontiers.values())
             if free_pages < own + pre_need + row:
                 _reclaim(force=True)
             if req.prefix >= 0:
                 if pre is None:
-                    pre = _new_entry("prefix", key=("prefix", req.prefix))
-                    prefix_map[req.prefix] = pre
+                    pre = _new_entry("prefix", req, now_s, key=("prefix", group))
+                    prefix_map[group] = pre
                     if not timed_prefill:
                         _write_pages(pre, pre_need, "prefill", now_s, do_align=True)
                     pre.stored_tokens = pre_tokens
@@ -514,7 +538,7 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                 _emit("R", "kv", lpas)
                 _record_reads(lpas)
             else:
-                ent = _new_entry("session" if req.session >= 0 else "private",
+                ent = _new_entry("session" if req.session >= 0 else "private", req, now_s,
                                  key=("session", req.session) if req.session >= 0 else None)
                 if req.session >= 0:
                     session_map[req.session] = ent

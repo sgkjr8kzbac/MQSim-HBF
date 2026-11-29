@@ -5,6 +5,7 @@ import math
 import numpy as np
 
 from ..geometry import CAUSES
+from ...frontend.kv.policy import choose_partition, frontier_bucket, request_stack_key
 from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, CapacityError
 
 
@@ -144,22 +145,11 @@ class _StorageMixin:
         self.e_rows[e], self.e_owned[e] = {}, []
         return e
 
-    def _bucket_for(self, req=None, *, is_prefix=False):
-        """Return ``(bucket, epoch)`` for a new entry under ``lifetime_bucket``."""
-        mode = self.opt.lifetime_bucket
-        if mode == "none":
-            return 0, -1
-        if is_prefix:
-            if self.opt.separate_prefix:
-                return 0, -1
-            return self.n_buckets - 1, -1
-        if mode == "output_len":
-            out_len = int(req.output) if req is not None else 0
-            b = sum(1 for bound in self.opt.lifetime_bucket_bounds if out_len > bound)
-            return b, -1
-        # start_time: group requests admitted within the same time window epoch.
-        epoch = int(math.floor(self.t / self.opt.lifetime_bucket_window_s + 1e-12))
-        return epoch % self.n_buckets, epoch
+    def _bucket_for(self, req, *, is_prefix=False):
+        o = self.opt
+        return frontier_bucket(o.lifetime_bucket, start=self.t, output=req.output, bounds=o.lifetime_bucket_bounds,
+                               window=o.lifetime_bucket_window_s, slots=self.n_buckets, prefix=is_prefix,
+                               separate_prefix=o.separate_prefix)
 
     def _program(self, cause, n):
         self.programs[CAUSE[cause]] += n
@@ -393,7 +383,7 @@ class _StorageMixin:
 
     def _rates(self):
         """Block reads per decode step per segment for the current running set."""
-        on = np.flatnonzero(self.sl_on)
+        on = self._decode_slots()
         rate = np.zeros(self.e_cap)
         np.add.at(rate, self.sl_entry[on], 1.0)
         pre = self.sl_prefix[on]
@@ -418,67 +408,15 @@ class _StorageMixin:
         return np.bincount(self.c_s[:n], weight, self.S) * self.read_scale
 
     # ---- admission and completion ------------------------------------------------------------
-    def _choose_stack(self, req):
-        """Select a stack index in ``[0, n_stacks)`` for ``stack_policy == 'per_request'``."""
-        if self.n_stacks == 1:
-            return 0
-        if self.opt.stack_assign == "hash":
-            import hashlib
-            hk = self.opt.stack_hash_key
-            if hk == "session":
-                if req.session >= 0:
-                    raw = f"session:{req.session}"
-                elif req.session_id >= 0:
-                    raw = f"session:{req.session_id}"
-                else:
-                    raw = f"request:{req.id}"
-            elif hk == "prefix":
-                raw = f"prefix:{req.prefix}" if req.prefix >= 0 else f"request:{req.id}"
-            else:  # "request"
-                raw = f"request:{req.id}"
-            digest = hashlib.blake2b(raw.encode("utf-8"), digest_size=8).digest()
-            return int.from_bytes(digest, "little") % self.n_stacks
-        # least_loaded: stack with fewest live pages; tie-break by running count, PEC, then index.
-        live = self.part_live.reshape(self.n_stacks, self.intra_parts).sum(axis=1)
-        low = np.flatnonzero(live <= live.min() + EPS)
-        if len(low) == 1:
-            return int(low[0])
-        on = np.flatnonzero(self.sl_on)
-        run = np.bincount(self.sl_part[on] // self.intra_parts, minlength=self.n_stacks) if len(on) else np.zeros(self.n_stacks, dtype=np.int64)
-        low = low[run[low] == run[low].min()]
-        if len(low) == 1 or self.opt.wear == "none":
-            return int(low[0])
-        pec = self.part_pec.reshape(self.n_stacks, self.intra_parts).sum(axis=1)
-        return int(low[np.argmin(pec[low])])
-
-    def _partition(self, stack=None):
-        """Partition of a new entry: least live pages; ties to the least worn (wear levelling) or lowest index."""
-        if stack is not None:
-            lo = stack * self.intra_parts
-            hi = lo + self.intra_parts
-            if self.intra_parts == 1:
-                return lo
-            sub = self.part_live[lo:hi]
-            low = lo + np.flatnonzero(sub <= sub.min() + EPS)
-            if self.opt.wear == "none":
-                return int(low[0])
-            return int(low[np.argmin(self.part_pec[low])])
-        if self.striped_stacks:
-            # Choose intra-stack partition with lowest total live pages across stacks.
-            if self.intra_parts == 1:
-                return 0
-            per_lp = self.part_live.reshape(self.n_stacks, self.intra_parts).sum(axis=0)
-            low = np.flatnonzero(per_lp <= per_lp.min() + EPS)
-            if self.opt.wear == "none":
-                return int(low[0])
-            pec_lp = self.part_pec.reshape(self.n_stacks, self.intra_parts).sum(axis=0)
-            return int(low[np.argmin(pec_lp[low])])
-        if self.parts == 1:
-            return 0
-        low = np.flatnonzero(self.part_live <= self.part_live.min() + EPS)
-        if self.opt.wear == "none":
-            return int(low[0])
-        return int(low[np.argmin(self.part_pec[low])])
+    def _partition(self, req):
+        opts = self.opt
+        routed = self.multi_stack and not self.striped_stacks
+        key = request_stack_key(req, opts.stack_hash_key) if routed and opts.stack_assign == "hash" else None
+        return choose_partition(
+            self.part_live, stacks=self.n_stacks, stack_policy=opts.stack_policy, hash_key=key,
+            wear=self.part_pec if opts.wear != "none" else None,
+            running_parts=self.sl_part[self.sl_on] if routed and key is None else (), tolerance=EPS,
+        )
 
     def _outstanding(self, part):
         """Pages that running requests of ``part`` will still write (remaining decode plus staged)."""
