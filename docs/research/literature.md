@@ -308,6 +308,22 @@
 | **DASH** `[P]` | 事件驱动（subarray/链路级） | 扩展 **LLMSimulator**（SCALE Lab） | 未开源（基座开源） | H100 PCIe 实测算子（中位误差 **0.51%**） | 单 H100（48 GB HBM3E + 1,024 GB HBF） | 6 MoE（281B–801B），512–1M | 无（泊松合成 trace） |
 | **本仓库 MQSim-HBF** | 逐命令事件（MQSim/HBFSim）+ 解析（rounds）+ 段级寿命 | **MQSim**（14 补丁）+ **rounds** + **HBFSim** | 本仓库 | MQSim ↔ rounds ↔ HBFSim 三方核对（误差 <5%/0.90–0.97×） | 单 stack 主体（ext/system B200 180 GB / 8 TB/s） | Llama-3.1-8B/70B 等，4K–128K，B=1–64 | **Mooncake FAST'25**（12,031 请求）+ 合成 |
 
+### 实验输入从哪来
+
+下表逐篇拆解 9 篇论文在 GPU 计算计时、访存模式、请求负载三类输入上的来源，以及真实 GPU 硬件在各篇实验中的实际角色（全部回原文核对，均标 `[P]` 与原始出处）：
+
+| 论文 | GPU 计算时间来源 | 访存模式来源 | 请求负载来源 | 真实 GPU 用在了哪里 |
+|---|---|---|---|---|
+| **FlashAccel** `[P]` | **模拟器推算**：LLMCompass 搜索 GEMM tiling 并调用 **ScaleSim** 估算算子时延（§VII-A） | **模型形状推出**：权重按静态计算图执行序跨 megaplane 排布，KV 按 PagedAttention 块与上下文长度解析推导（§V-A–B, §VII-A） | **固定均值 + 真实多轮轨迹**：主吞吐用固定均值（LongProc 8.11K/2.53K、AgentTaxo 15K/6K，§VII-A）；§VII-E 多轮命中率用真实轨迹 `pi-mono` | **未使用真实 GPU**（纯 LLMCompass + ScaleSim 仿真，仅引用 H200 规格，§VII-A） |
+| **SPLASH** `[P]` | **真实 GPU 实测算子表**：取自 **NVIDIA AIConfigurator** 实测的 **B200** kernel tables（GEMM、decode attention、fused MoE、all-reduce），耦合 Vidur（§6.1） | **真实模型实采 + 模型形状混合**：稀疏选页、共选打包读页数与放置读轮数由 GLM-4-9B-1M / Llama-3-8B-1M 跑真实基准测得（§4.1, §6.3–6.4, Figs. 11/14–15）；MoE 专家访存按均匀路由 + 模型形状推出（§6.1） | **公开长上下文基准数据集**：主吞吐取自 **RULER**（128K–1M，§6.1）；精度用 RULER、SCBench、LongBench v2、PG-19（§6.3）；写放大取自 **7 套长上下文数据集/书库**（§6.6） | ① 通过 AIConfigurator 复用 B200 实测算子表（§6.1）；② 运行 GLM-4-9B-1M 与 Llama-3-8B-1M 实测稀疏注意力精度、困惑度、打包读页数与读轮数（§6.3–6.4） |
+| **Exploring HBF** `[P]` | **模拟器推算**：扩展开源 **LLMSimulator**（Duplex 架构级模型，§III） | **模型形状推出**：按 Llama 3 405B / Llama 4 Maverick 模型形状与上下文/批大小推导聚合读写量（§III） | **固定均值 + 稳态合成**：取 ShareGPT ⟨1,660, 373⟩、LongBench ⟨5.9K, 499⟩、∞Bench ⟨103.5K, 1.1K⟩ 均值，恒定到达率 = 完成率（§III） | **未使用真实 GPU**（全流程模拟器建模，参考 DGX Rubin NVL8 规格，§III） |
+| **FLINT** `[P]` | **解析 roofline / 利用率模型**：由 trace 张量形状解析算 FLOP 并按 `B200 峰值 × MFU(0.5)` 折算（§5, Table 2）；HBM 持续效率（67.8–69.9%，取 0.70）用 **Ramulator 2.0** 校准（§5） | **真实 GPU 采集 + 模型生成**：**WSE Workload Generator** 按模型形状生成 per-SM 事件流，但 **5 个 MoE 模型的专家路由分布由真实 GPU 跑 MMLU 实测采集**并驱动全部 MoE trace（§5） | **固定长度纯 decode**：固定 `bsz ∈ {1,4,16,64}` 与上下文 `{2,8,32,128}K`，无动态到达轨迹（§5） | 仅用于**采集 5 个 MoE 模型在 MMLU prompt 上的真实路由专家分布**（§5） |
+| **HBFlex** `[P]` | **模拟器推算**：按 H200 级算力与算子形状估算计算时延（动机 Fig. 9 用理想 2,000 TOPS；§4.1, §6.1） | **模型形状 + 轨迹调度推出**：由请求长度/前缀复用轨迹结合模型形状与模拟器的 PagedAttention/CTA 调度生成页访问流（§3.1, §5.2, §6.1） | **真实生产轨迹 + 实采 Agent 轨迹**：**4 条阿里百炼生产 trace**（To-B/To-C/Coding/Thinking）+ 运行 Qwen3 跑 **SWE-bench** 采集任务内请求间隔并缩放并发（§6.1–6.2） | 运行 Qwen3 执行 **SWE-bench** 任务以采集 Agentic 任务内请求间隔轨迹（§6.1）；系统性能由 trace-driven 仿真给出 |
+| **SlipStream** `[P]` | **周期级 GPU 模拟器推算**：**Accel-Sim v1.3 + Ramulator2**（在带宽密集流式内核上与 A100 实硅校准至 **0.7% MAPE**，§III-B） | **真实 GPU 实采**：用 **NVBit 1.7.6** 离线捕获 7 个稠密模型与 2 个 MoE 融合内核的 per-CTA 权重页需求序（§III-C, §IV-A1, §VII-B） | **固定单步内核**：固定批大小单步 decode 内核（仿真稠密 BS=64、MoE BS=1/8/64；实机 BS=8），无在线请求轨迹（§III-C, §IV-C, §VII-B） | ① **NVBit** 采集真实访存页序（§III-C）；② A100 校准 Accel-Sim（§III-B）；③ 在真实 **A100 / H100 / Blackwell RTX PRO 6000**（vLLM CUDA-graph）上实测 84 类内核的 staging warp 重放开销（1.2%–2.4%，§IV-C–D, Fig. 6） |
+| **Potential Apps** `[P]` | **解析 roofline**：依据模型配置计算算子 FLOP 与访存量，用计算吞吐和有效显存带宽估算时延（§4.1） | **模型形状 + 合成分布推出**：MoE 专家访问用合成 **Hotset-Zipf**（默认 16 热专家占 90%，Table 2, §4.2）；多模型按权重体积与路由推出（§4.3） | **合成 + 真实生产轨迹**：MoE 用泊松到达 + 对数正态 1024/64 tok（Table 2）；多模型用 **27 模型 600 s 真实生产 trace**（1,500 请求）与 18 模型合成扫描（§4.3） | **未使用真实 GPU**（全流程事件驱动 Roofline 仿真，§4.1） |
+| **HyPAIC** `[P]` | **模拟器/校准算子模型推算**：扩展 **NVIDIA AIConfigurator v0.11.0**（§V-A） | **模型形状推出**：按 3 个 NVFP4 MoE 模型形状与固定 ISL/OSL 推导权重/KV 访存量，预取命中率按参数扫描（20%–100%，§V-A/G） | **固定长度静态并发**：固定 ISL/OSL（`2K/32K`、`32K/2K`、`32K/32K`），BS=1 或固定并发任务数扫描，无真实轨迹（§V-B/D） | **未直接实测硬件**（依赖 AIConfigurator 模型与 DGX Spark 公开规格，§V-A） |
+| **DASH** `[P]` | **真实 GPU 实测算子表（+ 范围内插值）**：在真实 **H100 PCIe 80 GB** 上实测各模型算子延迟，未测形状在验证区间内插值（1,107 个验证点中位误差 **0.51%**、90% <3.52%，§VI-A(c)） | **模型形状推出**：按 6 个 MoE 模型形状、序列长度及连续批处理/chunked prefill 规则生成专家与页对齐 KV 访存流（§VI-A/E/H） | **固定长度 + 合成泊松轨迹**：固定批量/序列（BS=1–64，至 4K/1M，§VI-B）+ 5 条 **Poisson 合成到达轨迹**（4K/128 与 32K/128，§VI-E/H） | 在真实 **H100 PCIe 80 GB** 上实测全部模型算子时延表（§VI-A(c)）；另在 Xeon 8452Y CPU 上实测卸载对比基线（§VI-C） |
+
 ### 表 2：HBF 器件与微架构参数对比
 
 | 论文 | 堆叠配置 / 单 GPU | 单栈几何（die × plane × block × page） | 页大小 | $t_R$ | $t_{\text{PROG}}$ | $t_{\text{BERS}}$ | 单栈读 / 写带宽 | Base-die SRAM / 栈 | 能耗 / 功耗 |
@@ -323,6 +339,14 @@
 | **DASH** `[P]` | 2 栈（1,024 GB） | 16 die × 32 plane × **4 subarrays/plane**（512 GB） | 4 KiB（扫 1–32） | 3 µs（扫 1–32） | 100 µs（扫 50–5000） | 未给 | 单链路 1.6 TB/s（双栈双路 6.4 TB/s） | **18 MiB/栈**（16 MiB 双缓冲 + 2 MiB ECC） | UCIe 0.5–0.6 pJ/bit（6.4–7.7 W/链） |
 | **本仓库默认 (`ocp`)** | 1 栈（512 GiB；可选多栈分摊） | 16 host ch（32 core ch）× 2 die × 16 bank = **1,024 bank** × 512 blk × **256 pg** | 4 KiB（规范 §4.1） | **4.096 µs**（扫 2–10） | **100 µs**（扫 75–350） | **1 ms**（扫 1–10） | 核心 **1,024 GB/s**（UCIe 0.384/1.536/3.072 TB/s） | 双缓冲 cache read（T-CACHE） | 未建模 |
 
+### HBF 几何的读法
+
+对照表 2 与 OCP HBF 规范 v0.7.0，不同论文与规范内部对单 stack 并行单元（plane / bank）数量与分组的读法存在显著差异，解读和对齐实验时需注意三点：
+
+1. **论文口径（每 stack 512–1,024 个 plane，主流 16 die × 25–96 plane/die，无一目标配置采用 256）**：在显式给出 HBF 内部几何的论文中，绝大多数采用每 stack **16 个 die**、每 die **25–96 个 plane**——SPLASH 为 16 die × 64 plane = **1,024 plane**（Table 1, §2.4），HyPAIC 按 16 ch × 64 plane/ch = **1,024 plane**（§IV-B），FLINT（32+1 phantom，Table 2）、HBFlex（§6.1）与 DASH（32 plane × 4 subarrays，§VI-A(b)）均为 16 die × 32 plane = **512 plane**，FlashAccel 为 8 die × 96 plane（3 megaplanes）= **768 plane**（Table III, §IV），Exploring HBF 目标 `HBF`/`HBF+` 配置为 16 die × 25 plane = 400 plane 叠加 $t_R=1\,\mu\text{s}$ 才达 1.6 TB/s（§III, Table I）。**没有一篇目标 HBF 设计采用每 stack 256 个 bank/plane**（Exploring HBF 仅将 16 die × 16 plane = 256 plane 用作基于现有低延迟 NAND 的保守基线 `CONV`，并证明其在 3 µs 下仅 0.35 TB/s、高达 95% 容量闲置，§III–IV）。
+2. **OCP HBF 规范 v0.7.0 自身不一致**：规范**表 3（第 16 页）**与 **§4.3（第 18 页）**（`16 dies/cube, 16 banks/channel` 等条目）推出每 stack **256 个 bank**；但 **§4.6 与图 4（第 23 页，明确标注 “for example”）**给出 16 host channels × 4 dies/channel × 16 banks/die，推出每 stack **1,024 个 bank**，两处定义相互矛盾。
+3. **本仓库默认 `ocp` 几何与 SPLASH 的异同**：本仓库默认沿用规范 §4.6 / 图 4 的 **1,024 个 bank**（`16 host ch × 4 die × 16 bank`，对应 64 die × 16 bank/die，32 core ch × 2 die × 16 bank），与 **SPLASH（1,024 planes）的总并行单元数完全相同，但物理分组不同**（SPLASH 为 `16 dies × 64 planes/die`）。因此分组差异会直接影响按 die 阻塞与 `--partition die` 的粒度（见 [phase5-plan.md](../design/phase5-plan.md) R10.3 新增 `ocp-16x64` 与 `ocp-16x32` 预设的规划）。
+
 ### 表 3：KV Cache 写入与寿命处理对比
 
 | 论文 | KV 存 HBF？ | 写入方式与缓冲 | GC 与写放大（WA） | $N_{\text{PE}}$ 假设与保留期 | 读干扰（RD）与刷新 | 寿命 / P/E 核心结论 |
@@ -336,7 +360,7 @@
 | **Potential Apps** `[P]` | **否**（KV 留 HBM） | 不写 KV | 未建模 | 未给 | 未建模 | 未定量算寿命 |
 | **HyPAIC** `[P]` | **否**（KV 留 LPDDR5x） | 不写 KV | 仅 §VI 提需未来建模 | 未给 | 仅 §VI 定性提及 | 未定量算寿命 |
 | **DASH** `[P]` | Prefill + 溢出 Decode KV | Prefill 整段直写；Decode 在 HBM 凑满 8 MiB/stack wave 后错峰回写 | 权重与 KV 擦除块隔离 + 16 GB GC 预留；参数化 $A_W$（基准 1） | **100K P/E**（$E_{\text{SLC}}$） | 未建模 | Llama4 32K/128 写 1,015 MB/s、$C_{\text{KV}}=206.6$ GB，即使 $A_W=1$ 连续寿命仅 **0.645 年**（§VI-H） |
-| **本仓库 MQSim-HBF** | **全 KV**（可选 `hbm_decode`） | Prefill 整段写；Decode 在 HBM 攒满 4 KiB 页轮换刷写；`read_first`/`gaps` | 全局 1 GiB superblock（可选 64/16 MiB）`greedy`/`cost_benefit`（紧容量 WA 高达 6.3–9.1×） | 扫描 **$10^4, 10^5, 10^6$**；24 h 保持刷新 | **核心**：扫描 **$X \in \{10^5, 10^6, 10^7\}$**；MQSim 逐块核对 | 8B `long32k` 单栈 416 P/E/d（$10^5$ 活 241 天）；`agentic` $X=10^5$ 刷新为写 23×（278 天）；Mooncake 4 栈 $X=10^5$ 活 354 天 |
+| **本仓库 MQSim-HBF** | **全 KV**（可选 `hbm_decode`） | Prefill 整段写；Decode 在 HBM 攒满 4 KiB 页轮换刷写；`read_first`/`gaps` | 全局 1 GiB superblock（可选 64/16 MiB）`greedy`/`cost_benefit`（120 GiB 紧容量吃满预留、驻留 118.9 GiB 时压缩 WA 达 5.6–6.9×，见 `sched-compare.md` §1.1/§5） | 扫描 **$10^4, 10^5, 10^6$**；24 h 保持刷新 | **核心**：扫描 **$X \in \{10^5, 10^6, 10^7\}$**；MQSim 逐块核对 | 8B `long32k` 单栈 416 P/E/d（$10^5$ 活 241 天）；`agentic` $X=10^5$ 刷新为写 23×（278 天）；Mooncake 4 栈 $X=10^5$ 活 354 天 |
 
 ### 表 4：数据布局、放置与 FTL 对比
 
@@ -378,7 +402,7 @@
 
 | # | 我们的设计选择（README §3） | FlashAccel | SPLASH | Exploring | FLINT | HBFlex | SlipStream | Pot.Apps | HyPAIC | DASH | 文献共识与证据强度 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 1 | 静态地址映射（OCP §4.6） | 部分支持 | **反对**(KV) | — | 部分支持(权重) | **反对** | 支持(权重) | — | 部分支持(权重) | 部分支持 | **权重支持、KV 普遍反对（强）** |
+| 1 | 静态地址映射（OCP §4.6） | 部分支持 | 提出重映射(KV) | — | 部分支持(权重) | 提出重映射 | 支持(权重) | — | 部分支持(权重) | 部分支持 | **规范强制规定；论文 KV 侧普遍引入重映射，适合作为研究问题 5「规范静态映射代价」对照（强）** |
 | 2 | 1 GiB superblock 统一回收（可选 ch/die 划分） | **反对**(24 MB 单请求) | 支持(768 MB 单请求) | — | **反对**(4 MB 单块) | **反对**(2 MiB 块) | — | — | — | 部分支持 | **大段并发获支持，跨请求混装统一回收遭反对（强）** |
 | 3 | 贪心回收（greedy） | **反对**(FIFO) | **反对**(无 GC) | — | — | 部分支持(须配寿命标签) | — | — | — | — | **纯贪心不足，需寿命隔离/标签（强）** |
 | 4 | packed 追加写放置 | 部分支持(单请求内) | 支持(单请求内) | — | — | 部分支持(同寿命内) | — | — | — | 部分支持 | **顺序追加共识极强，无差别跨请求混装被反对（强）** |
@@ -386,23 +410,23 @@
 | 6 | 前缀按整组管理，而非 16-token 块 | 部分支持 | **支持**(整 superblock) | — | — | **反对**(致 1.58× 重算) | **反对**(用块表) | — | — | — | **文献存在明显分歧，取决于上下文与复用形态（中）** |
 | 7 | 默认分离式 prefill，KV 整段写入 | **支持** | 部分支持 | **支持** | — | **反对**(主张共置) | 部分支持(PD) | 部分支持(PD) | **反对**(PAIC) | 部分(整段写但共置) | **整段写获强支持；PD 分离在写窗口上存在分歧（中）** |
 | 8 | 读干扰阈值 X 扫描 1e5–1e7 | — | — | — | 部分支持(固定 1e6, 扫 P/E) | — | 部分(仅定性) | — | — | — | **仅 FLINT 定量研究；KV 读干扰为全文献空白（强支持我方差异化）** |
-| 9 | 按 die 阻塞 | **反对**(megaplane) | **反对**(plane) | **反对**(plane) | **反对**(plane) | **反对**(plane) | **反对**(subarray) | — | — | **反对**(plane/subarray) | **压倒性反对：几乎全文献按 plane/subarray 独立并行（极强）** |
+| 9 | 按 die 阻塞 | **反对**(megaplane) | **反对**(plane) | **反对**(plane) | **反对**(plane) | **反对**(plane) | **反对**(subarray) | — | — | **反对**(plane/subarray) | **规范 §11.5 要求刷新按 die 回避读，论文普遍按 plane 建模；双口径并行报告（强）** |
 | 10 | 写入给读让路（`read_first` + 空闲间隙写） | 部分支持 | 部分支持(base die 调度) | 部分支持 | 部分支持(phantom 隔离) | **支持**(窗口感知写) | — | — | — | **支持**(错峰写回) | **读优先与空闲窗写获普遍共识，但执行主体分主机 vs 控制器（强）** |
-| 11 | 固定槽位、FCFS、不抢占调度 | 部分支持 | — | **支持** | 部分(仅 FR-FCFS) | **反对**(动态 CTA) | — | **反对**(负载感知) | — | 部分(无抢占但 chunked) | **稳态吞吐常用，但在真实动态负载下偏简化（中）** |
+| 11 | 固定槽位、FCFS、不抢占调度 | 部分支持 | — | **支持** | 部分(仅 FR-FCFS) | **反对**(动态 CTA) | — | **反对**(负载感知) | — | 部分(无抢占但 chunked) | **中低负载充足容量下够用，近饱和与紧容量下偏简化（中）** |
 
 ### 逐条结论、依据与修改建议
 
 #### 1. 静态地址映射（OCP §4.6）
-- **结论**：**权重侧获支持，动态 KV 侧被强反对；但作为规范合规基线仍须保留，建议新增轻量区域/块级重映射对照模式。**
-- **依据**：面向只读权重的 SlipStream（§III-A 脚注 2，OS 静态 4 KB 页放置）、HyPAIC（§IV-A Fig. 6b，引 OCP v0.7 静态分区）及 FLINT（§4.3–4.4，1 MB 常量 burst 映射表）均支持或接近静态映射；但面向动态 KV 的三篇核心系统均反对将 §4.6 静态物理地址直接套用于 KV——SPLASH（§5.2–5.3）直接点名批评 OCP v0.7.0 将映射暴露给主机，提出仅 **0.56 MB SRAM** 的 base-die 区域块表（RBT）；FlashAccel（§VI-A）采用主机日志对象层动态分配 megablock 并写入 GPU 页表；HBFlex（§4.2, §5.2）保留动态页表以支持多 PG 复制与 GC 迁移。
-- **建议修改**：保持 OCP §4.6 静态映射为默认规范基线（这是本仓库忠实评测 OCP v0.7.0 约束的独特价值），但可在前端放置层增加一个**轻量级 RBT 块重映射模式**（对标 SPLASH §5.2），用于定量回答「OCP §4.6 无重映射相比 0.56 MB 区域 FTL 额外付出了多少写放大与碎片代价」（研究问题 5）。
-- **证据强度**：**强**（6 篇直接涉及，且 SPLASH/HBFlex/FlashAccel 形成对 KV 动态映射的一致主张）。
+- **结论**：**静态地址映射是 OCP HBF v0.7.0 规范 §4.6 的强制规定（并非本项目任意设计选择）。论文面向动态 KV 提出的重映射机制（如 SPLASH 的 RBT）适合作为研究问题 5「规范的静态映射要多付出多少代价」的对照，而不是「我们的设计被反对」。**
+- **依据**：OCP HBF v0.7.0 §4.6 与 §11.4 明确规定 HBF 器件内部不设页级 FTL、采用固定公式静态地址映射。面向只读权重的 SlipStream（§III-A 脚注 2，OS 静态 4 KB 页放置）、HyPAIC（§IV-A Fig. 6b，引 OCP v0.7 静态分区）及 FLINT（§4.3–4.4，1 MB 常量 burst 映射表）均遵循或贴近静态映射；面向动态 KV 的三篇系统选择在硬件或软件层引入重映射——SPLASH（§5.2–5.3）在 base die 设仅 **0.56 MB SRAM** 的区域块表（RBT），FlashAccel（§VI-A）采用主机日志对象层动态分配 megablock 并写入 GPU 页表，HBFlex（§4.2, §5.2）保留动态页表以支持多 PG 复制与 GC 迁移。
+- **建议修改**：继续保留 OCP §4.6 静态映射为默认规范基线（本仓库严格评测 OCP v0.7.0 约束的核心定位），后续可在前端放置层增加一个**轻量级 RBT 块重映射对照模式**（对标 SPLASH §5.2），专门用于研究问题 5 定量回答「遵守规范 §4.6 静态映射相比 0.56 MB 区域重映射要多付出多少写放大与碎片代价」。
+- **证据强度**：**强**（6 篇直接涉及；规范条款明确，SPLASH/HBFlex/FlashAccel 为研究问题 5 提供清晰的重映射对照对象）。
 
 #### 2. 以 superblock 为段（1,024 个 bank，1 GiB）统一回收，可选按通道或 die 划分
-- **结论**：**「跨全栈 bank 构成大段保读并行」获支持，但「多请求混装后 1 GiB 统一回收」遭强烈反对；紧容量下段粒度过大已被文献与我方实测双重证伪。**
-- **依据**：SPLASH（§5.2, Table 1）同样以全栈 1,024 planes 为一个 superblock（**768 MB**），但其核心前提是**单请求独占**，且即便如此在 10K 短上下文下末段未满仍使 WA 升至 **1.85**（§6.6）。FlashAccel（§V-B）将独占回收单元缩小至 **24 MB megablock**；HBFlex（§3.3, §5.4, Fig. 10b）直接证明将不同寿命请求混装在同一回收段会导致 **11.98×–30×** GC 写放大，并改用 **2 MiB 单块 + Plane Group** 回收；FLINT（§4.2）刷新擦除也在单 plane 4 MB 块级完成。这与本仓库 [docs/design/sched-compare.md](../design/sched-compare.md) §1 实测完全吻合：120 GiB 紧容量下我方 1 GiB 超块压缩写放大飙升至 **6.3×–9.1×**，低于 112 GiB 甚至直接 OOM。
-- **建议修改**：① 保留全栈 1 GiB superblock 作为 OCP §4.6 静态轮转的默认物理后果；② 重点补强并推荐 `--partition channel`（64 MiB）与 `die`（16 MiB）在紧容量寿命实验中的对比，以量化段粒度与读并行度 $\kappa$ 的折中；③ 将 `dedicated` 模式纳入寿命事件模拟的一等对照（对标 SPLASH 768 MB 独占 superblock）。
-- **证据强度**：**强**（SPLASH / FlashAccel / HBFlex / FLINT + 我方 `sched-compare.md` 实证全部指向同一问题）。
+- **结论**：**「跨全栈 bank 构成大段保读并行」获支持，但「多请求混装后 1 GiB 统一回收」遭文献反对；同时我方修订版实测表明，紧容量下回收预留空间（准入水位）对寿命影响极大。**
+- **依据**：SPLASH（§5.2, Table 1）同样以全栈 1,024 planes 为一个 superblock（**768 MB**），但其核心前提是**单请求独占**，即便如此在 10K 短上下文下末段未满仍使 WA 升至 **1.85**（§6.6）。FlashAccel（§V-B）将独占回收单元缩小至 **24 MB megablock**；HBFlex（§3.3, §5.4, Fig. 10b）直接证明将不同寿命请求混装在同一回收段会导致 **11.98×–30×** GC 写放大，并改用 **2 MiB 单块 + Plane Group** 回收；FLINT（§4.2）刷新擦除也在单 plane 4 MB 块级完成。本仓库修订版 [docs/design/sched-compare.md](../design/sched-compare.md) §1.1、§3.1–3.2 与 §5 显示：在 120 GiB 栈紧容量下，我方压缩写放大为 **5.6×–6.9×**（有前缀 `5.57×`、无前缀 `6.94×`），但**该组双方容量并未对齐**——我方准入强制回收吃掉了 16 GiB 预留，峰值驻留达到 **118.5–118.9 GiB**，而 ServeLoop 被限制在 **104.0 GiB** 可用池（压缩 WA 仅 `0.32×–2.43×`）；因此该结果说明的是**「紧容量下，回收预留空间（准入水位 / OP）对寿命影响很大」**，不能作为调度差异的证据。当可用池进一步缩至 64 GiB（对齐计时）或 24 GiB（默认计时）时，我方 1 GiB 超块会因无空闲段报 `CapacityError`（`sched-compare.md` 附录 B）。
+- **建议修改**：① 保留全栈 1 GiB superblock 作为 OCP §4.6 静态轮转的默认物理后果；② 增加严格的准入水位上限，禁止强制回收吃掉预留空间；③ 补强 `--partition channel`（64 MiB）与 `die`（16 MiB）在紧容量寿命实验中的对比，并将 `dedicated` 模式纳入寿命事件模拟的一等对照（对标 SPLASH 768 MB 独占 superblock）。
+- **证据强度**：**强**（SPLASH / FlashAccel / HBFlex / FLINT 文献证据明确，我方 `sched-compare.md` §1.1/§5 进一步凸显预留水位的关键作用）。
 
 #### 3. 贪心回收（greedy）
 - **结论**：**仅靠无寿命隔离的贪心回收（greedy）在动态 KV 场景下被强反对，必须与寿命隔离或延迟回收联用。**
@@ -423,28 +447,30 @@
 - **证据强度**：**极强**（全部 9 篇一致印证）。
 
 #### 6. 前缀按整组管理，而不是按 16 token 块
-- **结论**：**文献呈两极分化——SPLASH 支持按整段管理以消零碎元数据，HBFlex 与 SlipStream 反对粗粒度前缀（实测 1.58× 重算放大）；结合我方 `sched-compare.md` 结果，建议在强读干扰和紧容量场景补齐细粒度块级前缀模式。**
-- **依据**：支持侧：SPLASH（§5.2）以整组 superblock 共享前缀并配引用计数，契合长系统提示词场景。反对侧：HBFlex（§3.1, Fig. 7b）在真实阿里百炼 Coding/Reasoning trace 上实证将前缀复用粒度从 16 token 放大到 512 token 会丢弃共享尾部，引起 **1.58×（Coding）/ 1.30×（Reasoning）** prefill 重算放大，因而坚持保留细粒度逻辑页 + 多 PG 前缀副本复制；SlipStream（§VII-B）同样主张沿用 PagedAttention 块表共享前缀。我方 [docs/design/sched-compare.md](../design/sched-compare.md) §1/§3.3 已验证：在 Mooncake 上，$X=10^6$ 充足容量下整组与 16-token 块日均 P/E 仅差 3.3%–3.7%，但在 $X=10^5$ 强读干扰下我方整组前缀使 P/E 偏高 **+24.7% 至 +30.8%**，且 120 GiB 下命中率更低（8.3% vs 13.3%）。
-- **建议修改**：保持整组前缀为轻量默认值（充足容量 + $X \ge 10^6$ 下误差 <4%），但在 `hbf/frontend/trace/requests.py` 与 `hbf/lifetime/sim/` 中补齐 **512-token 块（对应 Mooncake 原生 `hash_ids`）或 16-token 块级前缀缓存选项**（或导入 ServeLoop 轨迹），用于准确评估研究问题 5 中强读干扰（$X=10^5$）与紧容量下的前缀热点集中效应。
-- **证据强度**：**中**（SPLASH 支持 vs HBFlex/SlipStream 反对，但我方已在 Mooncake 上独立复现了差异量级）。
+- **结论**：**文献呈两极分化——SPLASH 支持按整段管理以消零碎元数据，HBFlex 与 SlipStream 反对粗粒度前缀（实测 1.58× 重算放大）；我方修订版 `sched-compare.md` 表明充足容量下整组与块级 P/E 差异较小（1.6%–6.4%），但仍建议补齐可配块级前缀以对标紧容量命中率与粗粒度重算效应。**
+- **依据**：支持侧：SPLASH（§5.2）以整组 superblock 共享前缀并配引用计数，契合长系统提示词场景。反对侧：HBFlex（§3.1, Fig. 7b）在真实阿里百炼 Coding/Reasoning trace 上实证将前缀复用粒度从 16 token 放大到 512 token 会丢弃共享尾部，引起 **1.58×（Coding）/ 1.30×（Reasoning）** prefill 重算放大，因而坚持保留细粒度逻辑页 + 多 PG 前缀副本复制；SlipStream（§VII-B）同样主张沿用 PagedAttention 块表共享前缀。我方修订版 [docs/design/sched-compare.md](../design/sched-compare.md) §1.1、§3.1–3.2、§4 与 §5 表明：在 Mooncake 充足容量（512 GiB 栈 / 496 GiB 可用池）下，修正逐 512-token 前缀块记账与同窗 P/E 后，`X=1e6` 双方差仅 **−0.4%–+2.9%**；`X=1e5` 强读干扰下，在 `1.00×` 负载时我方仅偏高 **+6.4%**（`5.28 vs 4.96`），在 `0.50×` 和 `0.75×` 负载下更是仅偏高 **+1.6%** 和 **+2.5%**（均通过 ≤5% 标准）；命中率差距主要出现在 120 GiB 紧容量（ServeLoop 16-token 局部 LRU `10.1%` vs 我方整组驱逐 `8.3%`，§3.1、§5）。
+- **建议修改**：保留整组前缀作为对照基线，在 `hbf/frontend/trace/requests.py` 与 `hbf/lifetime/sim/` 中补齐 **16–512 token 可配块级前缀缓存**（含 LRU 驱逐与部分命中，见 [phase5-plan.md](../design/phase5-plan.md) R12.4），用于准确评估紧容量命中率差异及研究问题 5 中与 HBFlex 1.58× 重算放大的对照。
+- **证据强度**：**中**（SPLASH 支持 vs HBFlex/SlipStream 反对；我方修订版证实充足容量下对 P/E 影响温和，主要差异在紧容量与重算粒度）。
 
 #### 7. 默认分离式 prefill，KV 整段写入
 - **结论**：**「Prefill KV 整段对齐写入」获强烈支持；「默认 PD 分离」在主流数据中心论文中获支持，但 HBFlex 与 DASH 揭示了「融合共置（Fused PD）」在隐藏写延迟上的独特优势，建议两者平等对照。**
-- **依据**：FlashAccel（§VII-D）、Exploring HBF（§III, §IV Fig. 5）、Potential Apps（§4.2–4.3）、SlipStream（§II-A）均默认或认可 PD 分离，且 FlashAccel、SPLASH（§5.2）、Exploring HBF、DASH（§V-B(c)）均采用 prefill KV 整段批量对齐写入 HBF。然而，**HBFlex（§4.1, §5.3, Fig. 9）旗帜鲜明反对 PD 分离**：指出 decode 单算子耗时远小于 $75\,\mu\text{s}$ 不可抢占编程时延，必须将 prefill 与 decode 共置才能用 prefill 长计算窗口将写阻塞压至 **0.003 µs/iter**；DASH（§VI-E）同样采用单节点融合 chunked prefill + decode 并测得 Mixed 比 Serial 吞吐高 **10.3%–12.6%**；HyPAIC（§II-B）在 PAIC 端亦采用共置。
-- **建议修改**：保留分离式 prefill 为默认基准（与 Exploring HBF、FlashAccel 直接对齐），但务必改进我方 `colocated` 模式（当前为整段串行 prefill 阻塞 decode，已在 `sched-compare.md` 中证明会令 1 s 写入峰均比虚高 3.2×、E2E 延迟虚高 2.5×），改为**支持 chunked prefill 共置**并在干扰模型中评估「用 prefill 计算窗吸收 decode 写回」（对标 HBFlex）。同时修正 README §4 指出的「prefill 整段在一步内突发写完」简化，按传输速率平滑展开。
+- **依据**：FlashAccel（§VII-D）、Exploring HBF（§III, §IV Fig. 5）、Potential Apps（§4.2–4.3）、SlipStream（§II-A）均默认或认可 PD 分离，且 FlashAccel、SPLASH（§5.2）、Exploring HBF、DASH（§V-B(c)）均采用 prefill KV 整段批量对齐写入 HBF。然而，**HBFlex（§4.1, §5.3, Fig. 9）旗帜鲜明反对 PD 分离**：指出 decode 单算子耗时远小于 $75\,\mu\text{s}$ 不可抢占编程时延，必须将 prefill 与 decode 共置才能用 prefill 长计算窗口将写阻塞压至 **0.003 µs/iter**；DASH（§VI-E）同样采用单节点融合 chunked prefill + decode 并测得 Mixed 比 Serial 吞吐高 **10.3%–12.6%**；HyPAIC（§II-B）在 PAIC 端亦采用共置。我方修订版 [docs/design/sched-compare.md](../design/sched-compare.md) §1.1、§3.1 与 §4 亦澄清：将 prefill 写入按执行区间均匀摊销后，简化共置调度与 ServeLoop 的 1 s 写入突发基本一致（`1.00×` 无前缀 `4.45 vs 4.12`，有前缀 `5.51 vs 5.17`）；E2E P50 在 `≤0.75×` 负载下仅差 **+8.0%–+12.9%**，而在 `1.00×` 负载下已处于饱和拐点附近，延迟数值本身不稳定（§1.2、§4；另见 `phase5-plan.md` R10.5）。
+- **建议修改**：保留分离式 prefill 为默认基准（与 Exploring HBF、FlashAccel 直接对齐），并按 README §4 修正「prefill 整段在一步内突发写完」的简化，将同置/分离的 prefill 写入按计算或传输时长平滑展开（[phase5-plan.md](../design/phase5-plan.md) R12.5）；后续评估 Fused PD 时可在干扰模型中检验 HBFlex 的「用 prefill 计算窗吸收 decode 写回」主张。
 - **证据强度**：**中**（PD 分离 vs Fused PD 是 2026 年 HBF 系统设计的核心路线分歧之一）。
 
 #### 8. 读干扰阈值 X 扫描 1e5–1e7
 - **结论**：**全文献最强差异化优势——仅 FLINT 对只读权重定量研究了读干扰（取 $10^6$），所有 5 篇 KV-on-HBF 论文均遗漏读干扰建模；我方扫描 $10^5\text{–}10^7$ 完全切中核心盲区。**
 - **依据**：FlashAccel、SPLASH、Exploring HBF、HBFlex、DASH 全部未对 KV cache 的读干扰做任何定量建模（SPLASH 仅 §5.3 一句提及由 FTL 刷新）。唯一深度定量研究读干扰的 **FLINT（§2, §3.2, §6.2, Fig. 13–14）** 取 SLC 阈值 **$N_{\text{disturb}} = 10^6$**（指明 SLC 范围为 $10^5\text{–}10^6$），证明即使零主机写入，热权重块不刷新 **25 秒**即损坏，就地分布式刷新拖慢吞吐 **20×**，且在 $10^5$ P/E 下仅读干扰刷新就在 **7–33 天（均值 29 天）** 内写死 MoE 热块！这为本仓库发现「`agentic` 负载 $X=10^5$ 时读干扰刷新达 KV 写入 23×、远超主机写入成为第一磨损源」（REPORT §2B）提供了极为强力的文献背书。
-- **建议修改**：**坚决保留** $X \in \{10^5, 10^6, 10^7\}$ 扫描并作为核心卖点突出！可补充两点增强：① 参考 FLINT Fig. 13 增加一个「**就地刷新阻塞读** vs **Phantom-plane 零阻塞刷新**」的写读干扰对照，量化主机间隙调度能否在不花 +3.1% 芯片面积的前提下逼近 Phantom-plane；② 在报告中显式补充「**只读权重放 HBF 的读干扰刷新寿命**」对照（README/phase2b-decisions #7 已预留），直接和 FLINT Fig. 14 数值对表。
+- **建议修改**：**坚决保留** $X \in \{10^5, 10^6, 10^7\}$ 扫描并作为核心卖点突出！可补充两点增强：① 参考 FLINT Fig. 13 增加一个「**就地刷新阻塞读** vs **Phantom-plane 零阻塞刷新**」的写读干扰对照，量化主机间隙调度能否在不花 +3.1% 芯片面积的前提下逼近 Phantom-plane；② 在报告中显式补充「**只读权重放 HBF 的读干扰刷新寿命**」对照（README/phase2b-decisions #7 与 `phase5-plan.md` R14 已规划），直接和 FLINT Fig. 14 数值对表。
 - **证据强度**：**强**（FLINT 提供了 $10^5\text{–}10^6$ 范围与灾难性后果的铁证，且 5 篇 KV 论文集体空白凸显我方贡献）。
 
 #### 9. 按 die 阻塞
-- **结论**：**遭文献压倒性反对（7/7 涉及底层并发的论文全部按 plane / megaplane / subarray 独立并发建模，无一按整 die 阻塞）；必须将「按 plane 阻塞」作为写读干扰与 MQSim/HBFSim 的主对照项。**
-- **依据**：SPLASH（§2.4, §5.2：64 planes/die，program 仅阻塞所在 plane $100\,\mu\text{s}$）、FLINT（§2, §4.2：32+1 planes/die，phantom plane 核心依赖同 die 内其余 32 planes 无阻塞并行读）、HBFlex（§2.1, §3：32 独立 planes/die，每次 4 µs 读 / 75 µs 写仅占目标 plane）、FlashAccel（§IV, §VII-A：96 planes 聚 3 个独立 megaplanes）、Exploring HBF（§III：16/25 并发 planes/die）、SlipStream（§VI-F：subarray 级竞争）、DASH（§VI-A：32 planes × 4 独立 subarrays/plane）**全部认为同 die 内不同 plane 可并发独立读写**。我方在 `interference.py` 与 MQSim（chip/die 级门控）及 HBFSim 补丁（`0001-die-blocking.patch`）中默认「按 die 阻塞」属于极端保守假设，在局部写/刷新（如单 plane 写回或单 die 刷新）时会把阻塞范围夸大 **16×（每 die 16 banks）**。
-- **建议修改**：**高优先级修改建议**——① 核实 OCP HBF v0.7.0 规范中 bank（plane）独立编程/擦除是否允许同 die 其余 bank 并发读（规范 §4.6/§5.3.1 以 bank 为独立队列/缓存单元，未要求整 die 互斥）；② 在 `hbf/lifetime/interference.py` 中将 `block_unit="bank"`（plane 级阻塞）提升为与 `block_unit="die"` 并列的一等模式（甚至默认以 `bank` 为乐观/主流基准、`die` 为保守上界给出区间），并利用 HBFSim 原生 plane 级阻塞（不打 die-blocking 补丁）与打补丁版做双口径核对。
-- **证据强度**：**极强**（全部 7 篇涉及内部并发的论文一致采用 plane/subarray 独立并行）。
+- **结论**：**规范要求刷新时按 die 回避读，论文普遍按 plane 建模；两种都报告，按 die 为保守端，按 plane 为乐观端。**
+- **依据**：
+  - **规范依据**：OCP HBF 规范 v0.7.0 **§11.5（第 118 页）**原文明确规定：*"If the host chooses to interleave refresh with active workloads, it shall ensure that refresh commands and read commands are not issued to the same die at the same time."* 因此，主机穿插刷新时的 **die 级互斥**是严格合规的保守下界。
+  - **论文口径**：在涉及底层并发的 7 篇论文中，SPLASH（§2.4, §5.2：64 planes/die，program 仅阻塞所在 plane $100\,\mu\text{s}$）、FLINT（§2, §4.2：32+1 planes/die，phantom plane 核心依赖同 die 内其余 32 planes 无阻塞并行读）、HBFlex（§2.1, §3：32 独立 planes/die，每次 4 µs 读 / 75 µs 写仅占目标 plane）、FlashAccel（§IV, §VII-A：96 planes 聚 3 个独立 megaplanes）、Exploring HBF（§III：16/25 并发 planes/die）、SlipStream（§VI-F：subarray 级竞争）、DASH（§VI-A：32 planes × 4 独立 subarrays/plane）均按 **plane / megaplane / subarray** 粒度独立并行建模。
+- **建议修改**：在 `hbf/lifetime/interference.py` 与后端对照中**同时报告两种阻塞口径**——以 `block_unit="die"`（含 HBFSim 打 die-blocking 补丁版）作为遵循规范 §11.5 的**保守端**，以 `block_unit="bank"`（plane 级阻塞，含 HBFSim 原生不打补丁版与 MQSim chip-as-plane 对照）作为对齐论文主流假设的**乐观端**（见 [phase5-plan.md](../design/phase5-plan.md) R10.2）。
+- **证据强度**：**强**（规范 §11.5 条文明确给出刷新按 die 互斥要求，同时 7 篇论文一致给出 plane/subarray 级并发对照，双口径报告最为严谨）。
 
 #### 10. 写入给读让路（`read_first`，以及主机在空闲间隙安排写入）
 - **结论**：**「写让路于读」与「空闲计算窗口安排写」获强烈支持，但需补充「不可抢占写已启动后的尾延迟」与「写合并窗口」刻画。**
@@ -453,20 +479,20 @@
 - **证据强度**：**强**（5 篇论文从控制器、主机调度或空间隔离不同路径共同印证）。
 
 #### 11. 固定槽位、先来先服务、不抢占的调度
-- **结论**：**稳态吞吐分析常用类似简化（Exploring HBF、FlashAccel），但在真实动态在线服务下明显失真（HBFlex、Potential Apps、DASH 及我方 `sched-compare.md` 均证伪），建议为紧容量与尾延迟实验接入轻量 vLLM 式调度或 ServeLoop 轨迹回放。**
-- **依据**：Exploring HBF（§III）与 FlashAccel（§VII-B）同样使用稳态满批/无抢占假设，适合研究稳态带宽与均值写入；但面向真实多轮/多租户在线服务的 HBFlex（§5.2, §6.2，Bailian & 8K 并发 SWE-bench）使用 PagedAttention + chunked prefill + 放置感知动态 CTA 调度，DASH（§VI-E）使用 512-token chunked prefill + 8,192-token 迭代预算（Mixed 比 Serial 提速 10.3%–12.6%），Potential Apps（§4.2–4.3）使用负载感知动态选路。且我方 [docs/design/sched-compare.md](../design/sched-compare.md) 已定量证明：该简化仅在「512 GiB 充足容量 + 无前缀 + 弱读干扰」下寿命误差 <5%，而在分块 prefill（1 s 写入峰均比虚高 3.2×）、紧容量（抢占重算雪崩 65%–85%）与强读干扰前缀缓存下均会产生显著偏差。
-- **建议修改**：遵循 `sched-compare.md` §5 建议，保持核心寿命引擎简洁不变用于充足容量参数扫描，同时将 `scripts/sched_compare.py` 中的 **ServeLoop 调度事件流导入器**（方案 B）正式沉淀为可选前端输入，专门用于紧容量抢占重算与真实 1 s 写入突发的写读干扰评估。
-- **证据强度**：**中**（文献按研究目标分化，但对我方研究问题 5「现有 KV 系统冲突」属于关键短板）。
+- **结论**：**在充足容量且中低负载（拐点以下）时与 vLLM/ServeLoop 基本一致、可直接沿用；在近饱和负载与紧容量抢占场景下偏简化，按需借外部调度日志回放补足。**
+- **依据**：Exploring HBF（§III）与 FlashAccel（§VII-B）同样使用稳态满批/无抢占假设，适合分析稳态带宽与均值写入；面向动态多轮/多租户在线服务的 HBFlex（§5.2, §6.2，Bailian & 8K 并发 SWE-bench）使用 PagedAttention + chunked prefill + 放置感知动态 CTA 调度，DASH（§VI-E）使用 512-token chunked prefill + 8,192-token 迭代预算（Mixed 比 Serial 提速 10.3%–12.6%），Potential Apps（§4.2–4.3）使用负载感知动态选路。我方修订版 [docs/design/sched-compare.md](../design/sched-compare.md) §1.1–1.2、§3.1–3.2、§4 与附录 B 给出精确适用边界：① **充足容量（512 GiB 栈 / 496 GiB 可用池）+ `≤0.75×` 负载**：简化调度与 ServeLoop 基本一致——批大小中位数差 `0.0%`，1 s 写入峰均比几乎重合（`8.11 vs 8.18`、`5.41 vs 5.46`），E2E P50 仅差 **8%–13%**（`+8.0%–+12.9%`），`X=1e6` 同窗 P/E 差 `−0.4%–+0.3%`，有前缀 `X=1e5` 差 `+1.6%–+2.5%`；② **`1.00×` 近饱和负载**：写入突发仍基本一致（无前缀 `4.45 vs 4.12`），但系统处于饱和拐点附近，E2E 与批大小数值不稳定；③ **紧容量抢占悬崖**：ServeLoop 在可用池 **104 GiB**（120 GiB 栈扣 16 GiB 预留）下即触发 **34.1%–42.1%** 抢占重算（有前缀 `34.1%`、无前缀 `42.1%`），可用池 **64 GiB**（对齐计时）升至 **65.5%**，可用池 **24 GiB**（默认计时）高达 **85.5%**，而简化调度因不抢占且在 120 GiB 下吃满预留（峰值驻留 118.5–118.9 GiB）触发 `5.6×–6.9×` 压缩写放大（§1.1、§5、附录 B）。
+- **建议修改**：遵循修订版 `sched-compare.md` §5 与 [phase5-plan.md](../design/phase5-plan.md) §一的决定——保持核心简化调度不变（用于拐点以下与充足容量参数扫描），后续若需专门研究饱和拐点或紧容量抢占重算，再以 `scripts/sched_compare.py` 中经 ≤3% 校准的 `HbfWearReplayer` 为基础走方案 B（导入 ServeLoop 调度日志）。
+- **证据强度**：**中**（文献按研究目标分化；我方修订版已精确标定简化调度的有效区与失效区）。
 
 ### 建议优先修改清单（按优先级排序）
 
 | 优先级 | 改动方向 | 对应设计项 | 预期收益 | 证据强度 |
 |---|---|---|---|---|
-| **P0** | 在 `interference.py` 与后端对照中补全并凸显 **plane/bank 级阻塞**（与现行 `die` 阻塞并行报告上下界） | #9 | 消除比全文献保守 16× 的阻塞偏差，结论更具公信力 | **极强** |
-| **P1** | 寿命模拟新增 **寿命区间分桶前沿**（`lifetime_bucket`）与 **90%/95% 延迟回收**，并纳入 `dedicated` 单请求段对照 | #2, #3, #4 | 解决紧容量 1 GiB 超块 6.3–9.1× WA 与 OOM 问题，直接对标 HBFlex（1.04×）与 SPLASH（1.17×） | **强** |
-| **P1** | 将 `colocated` prefill 升级为 **chunked prefill** 或正式接入 **ServeLoop 调度流导入器**，并平滑展开 prefill 写入时间线 | #7, #11 | 消除 1 s 写突发虚高 3.2× 与 E2E 延迟虚高 2.5×，并能检验 HBFlex 的「Fused PD 吸收写回」主张 | **强** |
-| **P2** | 补齐 **块级前缀缓存**（16-token 或 Mooncake 512-token 块）选项 | #6 | 准确量化 $X=10^5$ 强读干扰与紧容量下的前缀命中率及热点磨损（对标 HBFlex 1.58× 重算） | **中** |
-| **P2** | 增加 **轻量区域块重映射（RBT）对照模式** 与 **只读权重读干扰寿命对照** | #1, #8 | 直接对标 SPLASH（0.56 MB RBT）与 FLINT（Fig. 14 权重 29 天磨损），放大我方读干扰独特贡献 | **强** |
+| **P0** | 在 `interference.py` 与 MQSim/HBFSim 对照中**同时报告按 die 阻塞（保守端，依据规范 §11.5）与按 plane/bank 阻塞（乐观端，对齐论文主流）**，并同步输出尾延迟 `max_step_extra_ns` | #9, #10 | 同时忠实体现 OCP §11.5 刷新约束与论文 plane 级并发口径，消除单一假设偏差 | **强** |
+| **P1** | 寿命模拟增加**严格准入预留上限**、**寿命区间分桶前沿**（`lifetime_bucket`）与 **90%/95% 延迟回收**，并纳入 `dedicated` 单请求段对照 | #2, #3, #4 | 解决紧容量吃满预留导致的 5.6–6.9× 压缩 WA（`sched-compare.md` §1.1/§5）及更低容量 `CapacityError`（附录 B），直接对标 HBFlex（1.04×）与 SPLASH（1.17×） | **强** |
+| **P1** | 按实际计算/传输时长**平滑展开 prefill 写入时间线**（对齐 README §4），并按需保留 **ServeLoop 调度日志回放**（方案 B）覆盖紧容量抢占与 Fused chunked PD 对照 | #7, #11 | 修正单步突发写入简化，支持检验 HBFlex「Fused PD 吸收写回」主张及紧容量抢占重算（可用池 104/64/24 GiB 下 ServeLoop 达 34%–42% / 65.5% / 85.5%，`sched-compare.md` §1.1/附录 B） | **强** |
+| **P2** | 补齐 **16–512 token 可配块级前缀缓存**选项（保留整组管理作对照） | #6 | 量化紧容量前缀命中率差异（`10.1% vs 8.3%`，`sched-compare.md` §5）与粗粒度重算放大（对标 HBFlex 1.58×） | **中** |
+| **P2** | 增加 **轻量区域块重映射（RBT）对照模式**（研究问题 5）与 **只读权重读干扰寿命对照** | #1, #8 | 定量回答「规范 §4.6 静态映射相比 SPLASH 0.56 MB RBT 多付多少代价」，并与 FLINT（Fig. 14 权重 29 天磨损）直接对表 | **强** |
 
 ---
 
@@ -528,7 +554,7 @@
 - **对标论文**：HBFlex（§3, Figs. 5–10, 17–19）、SPLASH（§4–5, Figs. 5–6, 14–15）、FlashAccel（§III-B–C, §V-B）、FLINT（§3.2, §6.2, Fig. 13）、Exploring HBF（§IV, Fig. 5）、DASH（§V-B, §VI-F, Fig. 12）。
 - **建议对齐条件**（覆盖五大冲突子项）：
   1. **vLLM 分页布局与 §5.4.1 写序/并行度冲突**：对照 `vllm_interleaved`/`vllm_pool`（含 `shuffled` 碎片）vs `striped_contiguous` + `packed`/`dedicated`；报告写序违规次数、读并行度 $\kappa$（对标 HBFlex 5.97×→2.25× read-wave 放大与 FlashAccel $L_{\max}/\bar{L}=1.52$）以及读时延惩罚倍数。
-  2. **写/擦/刷新对读的干扰**：器件参数覆盖 $t_{\text{PROG}} \in \{50, 75, 100, 350\}\,\mu\text{s}$（FLINT/FlashAccel/SPLASH/pSLC）、$t_{\text{BERS}} \in \{1, 3, 10\}\,\text{ms}$（SPLASH/FLINT/TLC）；写入情景覆盖 decode 写、prefill 写（0.8–2.6 GB/s）、读干扰刷新（$X=10^5/10^6$）；模式对照 `fifo` / `gaps`（`read_first`）/ `suspend` / `random`（就地不协调刷新，对标 FLINT 20× 减速），并**双口径报告 `block_unit=bank`（plane 级，对标全文献）与 `block_unit=die`（保守上界）**。
+  2. **写/擦/刷新对读的干扰**：器件参数覆盖 $t_{\text{PROG}} \in \{50, 75, 100, 350\}\,\mu\text{s}$（FLINT/FlashAccel/SPLASH/pSLC）、$t_{\text{BERS}} \in \{1, 3, 10\}\,\text{ms}$（SPLASH/FLINT/TLC）；写入情景覆盖 decode 写、prefill 写（0.8–2.6 GB/s）、读干扰刷新（$X=10^5/10^6$）；模式对照 `fifo` / `gaps`（`read_first`）/ `suspend` / `random`（就地不协调刷新，对标 FLINT 20× 减速），并**双口径报告 `block_unit=die`（保守端，依据规范 §11.5）与 `block_unit=bank`（plane 级乐观端，对标全文献）**。
   3. **前缀缓存粒度冲突**：在 Mooncake 生产 trace（含 300 s TTL）上对比 **整组前缀**（SPLASH 路线）vs **16/512-token 块级前缀**（vLLM / HBFlex 路线），报告前缀命中率、重算放大（对标 HBFlex 1.58×）与 $X=10^5$ 读干扰热点刷新比。
-  4. **回收段粒度与 GC 写放大冲突**：在充足容量（512 GiB）与紧容量（如 120 GiB / 90%–95% 利用率）下对比 **1 GiB superblock** vs **64 MiB（channel）/ 16 MiB（die）** vs **单请求独占（`dedicated`）** vs **寿命分桶 + 延迟回收**，报告 WAF（对标 HBFlex 11.98×–30× → 1.04× 与 SPLASH 1.02–1.85×）。
-  5. **在线调度冲突（简化调度 vs vLLM 分块 prefill + 抢占）**：在 Mooncake 上对比固定槽位 FCFS vs ServeLoop（chunked prefill 2,048 tok + 8,192 tok 预算 + 抢占重算 vs HBF 冷换出），并对比 PD 分离 vs Fused chunked PD（检验 HBFlex 写窗口吸收），报告批大小分布、1 s 写入峰均比、抢占重算占比、E2E/TPOT 尾延迟及日均 P/E。
+  4. **回收段粒度、准入预留与 GC 写放大冲突**：在充足容量（512 GiB）与紧容量（对齐可用池，避免吃满预留）下对比 **1 GiB superblock** vs **64 MiB（channel）/ 16 MiB（die）** vs **单请求独占（`dedicated`）** vs **寿命分桶 + 延迟回收**，并对比规范 §4.6 静态映射 vs 轻量 RBT 重映射（SPLASH §5.2），报告 WAF（对标 HBFlex 11.98×–30× → 1.04× 与 SPLASH 1.02–1.85×）。
+  5. **在线调度冲突（简化调度 vs vLLM 分块 prefill + 抢占）**：在 Mooncake 上按多负载档位（`0.50× / 0.75× / 1.00×`）与可用池档位（`496 / 104 / 64 / 24 GiB`）对比固定槽位 FCFS vs ServeLoop（chunked prefill 2,048 tok + 8,192 tok 预算 + 抢占重算 vs HBF 冷换出），并对比 PD 分离 vs Fused chunked PD（检验 HBFlex 写窗口吸收），报告批大小分布、抢占重算占比、E2E/TPOT 尾延迟及同窗平均 P/E。
