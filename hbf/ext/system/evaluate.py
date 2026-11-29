@@ -1,7 +1,7 @@
 """System-level decode model: GPU compute, HBF KV reads, overlap, TPOT and an HBM-resident baseline.
 
 ``evaluate`` turns the per-(step, layer) HBF analysis of one stack's share of the batch (group 1
-rows) into per-layer and per-step times. ``python -m hbf.system RUN_DIR`` re-evaluates a finished
+rows) into per-layer and per-step times. ``python -m hbf system RUN_DIR`` re-evaluates a finished
 analysis run with another model, GPU, batch, stack count or overlap mode.
 """
 import argparse
@@ -1176,7 +1176,7 @@ def check_shape(shape, model, analysis_batch):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="python -m hbf.system",
+    parser = argparse.ArgumentParser(prog="python -m hbf system",
                                      description="Re-evaluate the system model of a finished analysis run.")
     parser.add_argument("run_dir", type=Path, help="run directory with analysis_layers.csv and meta.json")
     parser.add_argument("--model", help="model preset, JSON text or JSON file (default: meta.json)")

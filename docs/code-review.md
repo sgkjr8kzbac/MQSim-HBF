@@ -68,6 +68,19 @@
 | G4 | `ext/system/clock.py` 的 `Clock.step` | “按层几何”和“统一几何”两个分支各写一遍组装 `evaluate` 的元数据、调用 `evaluate`、计算各层空闲间隙（约 40 行重复） | 抽成 `_evaluate`、`_gaps` 两个方法 | 已改（E 批） |
 | G3 | `lifetime/sim/engine.py` 的 `summary` | 同一组 TPOT 样本为 p50、p90、p99 排序三次 | 收益很小（后两次是对已排序列表排序），不改 | 不改 |
 
+### H. 过时的模块名和文件路径
+
+重构（R12.0 之前）把模块搬进了 `frontend/`、`backends/`、`lifetime/`、`ext/` 等子包，但不少帮助文本、docstring 和报告正文还写着旧名。用脚本核对了 `hbf/` 里所有 `hbf.xxx`、`hbf/xxx.py` 形式的引用，下面这些指向已经不存在的模块或文件：
+
+| 编号 | 位置 | 旧写法 | 改成 | 状态 |
+|---|---|---|---|---|
+| H1 | `cli.py` 的 `--format`、`--kv-spec`、`--gpu` 帮助；`lifetime/cli.py` 的 `--format`、`--kv-spec` 帮助 | `hbf/formats.py`、`hbf/kvspec.py`、`hbf/configs/gpus.json` | `hbf/frontend/kv/formats.py` 和 `hbf/ext/kv_terms/formats.py`、`hbf/ext/kv_terms/kvspec.py`、`hbf/ext/system/gpus.json` | 已改（H 批） |
+| H2 | `hbf system`、`hbf interference` 的 argparse `prog` 和模块 docstring | `python -m hbf.system`、`python -m hbf.interference`（这两个模块已不存在，用法和报错信息都会误导） | `python -m hbf system`、`python -m hbf interference` | 已改（H 批） |
+| H3 | `lifetime/report.py` 写进 `report.md` 的两句 | `hbf/interference.py`、`hbf/system.py` | `hbf/lifetime/interference.py`、`hbf/ext/system/evaluate.py` | 已改（H 批）。**这是本分支唯一改变输出的地方**：lifetime 的 `report.md` 里这两个路径变了，别的字节不变 |
+| H4 | docstring 和注释：`sweep.py`（`hbf.endurance`、`hbf.endurance.METRICS`、`hbf.batch.check_write_order`）、`ext/kv_terms/kvspec.py`（`hbf.pages`、`hbf.endurance`）、`backends/rounds/analysis.py`（`hbf.timing`）、`lifetime/clock.py`（`hbf.system`）、`models.py`（`hbf/system.py`）；三个测试文件的模块 docstring | 旧模块名 | 现在的模块名 | 已改（H 批） |
+
+设计文档（`docs/design/*.md`）里的旧名是当时的记录，不改。
+
 ### F. 可能的问题（会改变输出，本分支不改，需要决定）
 
 | 编号 | 位置 | 现象 | 影响 |
@@ -91,5 +104,6 @@
 - **B、C 批：** 21 组运行逐字节相同；两组 sweep 网格（共 20 个点，走 `pipeline` 不落盘的流式分支）的 `summary.csv` 逐字节相同；`RUN_KEY_MAP`、`LIFETIME_KEY_MAP` 新旧字典相等。
 - **E 批（含 G1）：** 144 组默认选项对照、576 组权重对照都与改前相同；21 组运行逐字节相同（c8 确认走的是 AIC 查表）；`test_aic.py` 在有 AIC 表时 8 项通过。
 - **G4：** 6 组走 TPOT 时钟的 lifetime 运行（含 `--kv-spec hybrid` 的按层几何、`--weights hbf/split`、`--stack-policy striped/per_request`、`--ucie-grade`、`--shared-link-gb-s`、`--overlap prefetch:1`），改前（批 A 的工作树）和改后逐字节相同。
+- **H 批：** 21 组运行里，3 组 lifetime 的 `report.md` 只差 H3 那一个路径；6 组 TPOT 时钟运行同样只差这一处；其余文件逐字节相同。`hbf system --help`、`hbf interference --help` 显示新的 `prog`。
 - **A 批全量 pytest：** 687 passed、1 skipped、3 xfailed，与基线相同。
 - **不涉及 MQSim 的 13 个测试文件**（system、sweep、batch、kvspec、selection、formats、imports、core_without_ext、packaging、engine、endurance、timing、interference）：387 passed。

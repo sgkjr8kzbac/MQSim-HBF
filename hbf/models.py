@@ -1,4 +1,4 @@
-"""Transformer and GPU specifications for the decode compute model (hbf/system.py)."""
+"""Transformer and GPU specifications for the decode compute model (hbf/ext/system/evaluate.py)."""
 import json
 import math
 from dataclasses import dataclass, fields

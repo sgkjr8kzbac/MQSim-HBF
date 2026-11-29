@@ -4,7 +4,7 @@ A ``KVSpec`` is a list of ``KVGroup``s. Each group names the layers and the per-
 store (or read) its tensors, plus an optional token window, tier, per-layer budget, cross-layer
 aliasing and a fixed SSM state. ``GroupedLayout`` compiles the groups into flat tensors named
 ``<group>_<tensor>`` and a start table [layer, tensor, head] (-1 where a tensor is absent), so the
-analysis engine (``hbf.pages``) runs unchanged; ``generate_grouped`` emits the accesses.
+analysis engine (``hbf.frontend.pages``) runs unchanged; ``generate_grouped`` emits the accesses.
 
 | preset | groups | methods |
 |---|---|---|
@@ -796,7 +796,7 @@ class KVGeometry:
     Owner layers store and write pages; consumer layers add HBF read pressure (``reuse="hbf"``,
     raising ``read_multiplier`` by the sharing factor ``s``) or HBM staging reads/footprint
     (``reuse="hbm"``). Exposes ``written_pages``, ``dead_pages``, ``layer_row_pages``,
-    ``per_request_layer_row_pages``, and ``layer_demand`` for ``hbf.endurance``.
+    ``per_request_layer_row_pages``, and ``layer_demand`` for ``hbf.lifetime``.
     """
 
     def __init__(self, spec, layers, heads, tensors=None, page_bytes=4096):

@@ -357,7 +357,7 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
     A layer whose reads are all HBM-tier has no HBF pages and no row, as in ``analyze``; with
     ``timing`` it keeps a zero row so that the system model sees every layer.
 
-    ``timing`` appends the read-time columns of ``hbf.timing`` to every row (device view: the
+    ``timing`` appends the read-time columns of ``hbf.backends.rounds.timing`` to every row (device view: the
     whole layer as one burst; ``est_batches_ns`` sums MQSim's sub-batches instead), the demand
     columns that the system model reads, and each step's largest per-block read count.
     """
@@ -430,7 +430,7 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
 
 
 def _timing_columns(cfg, layer, placed, group, protocol, parts, row, channel_max):
-    """Read-time columns of one layer row (see ``hbf.timing``)."""
+    """Read-time columns of one layer row (see ``hbf.backends.rounds.timing``)."""
     from .timing import command_ns, estimate_ns
     np = _numpy()
     rounds = row["rounds"]

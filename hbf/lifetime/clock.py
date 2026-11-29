@@ -113,7 +113,7 @@ def stack_read_load(per_req, partitions, partition_banks, req_stacks, stack_poli
 class ReadTimeClock(StepClock):
     """Core HBF clock: step time = HBF read time (rounds model + optional link caps) + constant compute term.
 
-    Depends only on HBF geometry and read-time parameters (no GPU roofline or ``hbf.system``).
+    Depends only on HBF geometry and read-time parameters (no GPU roofline or ``hbf.ext.system``).
     Each layer's read time is ``max(layer_ns + round_ns * rounds, link_floor_ns)`` when ``rounds > 0``, else ``0``.
     The constant ``compute_ns`` is spread evenly across layer idle gaps so that
     ``tpot_ns == sum(h) + compute_ns``.

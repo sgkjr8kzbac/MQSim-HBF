@@ -1,4 +1,4 @@
-"""KV layer and head groups (hbf/kvspec.py, T-K2): hand-computed values of design section 3, K2."""
+"""KV layer and head groups (hbf/ext/kv_terms/kvspec.py, T-K2): hand-computed values of design section 3, K2."""
 import csv
 import json
 

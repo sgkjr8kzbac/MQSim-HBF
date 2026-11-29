@@ -71,7 +71,7 @@ def report_lines(rows, config, calibrations=()):
               "- 固定负载下，压缩按压缩比减少 KV 写入和 P/E；在 HBF 带宽受限的最大吞吐下，每秒感测页数基本不变，"
               "压缩省下的是每 token 的 P/E（pe_per_mtok），而不是每秒的写入字节。",
               "- 阵列编程带宽 = 1,024 × 4 KiB / tPROG（tPROG = 100 µs 时 41.9 GB/s），KV 写入远低于它；"
-              "真正的代价是编程和擦除占用 die 造成的读延迟（TPOT′，见 hbf/interference.py）。",
+              "真正的代价是编程和擦除占用 die 造成的读延迟（TPOT′，见 hbf/lifetime/interference.py）。",
               "", "## 假设", ""]
     lines += [f"- {item}" for item in assumptions(config)]
     return lines
@@ -280,7 +280,7 @@ def _analytic_assumptions():
         "vllm_pool：磨损按 packed 计，但空闲块重用会写入仍有有效数据的块中间，违反第 5.4.1 节，规范下不合法。",
         "时钟：每层估算 est = layer_ns + round_ns × 轮数，轮数 = ⌈κ × 每层读页 / 1,024⌉（分区时取最忙分区）；"
         "F1 常数（4,000 ns + 4,406 ns × 轮数）只在 HBF 命令模型、tR = 4,096 ns 下与 MQSim 校准过；"
-        "其余计算项、重叠方式和 HBM 基线沿用系统级评估（hbf/system.py）的假设。",
+        "其余计算项、重叠方式和 HBM 基线沿用系统级评估（hbf/ext/system/evaluate.py）的假设。",
         "闭环：每个 stack 保持 concurrency / stacks 个请求（会话负载为会话数）在解码；prefill 分离（默认），"
         "KV 写入完成后才开始解码，不占解码时间。TPOT 取平均解码上下文下的值。",
         "共享前缀：per_request 时每个共享的请求每步各读一次前缀（序列级），once 时每步只读一次（级联注意力）；"

@@ -34,7 +34,7 @@ Modes (extra read time per step):
   largest residual over D units, T - T / (u (D + 1)) (1 - (1 - u)^(D + 1)), per layer.
 * ``correlated`` - striped waves keep all units busy together: u T / 2 per layer.
 
-``python -m hbf.interference RUN_DIR --write-gb-s X --erases-per-s Y --mode gaps`` re-times a
+``python -m hbf interference RUN_DIR --write-gb-s X --erases-per-s Y --mode gaps`` re-times a
 finished phase A run (system_layers.csv) and writes interference_steps.csv with TPOT'.
 """
 import argparse
@@ -543,7 +543,7 @@ def report_lines(rows, mode, write_gb_s, erases_per_s):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="python -m hbf.interference",
+    parser = argparse.ArgumentParser(prog="python -m hbf interference",
                                      description="Re-time a finished phase A run with write/erase interference (M5).")
     parser.add_argument("run_dir", type=Path, help="run directory with system_layers.csv and system_steps.csv")
     parser.add_argument("--mode", choices=MODES, default="gaps")

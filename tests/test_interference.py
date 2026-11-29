@@ -1,4 +1,4 @@
-"""Write/erase interference (hbf/interference.py, M5): hand-computed values of design-B section 7."""
+"""Write/erase interference (hbf/lifetime/interference.py, M5): hand-computed values of design-B section 7."""
 import csv
 import json
 import math

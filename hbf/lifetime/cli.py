@@ -57,9 +57,10 @@ def build_parser():
     parser.add_argument("--gpu", default=None,
                         help="GPU preset (hbf.ext.system; default b200 when ext/system is loaded)")
     parser.add_argument("--format", dest="kv_format", default="bf16",
-                        help="KV format(s), comma separated (hbf/formats.py presets, e.g. bf16,fp8,kivi2)")
+                        help="KV format(s), comma separated (presets in hbf/frontend/kv/formats.py and "
+                             "hbf/ext/kv_terms/formats.py, e.g. bf16,fp8,kivi2)")
     parser.add_argument("--kv-spec",
-                        help="KV group spec (hbf/kvspec.py presets, e.g. hybrid:local_tier=hbf, cla:share=2, ssm)")
+                        help="KV group spec (hbf/ext/kv_terms/kvspec.py presets, e.g. hybrid:local_tier=hbf, cla:share=2, ssm)")
     parser.add_argument("--mode", choices=SPARSE_MODES, default="dense",
                         help="read selection of a decode step (non-dense modes take ratios from calibration)")
     parser.add_argument("--fraction", type=float, default=.1, help="selected share (uniform_*, sink_recent)")

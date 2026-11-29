@@ -1,4 +1,4 @@
-"""System model (hbf/system.py): hand-computed compute, overlap, scaling and capacity terms."""
+"""System model (hbf/ext/system/evaluate.py): hand-computed compute, overlap, scaling and capacity terms."""
 import csv
 import json
 

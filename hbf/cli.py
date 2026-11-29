@@ -425,9 +425,10 @@ def build_run_parser(prog="python -m hbf run"):
                         help="named KV storage format NAME[:key=value,...]: bf16, fp8, int4, int2, kivi4, kivi2 "
                              "(group, residual, think, fused, pow2), think (ratio), quest (page), "
                              "mla, mla_fp8 (lora, rope, split, indexer, indexer_hbm, q_heads), "
-                             "loki (rank), sparq (channels, groups, dual); see hbf/formats.py")
+                             "loki (rank), sparq (channels, groups, dual); see hbf/frontend/kv/formats.py "
+                             "and hbf/ext/kv_terms/formats.py")
     parser.add_argument("--kv-spec", help="layer and head groups PRESET[:key=value,...]: hybrid, ssm, cla, yoco, duo, "
-                        "pyramid (see hbf/kvspec.py); generated modes dense, uniform_tokens, sink_recent only")
+                        "pyramid (see hbf/ext/kv_terms/kvspec.py); generated modes dense, uniform_tokens, sink_recent only")
     parser.add_argument("--tensors", help="JSON list or file of stored tensor formats, "
                         'e.g. \'[{"name":"K","bits":2,"dims":128},{"name":"V","bits":16,"dims":128}]\'; '
                         "default BF16 K and V with head_dim channels")
@@ -482,7 +483,7 @@ def build_run_parser(prog="python -m hbf run"):
     system = parser.add_argument_group("system model (decode TPOT; needs --model)")
     system.add_argument("--model", help="model preset (hbf/configs/models.json) or JSON; sets --layers, --heads "
                                         "and --head-dim unless they are given")
-    system.add_argument("--gpu", help="GPU preset (hbf/configs/gpus.json) or JSON (default b200)")
+    system.add_argument("--gpu", help="GPU preset (hbf/ext/system/gpus.json) or JSON (default b200)")
     system.add_argument("--batch", type=int, default=1,
                         help="decode batch B: the analysed storage holds ceil(B / stacks) requests per stack, "
                              "placed layer-major as extra KV heads (an emulation of a batch)")

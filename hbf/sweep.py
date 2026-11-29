@@ -17,11 +17,11 @@ override ``base``. Every run is parsed and validated by ``hbf.cli`` itself and r
 row per run (see ``summarize_run``); a run whose arguments or layout are rejected (ValueError) is
 recorded as ``infeasible: <message>``.
 
-``"tool": "endurance"`` sweeps ``hbf.endurance`` instead (keys are its long options, e.g.
+``"tool": "endurance"`` sweeps ``hbf lifetime`` instead (keys are its long options, e.g.
 ``analytic``, ``workload``, ``rd_threshold``). Each point must be one combination of model, format,
 workload, pages per block and X (vary them in the grid rather than as comma lists); a comma list of
 ``pe_limit`` is fine and adds one ``days_to_limit_*`` column per limit. The runs share the calibration
-cache DIR/calibration unless the grid sets ``calibration_dir``. The summary has ``hbf.endurance.METRICS``
+cache DIR/calibration unless the grid sets ``calibration_dir``. The summary has ``hbf.lifetime.cli.METRICS``
 plus the ``days_to_limit_*`` columns.
 """
 import argparse
@@ -292,7 +292,7 @@ def summarize_run(directory, head_dim):
     row["effective_gb_s"] = None if not est or elements is None else elements * 2 / est
     meta = directory / "meta.json"
     check = ((json.loads(meta.read_text()).get("batch") or {}).get("write_check") if meta.exists() else None)
-    if check:  # --check-writes: the write order verdict of hbf.batch.check_write_order
+    if check:  # --check-writes: the write order verdict of hbf.frontend.kv.placement.check_write_order
         row |= {"write_legal": check["legal"], "write_skips": check["skips"], "write_backward": check["backward"],
                 "write_overwrites": check["overwrites"], "write_live_erases": check["live_erases"],
                 "decode_pages": check["kinds"]["decode"],
