@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from ...config_options import cli_option, comma_ints, validate_choices
 from ...frontend.kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, STACK_ASSIGNMENTS, STACK_POLICIES
+from ...frontend.weights import WEIGHT_MODES, validate_weight_options
 from ..geometry import CAUSES, POLICIES
 from ..interference import MODES as M5_MODES, WRITE_MODELS
 
@@ -18,7 +19,7 @@ CAUSE = {cause: index for index, cause in enumerate(CAUSES)}
 EPS = 1e-6
 OPEN, FULL = 1, 2  # segment states (0: never written)
 ACTIVE, IDLE = 1, 2  # entry states (0: unused)
-PRIVATE, PREFIX, SESSION = 0, 1, 2  # entry kinds
+PRIVATE, PREFIX, SESSION, WEIGHT = 0, 1, 2, 3  # entry kinds
 
 
 class CapacityError(RuntimeError):
@@ -111,9 +112,22 @@ class SimOptions:
     free_order: str = cli_option("fresh", group="sim", section="placement",
                                  help="initial vLLM free queue, fresh or shuffled:<seed>")
     vllm_reuse: str = cli_option("fifo", group="sim", choices=("fifo", "lifo"), help="freed vLLM block reuse order")
+    weights: str = cli_option("hbm", group="system", section="ext.system", choices=WEIGHT_MODES,
+                              help="model weight placement: hbm (default), hbf, or split")
+    weight_hbf_frac: float | None = cli_option(None, group="system", section="ext.system", type=float,
+                                               omit_default=True,
+                                               help="fraction of weights on HBF when --weights split (0 < f < 1)")
+    weight_hbf_layers: int | None = cli_option(None, group="system", section="ext.system", type=int,
+                                               omit_default=True,
+                                               help="number of layers on HBF when --weights split")
 
     def __post_init__(self):
         validate_choices(self)
+        validate_weight_options(
+            self.weights,
+            weight_hbf_frac=self.weight_hbf_frac,
+            weight_hbf_layers=self.weight_hbf_layers,
+        )
         bw = self.prefill_transfer_gb_s
         if bw is not None and (not math.isfinite(bw) or bw <= 0):
             raise ValueError("prefill_transfer_gb_s must be finite and positive")

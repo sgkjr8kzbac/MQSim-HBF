@@ -6,11 +6,12 @@ import time
 import numpy as np
 
 from ...frontend.trace.requests import Stream
+from ...frontend.weights import resolve_weight_split
 from ..clock import ReadPlacement
 from ..geometry import CAUSES, DAY, GIB, Device, sci, threshold_steps
 from ..interference import hbf_gaps, interference
 from .ops import _OpsMixin
-from .options import (ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION,
+from .options import (ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, WEIGHT,
                       CapacityError, SimOptions)
 from .prefill import PrefillArrivals
 from .storage import _StorageMixin
@@ -88,6 +89,19 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.bucket_epoch = [[-1] * self.parts for _ in range(self.n_buckets)]
         self.frontier = self.bucket_frontiers[0]
         self.prefix_frontier = [-1] * self.parts
+        self.weight_frontier = [-1] * self.parts
+        self.is_weight_seg = np.zeros(S, dtype=bool)
+        self.weight_read_scale = o.hot / self.row
+        self.weight_split = None
+        self.weight_entries = ()
+        self.weight_entry_idx = np.zeros(0, dtype=np.int64)
+        self.weight_segs_count = 0
+        self.weight_full_segs_count = 0
+        self.weight_pages_total = 0.0
+        self.weight_refresh_rd = 0
+        self.weight_refresh_ret = 0
+        self.weight_refresh_pages = 0.0
+        self.weight_erases = 0
         # entries
         self.e_cap = 0
         self.free_entries = []
@@ -183,13 +197,65 @@ class Simulator(_StorageMixin, _OpsMixin):
         max_req_p = self._max_request_pages() / (self.n_stacks if self.striped_stacks else 1)
         part_segs = S // self.parts
         self.part_segs = part_segs
+        if o.weights != "hbm":
+            if self.model is None:
+                raise ValueError(
+                    f"weights={o.weights!r} requires a model (pass model=... or a Clock with .model)"
+                )
+            self.weight_split = resolve_weight_split(
+                self.model, o.weights,
+                weight_hbf_frac=o.weight_hbf_frac,
+                weight_hbf_layers=o.weight_hbf_layers,
+            )
+            sim_w_bytes = self.weight_split.total_hbf_bytes * (self.n_stacks / o.stacks)
+            sim_w_pages = float(math.ceil(sim_w_bytes / d.page_bytes)) if sim_w_bytes > 0 else 0.0
+            part_w_pages = sim_w_pages / self.parts if self.parts else 0.0
+            w_segs_per_part = math.ceil(part_w_pages / self.P - 1e-9) if part_w_pages > EPS else 0
+            if part_segs - w_segs_per_part < 2:
+                raise CapacityError(
+                    f"Resident HBF weights ({sim_w_bytes / 1e9:.2f} GB, {w_segs_per_part} segments/partition) "
+                    f"leave only {part_segs - w_segs_per_part} KV segments per partition (need >= 2); "
+                    f"raise --capacity-gib or --stacks"
+                )
+            entries = []
+            full_cnt = 0
+            for p in range(self.parts):
+                we = self._new_entry(WEIGHT, p, 0)
+                self.e_state[we] = ACTIVE
+                self.e_readers[we] = 1.0
+                rem = part_w_pages
+                while rem > EPS:
+                    s = self._take(p)
+                    if s < 0:
+                        raise CapacityError(f"Insufficient segments in partition {p} for resident weights")
+                    k = min(rem, float(self.P))
+                    self.is_weight_seg[s] = True
+                    self.state[s] = FULL
+                    self.fill[s] = k
+                    self.live[s] = k
+                    self.part_live[p] += k
+                    self.e_pages[we] += k
+                    self._row(we, s, k)
+                    if k >= self.P - EPS:
+                        full_cnt += 1
+                    rem -= k
+                entries.append(we)
+            self.weight_entries = tuple(entries)
+            self.weight_entry_idx = np.array(entries, dtype=np.int64)
+            self.weight_segs_count = w_segs_per_part * self.parts
+            self.weight_full_segs_count = full_cnt
+            self.weight_pages_total = sim_w_pages
+            self.free_min = int(self.free_count.sum())
+            self.peak_live_pages = float(self.live.sum())
+        kv_part_segs = part_segs - (self.weight_segs_count // self.parts if self.weight_segs_count else 0)
         self.low_wm = o.low_watermark or min(2 + math.ceil(max_req_p / self.P - 1e-9),
-                                             max(1, part_segs // 2))
+                                             max(1, kv_part_segs // 2))
         self.evict_free_wm = (max(1, math.ceil((1.0 - o.evict_watermark) * part_segs - 1e-9))
                               if o.evict_watermark is not None else None)
         self.compact_free_wm = (max(1, math.ceil((1.0 - o.compact_watermark) * part_segs - 1e-9))
                                 if o.compact_watermark is not None else self.low_wm)
-        self.peak_live_pages = 0.0
+        if self.weight_segs_count == 0:
+            self.peak_live_pages = 0.0
         self.wall_s = 0.0
 
     # ---- helpers ---------------------------------------------------------------------------
@@ -333,6 +399,8 @@ class Simulator(_StorageMixin, _OpsMixin):
             for idx, slot in enumerate(on.tolist()):
                 self._vllm_write(int(self.sl_entry[slot]), int(ctx0[idx]), int(ctx1[idx]))
         np.add.at(self.e_steps, self.sl_entry[on], k)
+        if self.weight_entries:
+            self.e_steps[self.weight_entry_idx] += k
         cross_global = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
         pre = self.sl_prefix[on]
         pre_mask = pre >= 0
@@ -652,9 +720,17 @@ class Simulator(_StorageMixin, _OpsMixin):
 
     # ---- outputs -------------------------------------------------------------------------------
     def _snapshot(self):
-        return {"t": self.t, "programs": self.programs.copy(), "seg_erases": self.seg_erases.copy(),
+        snap = {"t": self.t, "programs": self.programs.copy(), "seg_erases": self.seg_erases.copy(),
                 "block_erases": self.block_erases, "pec": self.pec.copy(), "acc": dict(self.acc), "n": dict(self.n),
                 "vllm": dict(self.vllm.counts) if self.vllm is not None else {}}
+        if self.weight_split is not None:
+            snap["weight"] = {
+                "refresh_rd": self.weight_refresh_rd,
+                "refresh_ret": self.weight_refresh_ret,
+                "refresh_pages": self.weight_refresh_pages,
+                "erases": self.weight_erases,
+            }
+        return snap
 
     def _record(self, step):
         page, on = self.dev.page_bytes, self._decode_slots()
@@ -779,6 +855,43 @@ class Simulator(_StorageMixin, _OpsMixin):
                        m5_arrival_extra_ms=acc["m5_s"] / steps * 1e3 if steps else None,
                        m5_average_extra_ms=acc["m5_average_s"] / steps * 1e3 if steps else None,
                        max_step_extra_average_ms=self.prefill_arrivals.max_control / 1e6)
+        if self.weight_split is not None:
+            w_mark = w0.get("weight", {})
+            d_w_rd = self.weight_refresh_rd - w_mark.get("refresh_rd", 0)
+            d_w_ret = self.weight_refresh_ret - w_mark.get("refresh_ret", 0)
+            d_w_pages = self.weight_refresh_pages - w_mark.get("refresh_pages", 0.0)
+            d_w_erases = self.weight_erases - w_mark.get("erases", 0)
+            w_avg_day = (d_w_erases / self.weight_segs_count / days) if self.weight_segs_count > 0 else 0.0
+            row.update({
+                "weights": o.weights,
+                "weight_hbf_gb": self.weight_split.total_hbf_bytes / 1e9,
+                "weight_hbm_gb": self.weight_split.total_hbm_bytes / 1e9,
+                "weight_segments": self.weight_segs_count,
+                "weight_refresh_events_rd": int(d_w_rd),
+                "weight_refresh_events_ret": int(d_w_ret),
+                "weight_refresh_gb_s": d_w_pages * page / span / 1e9,
+                "weight_avg_pec_per_day": w_avg_day,
+            })
+            if self.gpu is not None:
+                from ...registry import REGISTRY
+                ev = REGISTRY.get_evaluator("system")
+                if ev is not None:
+                    sys_opts = getattr(self.clock, "options", None)
+                    if sys_opts is None:
+                        sys_opts = ev.SystemOptions(
+                            weights=o.weights,
+                            weight_hbf_frac=o.weight_hbf_frac,
+                            weight_hbf_layers=o.weight_hbf_layers,
+                        )
+                    cap_batch = max(1, int(round(row["mean_batch"] or 1)))
+                    cap = ev.check_hbm_capacity(
+                        self.model, self.gpu, batch=cap_batch,
+                        options=sys_opts, hbf_stacks=o.stacks,
+                        staging_bytes=self.staging_peak,
+                        weights_on_hbm_frac=self.weight_split.hbm_frac,
+                    )
+                    row["hbm_fits"] = cap.fits
+                    row["hbm_fit_message"] = cap.message
         return row
 
     def segment_rows(self):

@@ -127,6 +127,8 @@ class _OpsMixin:
             if own > EPS:
                 self._write(e, own, "prefill", align=True)
             self._vllm_write(e, have, start)
+            if self.weight_entries and (start - hit_tokens) > 0:
+                self._read_weights_once()
             slot = self.free_slots.pop()
             self._time_prefill(slot, start - hit_tokens, hit_tokens + start, written_before)
             self.sl_on[slot], self.sl_req[slot] = True, req
@@ -199,6 +201,8 @@ class _OpsMixin:
         self._write(e, own, "prefill", align=sess < 0)
         self._vllm_write(e, have, start)
         uncached = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
+        if self.weight_entries and uncached > 0:
+            self._read_weights_once()
         slot = self.free_slots.pop()
         self._time_prefill(slot, uncached, 2 * start - uncached, written_before)
         self.sl_on[slot], self.sl_req[slot] = True, req
@@ -335,7 +339,16 @@ class _OpsMixin:
     # ---- refresh and reclaim -----------------------------------------------------------------
     def _refresh(self, s, cause):
         self.n[cause] += 1
+        was_weight = bool(self.is_weight_seg[s])
+        if was_weight:
+            if cause == "refresh_rd":
+                self.weight_refresh_rd += 1
+            elif cause == "refresh_ret":
+                self.weight_refresh_ret += 1
+            self.weight_erases += 1
         if self.refresh == "replay":
+            if was_weight:
+                self.weight_refresh_pages += float(self.fill[s])
             self._replay(s)
         else:
             self._relocate(s, cause)
@@ -356,6 +369,7 @@ class _OpsMixin:
         is free afterwards; its erase is counted at its next row-0 write.
         """
         self._flush_reads()
+        was_weight = bool(self.is_weight_seg[s])
         self.busy[s] = True
         src_part = int(self.part_of[s])
         o = int(self.owner[s])
@@ -385,6 +399,8 @@ class _OpsMixin:
         try:
             for e, pages in moves:
                 self._write(e, pages, cause, target_part=src_part)
+            if was_weight and self.weight_frontier[src_part] >= 0:
+                self._close(self.weight_frontier[src_part])
         finally:
             self.protected.difference_update(moved)
         self.busy[s] = False
@@ -446,7 +462,7 @@ class _OpsMixin:
             state = self._victim_state()
         copy, owner_idle, _, copy_buckets, copy_pre = state
         sl = slice(part, self.S, self.parts)
-        cand = (~self.busy[sl] & ~self.is_free[sl] & (self.live[sl] > EPS)
+        cand = (~self.busy[sl] & ~self.is_free[sl] & ~self.is_weight_seg[sl] & (self.live[sl] > EPS)
                 & (((self.state[sl] == FULL) & (self.owner[sl] == -1)) | owner_idle[sl]))
         local = np.flatnonzero(cand)
         if not len(local):

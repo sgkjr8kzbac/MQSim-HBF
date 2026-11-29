@@ -340,3 +340,174 @@ class TestWeightSystemTimingAndCapacity:
         assert rel < 0.05
 
 
+class TestWeightLifetimeAndRefresh:
+    def _closed_workload(self, name, *, concurrency=1, input_n=1024, output_n=128):
+        from hbf.frontend.trace.requests import load_workload
+        return load_workload(
+            "long32k",
+            concurrency=concurrency,
+            input=f"fixed:{input_n}",
+            output=f"fixed:{output_n}",
+            seed=1,
+        )
+
+    def test_default_hbm_lifetime_unchanged(self):
+        from hbf.ext.system.clock import Clock
+        from hbf.ext.system.evaluate import SystemOptions
+        from hbf.ext.system.gpu import load_gpu
+        from hbf.lifetime.geometry import Device, geometry_for
+        from hbf.lifetime.sim import SimOptions, simulate
+
+        m = load_model("llama-3.1-8b")
+        g = load_gpu("b200")
+        geo, _ = geometry_for(m, "bf16")
+        w = self._closed_workload("tiny", concurrency=2, input_n=1024, output_n=128)
+        dev = Device(banks=1024, pages_per_block=256, capacity_gib=512.0)
+        clk = Clock(m, g, geo, SystemOptions(weights="hbm"))
+        sim = simulate(geo, clk, w, dev, SimOptions(hours=0.05, warmup_h=0.0, x=1e5, weights="hbm"), model=m, gpu=g)
+        assert "weights" not in sim.result
+        assert "weight_segments" not in sim.result
+
+    def test_analytic_weight_refresh_rate_zero_kv_writes(self):
+        """R14.6: with weights on HBF and zero KV writes, refresh interval matches X / (ppb * steps/s)."""
+        from hbf.lifetime.clock import ConstantClock
+        from hbf.lifetime.geometry import DAY, Device, geometry_for
+        from hbf.lifetime.sim import SimOptions, simulate
+
+        m = load_model("llama-3.1-8b")
+        geo, _ = geometry_for(m, "bf16")
+        # policy='hbm_decode' + input=1 (< tpp=16) writes 0 KV pages to HBF.
+        w = self._closed_workload("weights_only", concurrency=1, input_n=1, output_n=500_000)
+        # 50 steps/s (20 ms/step), X = 1e5, ppb = 256 -> analytic interval = 1e5 / (256 * 50) = 7.8125 s.
+        dev = Device(banks=1024, pages_per_block=256, capacity_gib=512.0)
+        clk = ConstantClock(tpot_ns=20_000_000.0, layers=m.layers)
+        sim = simulate(
+            geo, clk, w, dev,
+            SimOptions(
+                policy="hbm_decode", hours=0.25, warmup_h=0.0, x=1e5,
+                retention_s=0.0, m5="off", share=0.1,  # sparse KV share=0.1 must NOT scale dense weight reads!
+                weights="hbf",
+            ),
+            model=m,
+        )
+        res = sim.result
+        assert res["kv_write_gb_s"] == 0.0
+        assert res["weight_segments"] > 0
+        # Analytic expected refresh rate per full weight segment: steps/s * ppb / X.
+        steps_per_s = 50.0
+        expected_interval_s = 1e5 / (256 * steps_per_s)  # 7.8125 s
+        span_s = res["measured_h"] * 3600.0
+        # Total weight pages across all weight segments divided by segment pages = effective full segments.
+        eff_segs = sim.weight_pages_total / sim.P
+        expected_refreshes_pages = eff_segs * (span_s / expected_interval_s) * sim.P
+        actual_refresh_pages = res["weight_refresh_gb_s"] * 1e9 * span_s / dev.page_bytes
+        rel_err = abs(actual_refresh_pages - expected_refreshes_pages) / expected_refreshes_pages
+        assert rel_err < 0.02
+
+        # Device-wide avg_pec_per_day should also match (eff_segs / S) * DAY / expected_interval_s.
+        expected_dev_pec_day = (eff_segs / sim.S) * (DAY / expected_interval_s)
+        assert abs(res["avg_pec_per_day"] - expected_dev_pec_day) / expected_dev_pec_day < 0.03
+
+    def test_flint_fig14_sanity_check(self):
+        """R14.6: FLINT params (X=1e6, ppb=1024, 50 tok/s) match Fig. 14 lifetime order of magnitude."""
+        from hbf.lifetime.clock import ConstantClock
+        from hbf.lifetime.geometry import DAY, Device, geometry_for
+        from hbf.lifetime.sim import SimOptions, simulate
+
+        m = load_model("llama-3.1-70b")
+        geo, _ = geometry_for(m, "bf16")
+        w = self._closed_workload("flint_check", concurrency=1, input_n=1, output_n=500_000)
+        # FLINT: 8 stacks × 512 GiB = 4 TiB, 512 planes/stack, ppb=1024 (2 GiB/segment), X=1e6, 50 steps/s.
+        dev = Device(banks=512, pages_per_block=1024, capacity_gib=512.0, dies=16, banks_per_die=32, host_channels=16)
+        clk = ConstantClock(tpot_ns=20_000_000.0, layers=m.layers)  # 50 steps/s
+        sim = simulate(
+            geo, clk, w, dev,
+            SimOptions(
+                policy="hbm_decode", hours=0.5, warmup_h=0.0, x=1e6,
+                retention_s=0.0, m5="off", stacks=8, weights="hbf",
+            ),
+            model=m,
+        )
+        res = sim.result
+        # Analytic period = 1e6 / (1024 * 50) = 19.53125 s -> 4423.68 refreshes/day per full weight block
+        # -> dedicated block life at 1e5 P/E = 22.6 days (FLINT Fig. 14: 29-day geomean, 7-33 day hot range).
+        expected_block_pec_day = DAY / (1e6 / (1024 * 50.0))
+        # Account for fractional tail segment (~8.8 segs -> 9 segs -> ~0.95x average across weight_segs_count).
+        w_pec_day = res["weight_avg_pec_per_day"]
+        assert 0.85 * expected_block_pec_day < w_pec_day < 1.05 * expected_block_pec_day
+        days_at_1e5 = 1e5 / w_pec_day
+        assert 15.0 < days_at_1e5 < 35.0  # matches FLINT Fig. 14 order of magnitude (~22.6 days vs 29 days)
+
+    @pytest.mark.parametrize("policy", ("packed", "dedicated"))
+    def test_weights_and_kv_never_share_segments(self, policy):
+        """R14.4: resident weight segments and KV segments stay strictly segregated across refreshes."""
+        from hbf.lifetime.clock import ConstantClock
+        from hbf.lifetime.geometry import Device, geometry_for
+        from hbf.lifetime.sim import SimOptions, simulate
+        from hbf.lifetime.sim.options import WEIGHT
+
+        m = load_model("llama-3.1-8b")
+        geo, _ = geometry_for(m, "bf16")
+        w = self._closed_workload("mixed", concurrency=4, input_n=2048, output_n=512)
+        dev = Device(banks=1024, pages_per_block=256, capacity_gib=128.0)
+        clk = ConstantClock(tpot_ns=20_000_000.0, layers=m.layers)
+        sim = simulate(
+            geo, clk, w, dev,
+            SimOptions(policy=policy, hours=0.1, warmup_h=0.0, x=1e5, retention_s=0.0, m5="off", weights="hbf"),
+            model=m,
+        )
+        assert sim.result["weight_refresh_events_rd"] > 0
+        # Check occupancy rows: NO segment may contain both WEIGHT and non-WEIGHT live rows!
+        n = sim.c_count
+        valid = sim.c_v[:n]
+        w_segs = set(sim.c_s[:n][valid & (sim.e_kind[sim.c_e[:n]] == WEIGHT)].tolist())
+        kv_segs = set(sim.c_s[:n][valid & (sim.e_kind[sim.c_e[:n]] != WEIGHT)].tolist())
+        assert w_segs
+        assert w_segs.isdisjoint(kv_segs)
+        assert len(w_segs) == sim.weight_segs_count
+        for s in w_segs:
+            assert sim.is_weight_seg[s]
+        for s in kv_segs:
+            assert not sim.is_weight_seg[s]
+
+    def test_weight_capacity_error_in_simulator(self):
+        from hbf.lifetime.clock import ConstantClock
+        from hbf.lifetime.geometry import Device, geometry_for
+        from hbf.lifetime.sim import CapacityError, SimOptions, simulate
+
+        m = load_model("llama-3.1-70b")  # ~141 GB
+        geo, _ = geometry_for(m, "bf16")
+        w = self._closed_workload("tiny", concurrency=1, input_n=1024, output_n=64)
+        dev = Device(banks=1024, pages_per_block=256, capacity_gib=64.0)  # < 141 GB
+        clk = ConstantClock(tpot_ns=20_000_000.0, layers=m.layers)
+        with pytest.raises(CapacityError, match="Resident HBF weights"):
+            simulate(geo, clk, w, dev, SimOptions(hours=0.01, warmup_h=0.0, weights="hbf"), model=m)
+
+    @pytest.mark.parametrize("stack_policy", ("striped", "per_request"))
+    def test_multistack_weights_on_hbf(self, stack_policy):
+        from hbf.ext.system.clock import Clock
+        from hbf.ext.system.evaluate import SystemOptions
+        from hbf.ext.system.gpu import load_gpu
+        from hbf.lifetime.geometry import Device, geometry_for
+        from hbf.lifetime.sim import SimOptions, simulate
+
+        m = load_model("llama-3.1-8b")
+        g = load_gpu("b200")
+        geo, _ = geometry_for(m, "bf16")
+        w = self._closed_workload("ms", concurrency=4, input_n=1024, output_n=256)
+        dev = Device(banks=1024, pages_per_block=256, capacity_gib=128.0)
+        clk = Clock(m, g, geo, SystemOptions(weights="hbf"), stacks=2)
+        sim = simulate(
+            geo, clk, w, dev,
+            SimOptions(hours=0.05, warmup_h=0.0, x=1e5, retention_s=0.0, stacks=2,
+                       stack_policy=stack_policy, weights="hbf"),
+            model=m, gpu=g,
+        )
+        assert sim.result["weights"] == "hbf"
+        assert sim.result["weight_segments"] >= 2
+        assert sim.result["weight_refresh_events_rd"] > 0
+        assert sim.result["hbm_fits"] is True
+
+
+
+

@@ -225,7 +225,14 @@ def configure(args):
                       "seed": args.seed}
     gpu_name = (args.gpu or "b200") if sys_ev is not None else None
     gpu_spec = sys_ev.load_gpu(gpu_name) if sys_ev is not None else None
-    sys_opts = sys_ev.SystemOptions(overlap=args.overlap, kv_consume=args.kv_consume) if sys_ev is not None else None
+    sys_opts = (
+        sys_ev.SystemOptions(
+            overlap=args.overlap, kv_consume=args.kv_consume,
+            weights=args.weights, weight_hbf_frac=args.weight_hbf_frac,
+            weight_hbf_layers=args.weight_hbf_layers,
+        )
+        if sys_ev is not None else None
+    )
     sim_options = option_values(args, SimOptions, skip=("share", "x", "pe_limits", "t_prog", "t_bers"))
     sim_options.update(t_prog=args.program_ns or params["program_ns"], t_bers=args.erase_ns or params["erase_ns"])
     if not args.analytic:

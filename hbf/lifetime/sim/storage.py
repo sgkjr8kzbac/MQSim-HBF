@@ -6,7 +6,7 @@ import numpy as np
 
 from ..geometry import CAUSES
 from ...frontend.kv.policy import choose_partition, frontier_bucket, request_stack_key
-from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, CapacityError
+from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, WEIGHT, CapacityError
 
 
 class _StorageMixin:
@@ -211,6 +211,7 @@ class _StorageMixin:
         if (self.is_free[s] or self.busy[s] or self.state[s] == OPEN or self.owner[s] != -1
                 or self.live[s] > EPS):
             return
+        self.is_weight_seg[s] = False
         self.is_free[s] = True
         p = self.part_of[s]
         heapq.heappush(self.heaps[p], self._key(s))
@@ -243,9 +244,12 @@ class _StorageMixin:
             self.stack_erases[self.stack_of[s]] += self.row
         self.reads[s] = 0.0
 
-    def _open(self, part, cause, owner=-1, prefix=False, bucket=0, epoch=-1):
+    def _open(self, part, cause, owner=-1, prefix=False, bucket=0, epoch=-1, weight=False):
         """Take a free segment of ``part`` and write its row 0 (an erase), reclaiming first when none is free."""
-        front = self.prefix_frontier if (prefix and self.opt.separate_prefix) else self.bucket_frontiers[bucket]
+        if weight:
+            front = self.weight_frontier
+        else:
+            front = self.prefix_frontier if (prefix and self.opt.separate_prefix) else self.bucket_frontiers[bucket]
         s = self._take(part)
         if s < 0 and not self.guard:
             self._reclaim(part, force=True, target=lambda: self.free_count[part] >= 1 or (owner < 0 and front[part] >= 0))
@@ -256,12 +260,13 @@ class _StorageMixin:
             raise CapacityError(f"No free segment in partition {part} at t = {self.t:.1f} s "
                                 f"({self.S} segments of {self.P} pages); raise --capacity-gib or --low-watermark")
         self._erase(s, cause)
+        self.is_weight_seg[s] = bool(weight)
         self.state[s], self.owner[s], self.fill[s] = OPEN, owner, 0.0
         if owner >= 0:
             self.e_owned[owner].append(s)
         else:
             front[part] = s
-            if not (prefix and self.opt.separate_prefix) and epoch >= 0:
+            if not weight and not (prefix and self.opt.separate_prefix) and epoch >= 0:
                 self.bucket_epoch[bucket][part] = max(self.bucket_epoch[bucket][part], epoch)
         return s
 
@@ -273,6 +278,8 @@ class _StorageMixin:
                 self.bucket_frontiers[b][p] = -1
         if self.prefix_frontier[p] == s:
             self.prefix_frontier[p] = -1
+        if self.weight_frontier[p] == s:
+            self.weight_frontier[p] = -1
         o = self.owner[s]
         if o >= 0:
             if self.e_dseg[o] == s:
@@ -288,11 +295,13 @@ class _StorageMixin:
     # ---- writes ----------------------------------------------------------------------------
     def _write_part(self, e, part, n, cause, align=False):
         """Append ``n`` pages of entry ``e`` onto a single partition ``part``."""
-        dedicated = self.opt.policy == "dedicated"
-        use_prefix = self.opt.separate_prefix and self.e_kind[e] == PREFIX
-        bucket = 0 if use_prefix else int(self.e_bucket[e])
-        epoch = -1 if use_prefix else int(self.e_epoch[e])
-        front = self.prefix_frontier if use_prefix else self.bucket_frontiers[bucket]
+        is_weight = self.e_kind[e] == WEIGHT
+        dedicated = (self.opt.policy == "dedicated") and not is_weight
+        use_prefix = (not is_weight) and self.opt.separate_prefix and self.e_kind[e] == PREFIX
+        bucket = 0 if (is_weight or use_prefix) else int(self.e_bucket[e])
+        epoch = -1 if (is_weight or use_prefix) else int(self.e_epoch[e])
+        front = (self.weight_frontier if is_weight
+                 else (self.prefix_frontier if use_prefix else self.bucket_frontiers[bucket]))
         st = int(self.stack_of_part[part])
         while n > EPS:
             if dedicated:
@@ -309,7 +318,7 @@ class _StorageMixin:
                         self.e_dseg[e] = s
             else:
                 s = front[part]
-                if (s >= 0 and not use_prefix and cause == "prefill"
+                if (s >= 0 and not is_weight and not use_prefix and cause == "prefill"
                         and self.opt.lifetime_bucket == "start_time"
                         and epoch >= 0 and self.bucket_epoch[bucket][part] >= 0
                         and epoch > self.bucket_epoch[bucket][part]):
@@ -325,7 +334,7 @@ class _StorageMixin:
                             self._close(s)
                             s = -1
                 if s < 0:
-                    s = self._open(part, cause, prefix=use_prefix, bucket=bucket, epoch=epoch)
+                    s = self._open(part, cause, prefix=use_prefix, bucket=bucket, epoch=epoch, weight=is_weight)
                 align = False
             k = min(n, self.P - self.fill[s])
             self.fill[s] += k
@@ -338,6 +347,8 @@ class _StorageMixin:
             self._row(e, s, k)
             self._program(cause, k)
             self.stack_programs[st] += k
+            if is_weight and cause in ("refresh_rd", "refresh_ret"):
+                self.weight_refresh_pages += k
             if cause == "prefill" and self.prefill_arrivals is not None:
                 self.prefill_arrivals.written[st] += k
             n -= k
@@ -362,23 +373,38 @@ class _StorageMixin:
         for s, i in self.e_rows[e].items():
             self.reads[s] += self.c_n[i] * self.read_mult / self.row
 
+    def _read_weights_once(self):
+        """One prefill forward pass reads every HBF-resident weight page once."""
+        for we in self.weight_entries:
+            for s, i in self.e_rows[we].items():
+                self.reads[s] += self.c_n[i] * self.weight_read_scale
+
     # ---- block reads -----------------------------------------------------------------------
     def _flush_reads(self):
         """Apply the read steps accrued since the last flush to the segments holding each entry."""
         if not self.pending_reads:
             return
         n = self.c_count
-        weight = self.c_n[:n] * self.e_steps[self.c_e[:n]]
+        ce = self.c_e[:n]
+        weight = self.c_n[:n] * self.e_steps[ce]
         weight[~self.c_v[:n]] = 0.0
-        self.reads += np.bincount(self.c_s[:n], weight, self.S) * self.read_scale
+        if self.weight_entries:
+            is_w = self.e_kind[ce] == WEIGHT
+            kv_w = np.where(is_w, 0.0, weight)
+            wt_w = np.where(is_w, weight, 0.0)
+            self.reads += (np.bincount(self.c_s[:n], kv_w, self.S) * self.read_scale
+                           + np.bincount(self.c_s[:n], wt_w, self.S) * self.weight_read_scale)
+        else:
+            self.reads += np.bincount(self.c_s[:n], weight, self.S) * self.read_scale
         self.e_steps[:] = 0.0
         self.pending_reads = False
 
     def _entry_reads(self, e):
         k = self.e_steps[e]
         if k:
+            scale = self.weight_read_scale if self.e_kind[e] == WEIGHT else self.read_scale
             for s, i in self.e_rows[e].items():
-                self.reads[s] += self.c_n[i] * k * self.read_scale
+                self.reads[s] += self.c_n[i] * k * scale
             self.e_steps[e] = 0.0
 
     def _rates(self):
@@ -386,6 +412,8 @@ class _StorageMixin:
         on = self._decode_slots()
         rate = np.zeros(self.e_cap)
         np.add.at(rate, self.sl_entry[on], 1.0)
+        if self.weight_entries and len(on):
+            rate[self.weight_entry_idx] = 1.0
         pre = self.sl_prefix[on]
         pre = pre[pre >= 0]
         if len(pre):
@@ -403,8 +431,15 @@ class _StorageMixin:
                         seen.add(be)
                         rate[be] = 1.0
         n = self.c_count
-        weight = self.c_n[:n] * rate[self.c_e[:n]]
+        ce = self.c_e[:n]
+        weight = self.c_n[:n] * rate[ce]
         weight[~self.c_v[:n]] = 0.0
+        if self.weight_entries:
+            is_w = self.e_kind[ce] == WEIGHT
+            kv_w = np.where(is_w, 0.0, weight)
+            wt_w = np.where(is_w, weight, 0.0)
+            return (np.bincount(self.c_s[:n], kv_w, self.S) * self.read_scale
+                    + np.bincount(self.c_s[:n], wt_w, self.S) * self.weight_read_scale)
         return np.bincount(self.c_s[:n], weight, self.S) * self.read_scale
 
     # ---- admission and completion ------------------------------------------------------------
