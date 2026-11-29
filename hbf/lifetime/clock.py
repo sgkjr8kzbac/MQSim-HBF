@@ -74,6 +74,42 @@ def stack_link_floor_ns(max_stack_bytes, total_bytes, *, ucie_grade=None, host_c
     return floor
 
 
+def stack_read_load(per_req, partitions, partition_banks, req_stacks, stack_policy, *, banks, stacks, balance):
+    """Return ``(rounds, max_stack_pages, total_pages)`` for one layer's per-request page array."""
+    total_pages = float(per_req.sum())
+    if total_pages <= 0:
+        return 0, 0.0, 0.0
+    if stack_policy == "striped" and stacks > 1:
+        per_stack_total = total_pages / stacks
+        if partitions is not None and partition_banks:
+            parts = np.asarray(partitions, dtype=np.int64)
+            max_part = float(np.bincount(parts, weights=per_req).max()) / stacks
+            rounds = math.ceil(balance * max_part / partition_banks - 1e-9)
+        else:
+            rounds = math.ceil(balance * per_stack_total / banks - 1e-9)
+        return rounds, per_stack_total, total_pages
+    if req_stacks is not None and stacks > 1:
+        st = np.asarray(req_stacks, dtype=np.int64)
+        stack_totals = np.bincount(st, weights=per_req, minlength=stacks)
+        max_stack = float(stack_totals.max())
+        if partitions is not None and partition_banks:
+            parts = np.asarray(partitions, dtype=np.int64)
+            n_intra = max(1, banks // partition_banks)
+            g_parts = st * n_intra + parts
+            max_part = float(np.bincount(g_parts, weights=per_req).max())
+            rounds = math.ceil(balance * max_part / partition_banks - 1e-9)
+        else:
+            rounds = math.ceil(balance * max_stack / banks - 1e-9)
+        return rounds, max_stack, total_pages
+    if partitions is not None and partition_banks:
+        parts = np.asarray(partitions, dtype=np.int64)
+        max_load = float(np.bincount(parts, weights=per_req).max())
+        rounds = math.ceil(balance * max_load / partition_banks - 1e-9)
+        return rounds, total_pages, total_pages
+    rounds = math.ceil(balance * total_pages / banks - 1e-9)
+    return rounds, total_pages, total_pages
+
+
 class ReadTimeClock(StepClock):
     """Core HBF clock: step time = HBF read time (rounds model + optional link caps) + constant compute term.
 
@@ -104,42 +140,7 @@ class ReadTimeClock(StepClock):
                 "banks": self.banks, "stacks": self.stacks, "compute_ns": self.compute_ns,
                 "ucie_grade": self.ucie_grade, "shared_link_gb_s": self.shared_link_gb_s}
 
-    def _per_stack_loads(self, per_req, partitions, partition_banks, req_stacks, stack_policy):
-        """Return ``(rounds, max_stack_pages, total_pages)`` for one layer's per-request page array."""
-        total_pages = float(per_req.sum())
-        if total_pages <= 0:
-            return 0, 0.0, 0.0
-        if stack_policy == "striped" and self.stacks > 1:
-            per_stack_total = total_pages / self.stacks
-            if partitions is not None and partition_banks:
-                parts = np.asarray(partitions, dtype=np.int64)
-                max_part = float(np.bincount(parts, weights=per_req).max()) / self.stacks
-                rounds = math.ceil(self.balance * max_part / partition_banks - 1e-9)
-            else:
-                rounds = math.ceil(self.balance * per_stack_total / self.banks - 1e-9)
-            return rounds, per_stack_total, total_pages
-        if req_stacks is not None and self.stacks > 1:
-            st = np.asarray(req_stacks, dtype=np.int64)
-            stack_totals = np.bincount(st, weights=per_req, minlength=self.stacks)
-            max_stack = float(stack_totals.max())
-            if partitions is not None and partition_banks:
-                parts = np.asarray(partitions, dtype=np.int64)
-                n_intra = max(1, self.banks // partition_banks)
-                g_parts = st * n_intra + parts
-                max_part = float(np.bincount(g_parts, weights=per_req).max())
-                rounds = math.ceil(self.balance * max_part / partition_banks - 1e-9)
-            else:
-                rounds = math.ceil(self.balance * max_stack / self.banks - 1e-9)
-            return rounds, max_stack, total_pages
-        if partitions is not None and partition_banks:
-            parts = np.asarray(partitions, dtype=np.int64)
-            max_load = float(np.bincount(parts, weights=per_req).max())
-            rounds = math.ceil(self.balance * max_load / partition_banks - 1e-9)
-            return rounds, total_pages, total_pages
-        rounds = math.ceil(self.balance * total_pages / self.banks - 1e-9)
-        return rounds, total_pages, total_pages
-
-    def _rounds_for(self, ctx, hbf_ctx, partitions, partition_banks, req_stacks=None, stack_policy=None,
+    def _rounds_for(self, hbf_ctx, partitions, partition_banks, req_stacks=None, stack_policy=None,
                     read_placement=None):
         geo = self.geometry
         share = self.ratios.get("pages", 1.0)
@@ -151,14 +152,18 @@ class ReadTimeClock(StepClock):
             return layer_rounds, max_stack_l, total_l, sum(total_l) / self.layers
         if hasattr(geo, "layer_row_pages"):
             per_req_layers = geo.per_request_layer_row_pages(hbf_ctx) * share
-            res = [self._per_stack_loads(per_req_layers[l], partitions, partition_banks, req_stacks, stack_policy)
+            res = [stack_read_load(per_req_layers[l], partitions, partition_banks, req_stacks, stack_policy,
+                                   banks=self.banks, stacks=self.stacks, balance=self.balance)
                    for l in range(self.layers)]
             layer_rounds = tuple(r for r, _, _ in res)
             max_stack_l = tuple(ms for _, ms, _ in res)
             total_l = tuple(tot for _, _, tot in res)
             return layer_rounds, max_stack_l, total_l, float(sum(total_l) / len(total_l))
         per_req = geo.per_request_row_pages(hbf_ctx) * share
-        rounds, max_stack, pages = self._per_stack_loads(per_req, partitions, partition_banks, req_stacks, stack_policy)
+        rounds, max_stack, pages = stack_read_load(
+            per_req, partitions, partition_banks, req_stacks, stack_policy,
+            banks=self.banks, stacks=self.stacks, balance=self.balance,
+        )
         return (rounds,) * self.layers, (max_stack,) * self.layers, (pages,) * self.layers, pages
 
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
@@ -170,7 +175,7 @@ class ReadTimeClock(StepClock):
             return None
         hbf_ctx = ctx if hbm_tokens is None else ctx - np.asarray(hbm_tokens, dtype=np.int64)
         layer_rounds, max_stack_l, total_l, mean_pages = self._rounds_for(
-            ctx, hbf_ctx, partitions, partition_banks, req_stacks=req_stacks, stack_policy=stack_policy,
+            hbf_ctx, partitions, partition_banks, req_stacks=req_stacks, stack_policy=stack_policy,
             read_placement=read_placement,
         )
         hetero = hasattr(self.geometry, "layer_row_pages")
