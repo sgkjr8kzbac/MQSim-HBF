@@ -1189,3 +1189,10 @@ def test_calibration_gets_the_overridden_model_not_its_preset(monkeypatch, tmp_p
         lifetime_cli.main(["--analytic", "--model", "llama-3.1-8b", "--workload", "chat",
                            "--output", str(tmp_path / "run2")])
     assert seen["model"] == "llama-3.1-8b"  # a plain preset keeps its name (and its calibration cache)
+
+
+def test_lifetime_lists_keep_format_parameters_and_model_json_whole():
+    from hbf.lifetime.cli import _list
+    assert _list("bf16,kivi2:group=32,residual=128") == ["bf16", "kivi2:group=32,residual=128"]
+    assert _list('{"preset": "llama-3.1-8b", "kv_heads": 4}') == ['{"preset": "llama-3.1-8b", "kv_heads": 4}']
+    assert _list("64,256", int) == [64, 256] and _list("chat,long32k") == ["chat", "long32k"]
