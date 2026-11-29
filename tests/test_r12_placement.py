@@ -458,3 +458,41 @@ def test_global_prefix_reads_use_source_stack_and_shared_link(prefix_mode, prefi
         step = sim._clock_step()
         assert step.rounds == rounds
         assert step.h_ns == pytest.approx((expected_loads.sum() + 3 * prefix) * geo.page_bytes / cap)
+
+
+@pytest.mark.parametrize(("mode", "rate"), [
+    ("colocated", {"prefill_rate": 409_600}),
+    ("disaggregated", {"prefill_transfer_gb_s": 0.2097152}),
+])
+def test_lifetime_arrival_prefill_only_charges_pages_in_decode_windows(mode, rate):
+    geo = Geometry(1, 1, parse_format("bf16", 128).tensors)
+    device = Device(banks=16, pages_per_block=32, capacity_gib=0.0625)
+    clock = ConstantClock(1e6, layers=1, idle_share=0.1)
+    workload = scripted([
+        {"arrival": 0, "input": 32, "output": 180},
+        {"arrival": 0.03, "input": 4096, "output": 8},
+        {"arrival": 0.075, "input": 4096, "output": 8},
+    ], max_batch=4)
+    sim = simulate(geo, clock, workload, device, SimOptions(
+        prefill=mode, prefill_write_model="arrival", hours=0.0001, warmup_h=0, quantum_s=0.05, **rate,
+    ))
+    result = sim.result
+    assert result["completed"] == 3
+    prefill = geo.stored_pages(np.array([32, 4096]))
+    assert result["prefill_decode_pages"] == pytest.approx(2 * prefill[1])
+    assert result["prefill_decode_pages"] < prefill[0] + 2 * prefill[1]
+    assert result["m5_arrival_extra_ms"] > 2 * result["m5_average_extra_ms"]
+    assert result["max_step_extra_ms"] > result["max_step_extra_average_ms"]
+    assert sim.prefill_arrivals.ready_s[0] == pytest.approx(32 / 409_600)
+
+
+def test_lifetime_cli_accepts_timed_prefill_and_rejects_missing_link():
+    from hbf.lifetime.cli import build_parser
+
+    parsed = build_parser().parse_args([
+        "--prefill-write-model", "arrival", "--prefill-transfer-gb-s", "0.25", "--prefill-rate", "409600",
+    ])
+    assert (parsed.prefill_write_model, parsed.prefill_transfer_gb_s, parsed.prefill_rate) == (
+        "arrival", .25, 409_600)
+    with pytest.raises(ValueError, match="prefill_transfer_gb_s"):
+        SimOptions(prefill_write_model="arrival")

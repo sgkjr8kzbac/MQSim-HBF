@@ -1,8 +1,9 @@
 """Options, constants, and exceptions for the segment-level lifetime event simulator."""
+import math
 from dataclasses import dataclass
 
 from ..geometry import CAUSES
-from ..interference import MODES as M5_MODES
+from ..interference import MODES as M5_MODES, WRITE_MODELS
 
 SIM_POLICIES = ("packed", "dedicated", "hbm_decode", "layer_major", "vllm_pool")
 WEAR = ("none", "dynamic", "ideal", "remap")
@@ -51,6 +52,8 @@ class SimOptions:
     victim: str = "greedy"  # greedy (fewest pages to copy) or cost_benefit ((1 - u) * age / (1 + u))
     prefill: str = "disaggregated"  # disaggregated or colocated (adds input / prefill_tok_s per admission)
     prefill_rate: float | None = None  # optional explicit prefill tok/s (core, no GPU required)
+    prefill_write_model: str = "average"  # arrival uses actual write intervals for M5
+    prefill_transfer_gb_s: float | None = None  # shared KV transfer resource in arrival mode
     pre_open: bool = False  # pre-open free segments in idle time (takes non-replay erases off M5)
     separate_prefix: bool = False  # keep shared prefixes on their own write frontier per partition
     lifetime_bucket: str = "none"  # none | start_time | output_len (HBFlex §5.4 bucketed frontiers)
@@ -89,6 +92,16 @@ class SimOptions:
             raise ValueError(f"victim must be one of {', '.join(VICTIMS)}")
         if self.prefill not in ("disaggregated", "colocated"):
             raise ValueError("prefill must be disaggregated or colocated")
+        if self.prefill_write_model not in WRITE_MODELS:
+            raise ValueError(f"prefill_write_model must be one of {WRITE_MODELS}")
+        bw = self.prefill_transfer_gb_s
+        if bw is not None and (not math.isfinite(bw) or bw <= 0):
+            raise ValueError("prefill_transfer_gb_s must be finite and positive")
+        if self.prefill_write_model == "arrival":
+            if self.prefill == "disaggregated" and bw is None:
+                raise ValueError("disaggregated arrival prefill needs prefill_transfer_gb_s")
+            if self.policy == "layer_major":
+                raise ValueError("arrival prefill needs a request-based lifetime allocator")
         if self.prefix_reads not in ("per_request", "once", "coalesced") or self.align not in ("row", "none"):
             raise ValueError("prefix_reads is per_request or coalesced (once); align is row or none")
         if self.prefix_mode not in PREFIX_CACHE_MODES:

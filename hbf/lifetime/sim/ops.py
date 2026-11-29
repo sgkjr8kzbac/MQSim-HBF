@@ -50,6 +50,7 @@ class _OpsMixin:
     def _admit(self, req):
         """Start a request: prefix and session entries, prefill writes. False when space is short."""
         w = self.workload
+        written_before = self.prefill_arrivals.written.copy() if self.prefill_arrivals is not None else None
         pre_tokens = (req.prefix_tokens or w.prefix_tokens) if req.prefix >= 0 else 0
         start = pre_tokens + req.history + req.input
         end = start + req.output
@@ -133,15 +134,8 @@ class _OpsMixin:
             if own > EPS:
                 self._write(e, own, "prefill", align=True)
             self._vllm_write(e, have, start)
-            if self.opt.prefill == "colocated":
-                prefill_toks = start - hit_tokens
-                if prefill_toks > 0:
-                    pf_scale = 1 if self.opt.stack_policy is not None else self.opt.stacks
-                    dt = pf_scale * prefill_toks / resolve_prefill_tok_s(
-                        self.model, self.gpu, hit_tokens + start, prefill_rate=self.opt.prefill_rate)
-                    self.prefill_dt += dt
-                    self.acc["prefill_s"] += dt
             slot = self.free_slots.pop()
+            self._time_prefill(slot, start - hit_tokens, hit_tokens + start, written_before)
             self.sl_on[slot], self.sl_req[slot] = True, req
             self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, -1, part
             self.sl_prefix_blocks[slot] = hit_entries + new_entries
@@ -211,16 +205,9 @@ class _OpsMixin:
         self.e_tokens[e], self.e_stored[e] = start - pre_tokens, start
         self._write(e, own, "prefill", align=sess < 0)
         self._vllm_write(e, have, start)
-        if self.opt.prefill == "colocated":
-            prefill_toks = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
-            if prefill_toks > 0:
-                cached = start - prefill_toks
-                pf_scale = 1 if self.opt.stack_policy is not None else self.opt.stacks
-                dt = pf_scale * prefill_toks / resolve_prefill_tok_s(
-                    self.model, self.gpu, cached + start, prefill_rate=self.opt.prefill_rate)
-                self.prefill_dt += dt
-                self.acc["prefill_s"] += dt
+        uncached = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
         slot = self.free_slots.pop()
+        self._time_prefill(slot, uncached, 2 * start - uncached, written_before)
         self.sl_on[slot], self.sl_req[slot] = True, req
         self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, pre, part
         self.sl_prefix_blocks[slot] = []
@@ -230,6 +217,22 @@ class _OpsMixin:
         self.n_running += 1
         self.n["admitted"] += 1
         return True
+
+    def _time_prefill(self, slot, uncached, context, written_before):
+        opts = self.opt
+        duration = 0.0
+        if opts.prefill == "colocated" and uncached > 0:
+            scale = 1 if opts.stack_policy is not None else opts.stacks
+            duration = scale * uncached / resolve_prefill_tok_s(
+                self.model, self.gpu, context, prefill_rate=opts.prefill_rate)
+            self.acc["prefill_s"] += duration
+        if self.prefill_arrivals is None:
+            self.prefill_dt += duration
+            return
+        pages = self.prefill_arrivals.written - written_before
+        if opts.prefill == "disaggregated":
+            duration = float(pages.sum()) * (self.dev.page_bytes / 1e9) / opts.prefill_transfer_gb_s
+        self.prefill_arrivals.schedule(slot, self.t, duration, pages)
 
     def _complete(self, slot):
         req, e, pre = self.sl_req[slot], int(self.sl_entry[slot]), int(self.sl_prefix[slot])

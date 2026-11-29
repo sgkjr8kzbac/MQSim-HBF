@@ -179,6 +179,10 @@ def build_parser():
     sim.add_argument("--prefill", choices=("disaggregated", "colocated"), default="disaggregated",
                      help="prefill timing: disaggregated (default, no decode delay) or colocated (adds "
                           "input / prefill_tok_s serial time per admission)")
+    sim.add_argument("--prefill-rate", type=float, help="explicit colocated prefill rate (tokens/s)")
+    sim.add_argument("--prefill-write-model", choices=("average", "arrival"), default="average",
+                     help="M5 prefill writes: average (default) or timed arrivals")
+    sim.add_argument("--prefill-transfer-gb-s", type=float, help="KV transfer GB/s for disaggregated timed prefill")
     sim.add_argument("--pre-open", action="store_true",
                      help="pre-open free segments in idle time (takes non-replay erases off M5 interference)")
     sim.add_argument("--separate-prefix", action="store_true",
@@ -227,6 +231,11 @@ def configure(args):
     from ..registry import REGISTRY
     explicit_sys = args.gpu is not None or args.overlap != "serial" or args.kv_consume != "stream"
     sys_ev = REGISTRY.get_evaluator("system", required=explicit_sys)
+    if args.prefill_write_model == "arrival":
+        if args.analytic:
+            raise ValueError("--prefill-write-model arrival requires the event simulation")
+        if args.prefill == "disaggregated" and args.prefill_transfer_gb_s is None:
+            raise ValueError("--prefill-write-model arrival requires --prefill-transfer-gb-s with disaggregated prefill")
     if not args.analytic:
         if args.hours is None:
             raise ValueError("The event simulation needs --hours (simulated time); use --analytic for the "
@@ -355,6 +364,9 @@ def configure(args):
             "analytic": args.analytic, "hours": args.hours, "warmup_h": args.warmup_h, "wear": args.wear,
             "refresh": args.refresh, "refresh_idle": args.refresh_idle, "reclaim": args.reclaim,
             "victim": args.victim, "prefill": args.prefill, "pre_open": args.pre_open,
+            **({"prefill_rate": args.prefill_rate} if args.prefill_rate is not None else {}),
+            **({"prefill_write_model": args.prefill_write_model, "prefill_transfer_gb_s": args.prefill_transfer_gb_s}
+               if args.prefill_write_model != "average" or args.prefill_transfer_gb_s is not None else {}),
             "separate_prefix": args.separate_prefix,
             "lifetime_bucket": args.lifetime_bucket,
             "lifetime_bucket_count": args.lifetime_bucket_count,
@@ -513,6 +525,8 @@ def _simulation_run(directory, config):
                 wear=config["wear"], refresh=config["refresh"], refresh_idle=config["refresh_idle"],
                 reclaim=config["reclaim"], victim=config.get("victim", "greedy"),
                 prefill=config.get("prefill", "disaggregated"), pre_open=config.get("pre_open", False),
+                prefill_rate=config.get("prefill_rate"), prefill_write_model=config.get("prefill_write_model", "average"),
+                prefill_transfer_gb_s=config.get("prefill_transfer_gb_s"),
                 separate_prefix=config.get("separate_prefix", False),
                 lifetime_bucket=config.get("lifetime_bucket", "none"),
                 lifetime_bucket_count=config.get("lifetime_bucket_count", 4),

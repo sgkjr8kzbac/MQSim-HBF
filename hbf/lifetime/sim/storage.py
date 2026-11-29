@@ -348,6 +348,8 @@ class _StorageMixin:
             self._row(e, s, k)
             self._program(cause, k)
             self.stack_programs[st] += k
+            if cause == "prefill" and self.prefill_arrivals is not None:
+                self.prefill_arrivals.written[st] += k
             n -= k
             if self.fill[s] >= self.P - EPS:
                 self._close(s)
