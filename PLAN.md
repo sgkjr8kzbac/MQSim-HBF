@@ -2,6 +2,8 @@
 
 本文件记录研究目标、阶段安排、各模块状态和后续可认领的任务，供人与 agent 协作时使用。实验结果写在 [REPORT.md](REPORT.md)，用法写在 [README.md](README.md)，设计讨论记录在 [docs/design/](docs/design/)，参数来源在 [docs/research/params.md](docs/research/params.md)。
 
+> **接手请先读 [docs/handoff.md](docs/handoff.md)**：其中汇总了截至 2026-11-29 的全部讨论、决定、当前进度（R10–R14 代码基本完成，正在做最后一轮修正）和待办事项。本文件第 5 阶段的状态以交接文档为准，待代码阶段结束后统一更新。
+
 最后更新：第 4 阶段整理与重构（[docs/design/restructure.md](docs/design/restructure.md) 的 **R0–R9**）已在 `refactor/modular` 分支全部完成（含 R7 Mooncake 公共请求级轨迹、R9 HBFSim 第二后端评估与 R8 文档收尾）。后端分工：MQSim-HBF 是单 stack 读干扰、刷新与寿命的主验证后端；轮数模型负责 MOCS、协议约束与参数扫描；HBFSim 是独立的交叉核对后端，第 5 阶段打补丁放宽其单 stack 几何限制后，用来核对多 stack。多 stack 的主力是轮数模型与寿命模型。下一阶段（R10–R14）见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md)。本地批量运行方法见 [docs/local-runs.md](docs/local-runs.md)。
 
 ---
