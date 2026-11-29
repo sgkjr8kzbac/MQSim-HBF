@@ -1,9 +1,10 @@
 """Built-in extension ``hbf.ext.system``: GPU roofline, AIConfigurator lookup, decode TPOT, TPOT clock, and GPU prefill rate."""
 from .aic import AicTableSet, clear_aic_cache, default_tables_dir, load_aic_tables
 from .clock import Clock
-from .evaluate import (KV_CONSUME, REQUIRED_ROW_KEYS, ROW_KEYS, SELECTIONS, TIMINGS, WEIGHTS, SystemOptions,
-                       SystemResult, evaluate, linear_ns, main, parse_overlap, read_layers, report_lines,
-                       system_meta, timeline, write_outputs)
+from .evaluate import (ATTACHS, KV_CONSUME, REQUIRED_ROW_KEYS, ROW_KEYS, SELECTIONS, TIMINGS, WEIGHTS,
+                       HbmCapacityReport, PackagingSpec, SystemOptions, SystemResult, check_hbm_capacity,
+                       decode_activation_workspace_bytes, evaluate, linear_ns, main, parse_overlap, read_layers,
+                       report_lines, resolve_packaging, system_meta, timeline, write_outputs)
 from .gpu import GPUS, GpuSpec, aic_prefill_tok_s, load_gpu, prefill_tok_s
 
 
@@ -13,6 +14,8 @@ class _SystemEvaluator:
     SystemOptions = SystemOptions
     load_gpu = staticmethod(load_gpu)
     evaluate = staticmethod(evaluate)
+    check_hbm_capacity = staticmethod(check_hbm_capacity)
+    resolve_packaging = staticmethod(resolve_packaging)
     report_lines = staticmethod(report_lines)
     main = staticmethod(main)
 

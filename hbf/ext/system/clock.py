@@ -6,7 +6,7 @@ import numpy as np
 from ...lifetime.clock import StepClock, StepTime, stack_link_floor_ns, stack_read_load
 from ...lifetime.geometry import F1
 from ...lifetime.interference import hbf_gaps
-from .evaluate import SystemOptions, evaluate
+from .evaluate import SystemOptions, evaluate, resolve_packaging
 
 
 class Clock(StepClock):
@@ -27,18 +27,30 @@ class Clock(StepClock):
         self.model, self.gpu, self.geometry = model, gpu, geometry
         self.options = options or SystemOptions()
         self.read_ns, self.banks, self.stacks = read_ns, banks, stacks
+        self.packaging = resolve_packaging(self.gpu, self.options, self.stacks)
         self.layer_ns, self.round_ns, self.balance = layer_ns, round_ns, balance
         self.ratios = dict(ratios or {})
         self.selection, self.kv_format = selection, kv_format
         self.ucie_grade = ucie_grade
         self.host_channels = int(host_channels)
-        self.shared_link_gb_s = shared_link_gb_s
+        # Propagate options.shared_link_gb_s in cascade mode; if both are set, keep the tighter cap.
+        opt_link = self.packaging.shared_link_gb_s
+        if shared_link_gb_s is not None and opt_link is not None:
+            self.shared_link_gb_s = min(float(shared_link_gb_s), float(opt_link))
+        elif shared_link_gb_s is not None:
+            self.shared_link_gb_s = float(shared_link_gb_s)
+        else:
+            self.shared_link_gb_s = opt_link
         self.cache = {}
 
     def describe(self):
         desc = {"layer_ns": self.layer_ns, "round_ns": self.round_ns, "balance": self.balance,
                 "ratios": self.ratios, "read_ns": self.read_ns, "banks": self.banks, "stacks": self.stacks,
                 "selection": self.selection, "kv_format": self.kv_format, "overlap": self.options.overlap,
+                "attach": self.packaging.attach, "hbm_stacks": self.packaging.hbm_stacks,
+                "effective_hbm_gb": self.packaging.gpu.hbm_gb,
+                "effective_hbm_gb_s": self.packaging.gpu.hbm_gb_s,
+                "base_die_sram_mib": self.packaging.base_die_sram_mib,
                 "ucie_grade": self.ucie_grade, "shared_link_gb_s": self.shared_link_gb_s}
         if self.options.timing == "aic":
             from .aic import DEFAULT_FRAMEWORK, DEFAULT_VERSION, load_aic_tables
@@ -141,9 +153,12 @@ class Clock(StepClock):
             result = evaluate(rows, self.model, self.gpu, self.options, meta)
             row, layers = result.steps[0], result.layers
             attn = [x["attn_staged_ns" if self.options.staged else "attn_ns"] for x in layers]
-            gaps = hbf_gaps(h, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
-                            self.options.overlap, self.options.staged)
-            gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h) - sum(gaps))
+            if math.isfinite(row["tpot_hbf_est_ns"]):
+                gaps = hbf_gaps(h, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
+                                self.options.overlap, self.options.staged)
+                gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h) - sum(gaps))
+            else:
+                gaps = [math.inf] * len(layers)
             out = StepTime(row["tpot_hbf_est_ns"], row["gpu_ns"], row["tpot_hbm_ns"],
                            sum(h) / len(h), tuple(gaps), float(layer_pages.mean()),
                            max(layer_rounds) if layer_rounds else 0, b, layer_rounds)
@@ -185,9 +200,12 @@ class Clock(StepClock):
         row, layers = result.steps[0], result.layers
         attn = [x["attn_staged_ns" if self.options.staged else "attn_ns"] for x in layers]
         h = [est] * len(layers)
-        gaps = hbf_gaps(h, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
-                        self.options.overlap, self.options.staged)
-        gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h) - sum(gaps))
+        if math.isfinite(row["tpot_hbf_est_ns"]):
+            gaps = hbf_gaps(h, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
+                            self.options.overlap, self.options.staged)
+            gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h) - sum(gaps))
+        else:
+            gaps = [math.inf] * len(layers)
         out = StepTime(row["tpot_hbf_est_ns"], row["gpu_ns"], row["tpot_hbm_ns"], est, tuple(gaps), pages, rounds, b)
         self.cache[key] = out
         return out

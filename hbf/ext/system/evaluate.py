@@ -11,17 +11,20 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+from ...lifetime.clock import stack_link_floor_ns
 from ...models import load_model
 from ...util import _plain, parse_overlap, write_table
 from .aic import (DEFAULT_FRAMEWORK, DEFAULT_VERSION, load_aic_tables, model_hbm_decode_attn_ns,
                   model_layer_post_ns, model_layer_pre_ns, model_lm_head_ns)
-from .gpu import load_gpu
+from .gpu import GpuSpec, load_gpu
 
 NS = 1e9
+MIB = 1024 * 1024
 KV_CONSUME = ("stream", "staged")
 SELECTIONS = ("static", "dynamic")
 WEIGHTS = ("hbm", "hbf")
 TIMINGS = ("roofline", "aic")
+ATTACHS = ("cascade", "replace", "hbf_only")
 ROW_KEYS = ("step", "layer", "est_ns", "bound_ns", "burst_bytes", "hbm_bytes", "attended_tokens", "dequant_ops",
             "attended_elements")
 REQUIRED_ROW_KEYS = ("step", "layer", "bound_ns", "burst_bytes", "attended_tokens")
@@ -36,6 +39,11 @@ class SystemOptions:
     aic_framework: str | None = None
     aic_version: str | None = None
     aic_tables_dir: str | Path | None = None
+    attach: str = "cascade"  # cascade | replace | hbf_only
+    hbm_stacks: int | None = None
+    base_die_sram_mib: float = 64.0
+    shared_link_gb_s: float | None = None
+    strict_hbm_fit: bool = False
 
     def __post_init__(self):
         parse_overlap(self.overlap)
@@ -47,6 +55,26 @@ class SystemOptions:
             raise NotImplementedError("Weights on HBF (OCP spec section 13) are not implemented; use weights=hbm")
         if self.timing not in TIMINGS:
             raise ValueError(f"timing must be one of {', '.join(TIMINGS)}")
+        if self.attach not in ATTACHS:
+            raise ValueError(f"attach must be one of {', '.join(ATTACHS)}")
+        if self.hbm_stacks is not None:
+            if type(self.hbm_stacks) is not int or self.hbm_stacks < 0:
+                raise ValueError(f"hbm_stacks must be a non-negative integer, got {self.hbm_stacks!r}")
+            if self.attach == "hbf_only" and self.hbm_stacks != 0:
+                raise ValueError(f"attach='hbf_only' requires hbm_stacks=0 (or None), got {self.hbm_stacks}")
+            if self.attach == "replace" and self.hbm_stacks < 1:
+                raise ValueError("attach='replace' requires hbm_stacks >= 1; use attach='hbf_only' for 0 HBM stacks")
+            if self.attach == "cascade" and self.hbm_stacks < 1:
+                raise ValueError("attach='cascade' requires hbm_stacks >= 1")
+        if (type(self.base_die_sram_mib) not in (int, float)
+                or not math.isfinite(self.base_die_sram_mib) or self.base_die_sram_mib < 0):
+            raise ValueError(f"base_die_sram_mib must be a finite non-negative number, got {self.base_die_sram_mib!r}")
+        if self.shared_link_gb_s is not None and (
+                type(self.shared_link_gb_s) not in (int, float)
+                or not math.isfinite(self.shared_link_gb_s) or self.shared_link_gb_s <= 0):
+            raise ValueError(f"shared_link_gb_s must be a positive finite number, got {self.shared_link_gb_s!r}")
+        if type(self.strict_hbm_fit) is not bool:
+            raise ValueError(f"strict_hbm_fit must be a bool, got {self.strict_hbm_fit!r}")
 
     @property
     def mode(self):
@@ -62,12 +90,265 @@ class SystemOptions:
         return self.mode == "prefetch" or self.kv_consume == "staged"
 
 
+@dataclass(frozen=True)
+class PackagingSpec:
+    """Resolved GPU + HBM + HBF packaging configuration for one evaluation."""
+    attach: str
+    hbm_stacks: int
+    hbf_stacks: int
+    gpu: GpuSpec  # effective GPU with scaled HBM capacity and bandwidth
+    base_gpu: GpuSpec  # unscaled stock GPU specification
+    base_die_sram_per_stack_mib: float
+    base_die_sram_mib: float  # aggregate base-die SRAM across all HBF stacks (MiB)
+    base_die_sram_bytes: int  # aggregate base-die SRAM in bytes
+    shared_link_gb_s: float | None  # aggregate cascade link cap (None for replace/hbf_only)
+
+
+@dataclass(frozen=True)
+class HbmCapacityReport:
+    """Detailed HBM (and base-die SRAM under hbf_only) capacity breakdown and fit check."""
+    attach: str
+    hbm_stacks: int
+    hbf_stacks: int
+    effective_hbm_bytes: int
+    effective_hbm_gb: float
+    effective_hbm_gb_s: float
+    base_die_sram_per_stack_mib: float
+    base_die_sram_mib: float
+    base_die_sram_bytes: int
+    weights_bytes: float
+    activation_workspace_bytes: float
+    decode_staging_bytes: float
+    hbm_pinned_kv_bytes: float
+    hbm_required_bytes: float
+    sram_required_bytes: float
+    hbm_fits: bool
+    sram_fits: bool
+    fits: bool
+    message: str
+
+    @property
+    def hbm_weights_gb(self) -> float:
+        return self.weights_bytes / 1e9
+
+    @property
+    def hbm_activations_gb(self) -> float:
+        return self.activation_workspace_bytes / 1e9
+
+    @property
+    def hbm_staging_gb(self) -> float:
+        return self.decode_staging_bytes / 1e9
+
+    @property
+    def hbm_pinned_kv_gb(self) -> float:
+        return self.hbm_pinned_kv_bytes / 1e9
+
+    @property
+    def hbm_required_gb(self) -> float:
+        return self.hbm_required_bytes / 1e9
+
+    @property
+    def sram_required_mib(self) -> float:
+        return self.sram_required_bytes / MIB
+
+
 @dataclass
 class SystemResult:
     layers: list  # system_layers rows
     steps: list  # system_steps rows
     assumptions: list  # report lines (Chinese)
     context: dict  # model, gpu, options, normalized meta and per-step constants for the report
+
+    @property
+    def summary(self) -> dict:
+        """Alias for ``context``, containing packaging, capacity, and per-step summary constants."""
+        return self.context
+
+
+def resolve_packaging(gpu: GpuSpec, options: SystemOptions | None = None, hbf_stacks: int = 1) -> PackagingSpec:
+    """Resolve effective HBM stacks, effective GPU spec, base-die SRAM, and cascade link cap."""
+    opts = options or SystemOptions()
+    if type(hbf_stacks) is not int or hbf_stacks < 1:
+        raise ValueError(f"hbf_stacks must be a positive integer, got {hbf_stacks!r}")
+    attach = opts.attach
+    if attach == "cascade":
+        eff_hbm_stacks = gpu.hbm_stacks if opts.hbm_stacks is None else opts.hbm_stacks
+        if eff_hbm_stacks < 1:
+            raise ValueError(f"cascade mode requires hbm_stacks >= 1, got {eff_hbm_stacks}")
+        eff_gpu = gpu if eff_hbm_stacks == gpu.hbm_stacks else gpu.with_hbm_stacks(eff_hbm_stacks)
+        shared_link = opts.shared_link_gb_s
+    elif attach == "replace":
+        total_sites = gpu.hbm_stacks
+        eff_hbm_stacks = (total_sites - hbf_stacks) if opts.hbm_stacks is None else opts.hbm_stacks
+        if eff_hbm_stacks < 1:
+            raise ValueError(
+                f"replace mode on {gpu.name} ({total_sites} package stack sites) with hbf_stacks={hbf_stacks} "
+                f"leaves {eff_hbm_stacks} HBM stacks (need >= 1; use attach='hbf_only' for 0 HBM stacks)"
+            )
+        if eff_hbm_stacks + hbf_stacks != total_sites:
+            raise ValueError(
+                f"replace mode requires hbm_stacks ({eff_hbm_stacks}) + hbf_stacks ({hbf_stacks}) == "
+                f"{gpu.name}.hbm_stacks ({total_sites})"
+            )
+        eff_gpu = gpu.with_hbm_stacks(eff_hbm_stacks)
+        shared_link = None
+    else:  # hbf_only
+        if opts.hbm_stacks not in (None, 0):
+            raise ValueError(f"attach='hbf_only' requires hbm_stacks=0 (or None), got {opts.hbm_stacks}")
+        eff_hbm_stacks = 0
+        eff_gpu = gpu.with_hbm_stacks(0)
+        shared_link = None
+    sram_per_stack = float(opts.base_die_sram_mib)
+    sram_total_mib = sram_per_stack * hbf_stacks
+    sram_total_bytes = int(round(sram_total_mib * MIB))
+    return PackagingSpec(
+        attach=attach,
+        hbm_stacks=eff_hbm_stacks,
+        hbf_stacks=hbf_stacks,
+        gpu=eff_gpu,
+        base_gpu=gpu,
+        base_die_sram_per_stack_mib=sram_per_stack,
+        base_die_sram_mib=sram_total_mib,
+        base_die_sram_bytes=sram_total_bytes,
+        shared_link_gb_s=shared_link,
+    )
+
+
+def decode_activation_workspace_bytes(model, batch: int, *, act_bytes: int = 2) -> int:
+    """Estimated decode-step activation and temporary GEMM/attention workspace (bytes).
+
+    Models peak live tensors for one decode step at compute batch ``batch``:
+    - residual + normalized hidden states: ``2 * B * hidden * act_bytes``
+    - QKV projection outputs & FP32 attention output accumulator
+    - MLP / active-MoE intermediate buffers
+    - LM-head logits buffer: ``B * vocab * act_bytes``
+    """
+    b = _count(batch, "batch", positive=True)
+    ab = _count(act_bytes, "act_bytes", positive=True)
+    residual = 2 * b * model.hidden * ab
+    if model.attention == "mla":
+        qkv = b * (model.q_heads * (model.head_dim + model.rope_dim) + model.kv_lora_rank + model.rope_dim) * ab
+    else:
+        q_mult = 2 if model.gated_attention else 1
+        qkv = b * (q_mult * model.q_heads + 2 * model.kv_heads) * model.head_dim * ab
+    attn_accum = b * model.q_heads * model.head_dim * 4
+    mlp_mult = 2 if model.gated_mlp else 1
+    if model.experts:
+        mlp_width = (model.top_k + model.shared_experts) * model.expert_intermediate
+    else:
+        mlp_width = model.intermediate
+    mlp = b * mlp_mult * mlp_width * ab
+    logits = b * model.vocab * ab
+    return int(residual + qkv + attn_accum + mlp + logits)
+
+
+def check_hbm_capacity(
+    model,
+    gpu: GpuSpec,
+    *,
+    batch: int,
+    context: int | None = None,
+    kv_format: str = "bf16",
+    options: SystemOptions | None = None,
+    hbf_stacks: int = 1,
+    hbm_kv_bytes: float = 0.0,
+    staging_bytes: float = 0.0,
+    weights_on_hbm_frac: float = 1.0,
+    act_bytes: int = 2,
+) -> HbmCapacityReport:
+    """Check whether model weights, decode activations/workspace, staging, and HBM-pinned KV fit.
+
+    Under ``attach='cascade'`` and ``attach='replace'``, all four components reside in HBM.
+    Under ``attach='hbf_only'`` (0 HBM stacks), decode staging and activations/workspace target
+    aggregate base-die SRAM (``base_die_sram_mib * hbf_stacks``), while any remaining HBM-resident
+    weights or HBM-pinned KV require HBM (failing when ``> 0``).
+
+    ``weights_on_hbm_frac`` (in ``[0, 1]``) allows R14 to pass ``0.0`` (all weights on HBF) or a
+    split fraction without duplicating capacity checks. Raises ``ValueError`` when
+    ``options.strict_hbm_fit`` is ``True`` and capacity is exceeded.
+    """
+    opts = options or SystemOptions()
+    pkg = resolve_packaging(gpu, opts, hbf_stacks)
+    b = _count(batch, "batch", positive=True)
+    if context is not None:
+        _count(context, "context", positive=False)
+    if kv_format is not None and not isinstance(kv_format, str):
+        raise ValueError(f"kv_format must be a string, got {kv_format!r}")
+    hbm_kv = float(_number(hbm_kv_bytes, "hbm_kv_bytes"))
+    staging = float(_number(staging_bytes, "staging_bytes"))
+    w_frac = float(_number(weights_on_hbm_frac, "weights_on_hbm_frac"))
+    if w_frac > 1.0:
+        raise ValueError(f"weights_on_hbm_frac must be in [0, 1], got {weights_on_hbm_frac!r}")
+
+    weights_bytes = float(model.weights_bytes) * w_frac
+    act_ws_bytes = float(decode_activation_workspace_bytes(model, b, act_bytes=act_bytes))
+
+    if pkg.attach == "hbf_only":
+        sram_req = act_ws_bytes + staging
+        hbm_req = weights_bytes + hbm_kv
+        sram_fits = sram_req <= pkg.base_die_sram_bytes
+        hbm_fits = hbm_req <= pkg.gpu.hbm_capacity
+        fits = hbm_fits and sram_fits
+    else:
+        sram_req = 0.0
+        hbm_req = weights_bytes + act_ws_bytes + staging + hbm_kv
+        sram_fits = True
+        hbm_fits = hbm_req <= pkg.gpu.hbm_capacity
+        fits = hbm_fits
+
+    reasons = []
+    if not hbm_fits:
+        avail_gb = pkg.gpu.hbm_gb
+        req_gb = hbm_req / 1e9
+        breakdown = (
+            f"weights={weights_bytes / 1e9:.2f} GB, "
+            f"activations={act_ws_bytes / 1e9:.4f} GB, "
+            f"staging={staging / 1e9:.4f} GB, "
+            f"pinned_kv={hbm_kv / 1e9:.4f} GB"
+        )
+        msg = (
+            f"HBM capacity exceeded on {pkg.base_gpu.name} (attach={pkg.attach}, "
+            f"{pkg.hbm_stacks} HBM + {pkg.hbf_stacks} HBF stacks): "
+            f"requires {req_gb:.2f} GB > {avail_gb:.2f} GB available ({breakdown})."
+        )
+        if weights_bytes > 0:
+            msg += (
+                " Recommendation: move model weights to HBF (weights='hbf' / R14) "
+                "or allocate more HBM stacks."
+            )
+        reasons.append(msg)
+    if pkg.attach == "hbf_only" and not sram_fits:
+        reasons.append(
+            f"Base-die SRAM capacity exceeded on {pkg.base_gpu.name} (attach=hbf_only, "
+            f"{pkg.hbf_stacks} HBF stacks x {pkg.base_die_sram_per_stack_mib:g} MiB = "
+            f"{pkg.base_die_sram_mib:g} MiB): requires {sram_req / MIB:.2f} MiB "
+            f"(activations={act_ws_bytes / MIB:.2f} MiB, staging={staging / MIB:.2f} MiB)."
+        )
+    message = " ".join(reasons)
+    report = HbmCapacityReport(
+        attach=pkg.attach,
+        hbm_stacks=pkg.hbm_stacks,
+        hbf_stacks=pkg.hbf_stacks,
+        effective_hbm_bytes=pkg.gpu.hbm_capacity,
+        effective_hbm_gb=pkg.gpu.hbm_gb,
+        effective_hbm_gb_s=pkg.gpu.hbm_gb_s,
+        base_die_sram_per_stack_mib=pkg.base_die_sram_per_stack_mib,
+        base_die_sram_mib=pkg.base_die_sram_mib,
+        base_die_sram_bytes=pkg.base_die_sram_bytes,
+        weights_bytes=weights_bytes,
+        activation_workspace_bytes=act_ws_bytes,
+        decode_staging_bytes=staging,
+        hbm_pinned_kv_bytes=hbm_kv,
+        hbm_required_bytes=hbm_req,
+        sram_required_bytes=sram_req,
+        hbm_fits=hbm_fits,
+        sram_fits=sram_fits,
+        fits=fits,
+        message=message,
+    )
+    if opts.strict_hbm_fit and not report.fits:
+        raise ValueError(report.message)
+    return report
 
 
 def _number(value, name, optional=False):
@@ -152,13 +433,36 @@ def linear_ns(params, batch, model, gpu, byte_params=None):
 
     For MoE layers ``params`` is the active parameter count (per-token FLOPs) and ``byte_params``
     is the expected parameter count touched across the batch (weight bytes read from HBM).
+    When ``gpu.bandwidth == 0`` (e.g. ``attach='hbf_only'`` with weights still on HBM), weight reads
+    return ``math.inf`` cleanly instead of raising ``ZeroDivisionError``.
     """
     bytes_ = params if byte_params is None else byte_params
-    return max(2 * batch * params / gpu.flops, bytes_ * model.weight_bytes / gpu.bandwidth) * NS
+    compute_s = 2 * batch * params / gpu.flops
+    if bytes_ <= 0 or model.weight_bytes <= 0:
+        mem_s = 0.0
+    elif gpu.bandwidth <= 0:
+        mem_s = math.inf
+    else:
+        mem_s = bytes_ * model.weight_bytes / gpu.bandwidth
+    return max(compute_s, mem_s) * NS
 
 
 def lm_head_ns(model, gpu, batch):
     return linear_ns(model.vocab * model.hidden, batch, model, gpu)
+
+
+def _hbm_read_ns(nbytes, bandwidth):
+    if nbytes <= 0:
+        return 0.0
+    if bandwidth <= 0:
+        return math.inf
+    return nbytes / bandwidth * NS
+
+
+def _finite_ratio(num, den):
+    if num is None or den is None or not (math.isfinite(num) and math.isfinite(den)) or den <= 0:
+        return None
+    return num / den
 
 
 def timeline(h, pre, attn, post, overlap="serial", staged=False):
@@ -199,8 +503,36 @@ def evaluate(layer_rows, model, gpu, options, meta):
     if options.mode == "prefetch" and meta["selection"] != "static":
         raise ValueError("Prefetching the next layer's KV needs a static (query-independent) selection; "
                          f"selection is {meta['selection'] or 'not given'}")
+    pkg = resolve_packaging(gpu, options, meta["stacks"])
+    eff_gpu = pkg.gpu
     batch, scale = meta["batch"], meta["batch"] / meta["analysis_batch"]
-    flops, vector, bandwidth = gpu.flops, gpu.vector, gpu.bandwidth
+    steps_dict = _steps(layer_rows, model.layers)
+
+    # Capacity check (R13.5; also ready for R14 weights-on-HBF reuse).
+    max_layer_burst = max(row["burst_bytes"] for rows in steps_dict.values() for row in rows)
+    if options.mode == "prefetch":
+        staging_bytes = (options.depth + 1) * max_layer_burst * scale
+    elif options.kv_consume == "staged":
+        staging_bytes = max_layer_burst * scale
+    else:
+        staging_bytes = 0.0
+    hbm_kv_from_meta = batch * meta["hbm_tier_bytes_per_request"]
+    hbm_kv_from_rows = max(sum(row["hbm_bytes"] for row in rows) * scale for rows in steps_dict.values())
+    cap = check_hbm_capacity(
+        model,
+        gpu,
+        batch=batch,
+        context=meta.get("context"),
+        kv_format=meta["kv_format"] or "bf16",
+        options=options,
+        hbf_stacks=pkg.hbf_stacks,
+        hbm_kv_bytes=max(hbm_kv_from_meta, hbm_kv_from_rows),
+        staging_bytes=staging_bytes,
+        weights_on_hbm_frac=1.0,
+    )
+
+    flops, vector, bandwidth = eff_gpu.flops, eff_gpu.vector, eff_gpu.bandwidth
+    bw_scale = (eff_gpu.hbm_bytes_s / gpu.hbm_bytes_s) if gpu.hbm_bytes_s > 0 else 0.0
     use_aic = options.timing == "aic"
     aic_tables = None
     aic_fallbacks = []
@@ -210,48 +542,55 @@ def evaluate(layer_rows, model, gpu, options, meta):
             aic_fallbacks.append(reason)
 
     if use_aic:
-        aic_tables = load_aic_tables(
-            gpu.name,
-            framework=options.aic_framework,
-            version=options.aic_version,
-            tables_dir=options.aic_tables_dir,
-        )
-        if aic_tables is None:
-            fw = options.aic_framework or DEFAULT_FRAMEWORK
-            ver = options.aic_version or DEFAULT_VERSION
-            _record_fallback(f"tables unavailable for ({gpu.name}, {fw}, {ver}); fell back to roofline")
+        if eff_gpu.bandwidth <= 0:
+            _record_fallback(
+                f"attach={pkg.attach} has 0 HBM stacks (0 GB/s HBM BW); "
+                "AIC tables require HBM stacks, fell back to roofline"
+            )
+        else:
+            aic_tables = load_aic_tables(
+                gpu.name,
+                framework=options.aic_framework,
+                version=options.aic_version,
+                tables_dir=options.aic_tables_dir,
+            )
+            if aic_tables is None:
+                fw = options.aic_framework or DEFAULT_FRAMEWORK
+                ver = options.aic_version or DEFAULT_VERSION
+                _record_fallback(f"tables unavailable for ({gpu.name}, {fw}, {ver}); fell back to roofline")
 
     if aic_tables is not None:
         pre, post = [], []
         for layer in range(model.layers):
-            p_val, p_err = model_layer_pre_ns(aic_tables, model, layer, batch)
+            p_val, p_err = model_layer_pre_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
             if p_val is None:
                 _record_fallback(p_err)
-                p_val = linear_ns(model.layer_pre_params(layer), batch, model, gpu)
+                p_val = linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu)
             pre.append(p_val)
 
-            q_val, q_err = model_layer_post_ns(aic_tables, model, layer, batch)
+            q_val, q_err = model_layer_post_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
             if q_val is None:
                 _record_fallback(q_err)
-                q_val = linear_ns(model.layer_post_active_params(layer), batch, model, gpu,
+                q_val = linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
                                   model.layer_post_touched_params(layer, batch))
             post.append(q_val)
 
-        head, h_err = model_lm_head_ns(aic_tables, model, batch)
+        head, h_err = model_lm_head_ns(aic_tables, model, batch, hbm_bw_scale=bw_scale)
         if head is None:
             _record_fallback(h_err)
-            head = lm_head_ns(model, gpu, batch)
+            head = lm_head_ns(model, eff_gpu, batch)
     else:
-        pre = [linear_ns(model.layer_pre_params(layer), batch, model, gpu) for layer in range(model.layers)]
-        post = [linear_ns(model.layer_post_active_params(layer), batch, model, gpu,
+        pre = [linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu) for layer in range(model.layers)]
+        post = [linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
                           model.layer_post_touched_params(layer, batch)) for layer in range(model.layers)]
-        head = lm_head_ns(model, gpu, batch)
-    extra = head + model.layers * gpu.layer_overhead_ns
+        head = lm_head_ns(model, eff_gpu, batch)
+    extra = head + model.layers * eff_gpu.layer_overhead_ns
     group = model.q_heads // model.kv_heads
     weights = model.weights_bytes
     layer_out, step_out = [], []
-    for step, rows in _steps(layer_rows, model.layers).items():
+    for step, rows in steps_dict.items():
         terms = []  # attention per layer: a_l reads only the HBM tier, a_l_staged also the HBF bytes
+        h_by_kind = {"est": [], "bound": []}
         for row in rows:
             elements = row["attended_elements"]
             if elements is None:
@@ -261,28 +600,43 @@ def evaluate(layer_rows, model, gpu, options, meta):
             compute = attn_flops / flops * NS + dequant
             terms.append({
                 "attn_compute_ns": compute, "dequant_ns": dequant,
-                "attn_ns": max(compute, row["hbm_bytes"] * scale / bandwidth * NS),
-                "attn_staged_ns": max(compute, (row["hbm_bytes"] + row["burst_bytes"]) * scale / bandwidth * NS),
+                "attn_ns": max(compute, _hbm_read_ns(row["hbm_bytes"] * scale, bandwidth)),
+                "attn_staged_ns": max(compute, _hbm_read_ns((row["hbm_bytes"] + row["burst_bytes"]) * scale, bandwidth)),
                 "attn_flops": attn_flops,
             })
+            if pkg.shared_link_gb_s is not None:
+                link_floor = stack_link_floor_ns(0.0, row["burst_bytes"] * scale,
+                                                 shared_link_gb_s=pkg.shared_link_gb_s)
+                h_by_kind["est"].append(None if row["est_ns"] is None else max(row["est_ns"], link_floor))
+                h_by_kind["bound"].append(max(row["bound_ns"], link_floor))
+            else:
+                h_by_kind["est"].append(row["est_ns"])
+                h_by_kind["bound"].append(row["bound_ns"])
         attn = [term["attn_staged_ns" if options.staged else "attn_ns"] for term in terms]
         work = sum(p + a + q for p, a, q in zip(pre, attn, post))
         tpot, waits, wait_share = {}, {}, {}
         for kind in ("est", "bound"):
-            h = [row[f"{kind}_ns"] for row in rows]
+            h = h_by_kind[kind]
             if any(value is None for value in h):
                 tpot[kind], waits[kind], wait_share[kind] = None, [None] * len(rows), None
                 continue
             total, wait, per_layer = timeline(h, pre, attn, post, options.overlap, options.staged)
             tpot[kind] = total + extra
             waits[kind] = per_layer or [None] * len(rows)
-            wait_share[kind] = wait / total if total else 0.0
+            if total and math.isfinite(total):
+                wait_share[kind] = wait / total
+            elif wait == 0:
+                wait_share[kind] = 0.0
+            else:
+                wait_share[kind] = None
         # HBM baseline: roofline uses a_l_staged; AIC looks up generation_attention table (NEVER used for HBF).
         if aic_tables is not None:
             hbm_attn = []
             for layer, (row, term) in enumerate(zip(rows, terms)):
                 seq_len = (row["attended_tokens"] * scale) / (batch * model.kv_heads)
-                ha_val, ha_err = model_hbm_decode_attn_ns(aic_tables, model, layer, batch, seq_len, meta["kv_format"])
+                ha_val, ha_err = model_hbm_decode_attn_ns(
+                    aic_tables, model, layer, batch, seq_len, meta["kv_format"], hbm_bw_scale=bw_scale
+                )
                 if ha_val is None:
                     _record_fallback(ha_err)
                     ha_val = term["attn_staged_ns"]
@@ -293,7 +647,8 @@ def evaluate(layer_rows, model, gpu, options, meta):
             hbm_tpot = sum(p + term["attn_staged_ns"] + q for p, term, q in zip(pre, terms, post)) + extra
         for layer, (row, term, ha) in enumerate(zip(rows, terms, hbm_attn)):
             layer_out.append({
-                "step": step, "layer": layer, "hbf_est_ns": row["est_ns"], "hbf_bound_ns": row["bound_ns"],
+                "step": step, "layer": layer,
+                "hbf_est_ns": h_by_kind["est"][layer], "hbf_bound_ns": h_by_kind["bound"][layer],
                 "pre_ns": pre[layer], "attn_compute_ns": term["attn_compute_ns"], "dequant_ns": term["dequant_ns"],
                 "attn_ns": term["attn_ns"], "attn_staged_ns": term["attn_staged_ns"], "post_ns": post[layer],
                 "hbm_layer_ns": pre[layer] + ha + post[layer], "attn_flops": term["attn_flops"],
@@ -308,21 +663,41 @@ def evaluate(layer_rows, model, gpu, options, meta):
             "tokens_per_s_hbf": None if tpot["est"] is None else batch / tpot["est"] * NS,
             "tokens_per_s_hbf_bound": batch / tpot["bound"] * NS,
             "tokens_per_s_hbm": batch / hbm_tpot * NS,
-            "hbf_over_hbm": None if tpot["est"] is None else tpot["est"] / hbm_tpot,
-            "hbf_over_hbm_bound": tpot["bound"] / hbm_tpot,
+            "hbf_over_hbm": _finite_ratio(tpot["est"], hbm_tpot),
+            "hbf_over_hbm_bound": _finite_ratio(tpot["bound"], hbm_tpot),
             "gpu_ns": work + extra,
-            "hbf_read_est_ns": None if tpot["est"] is None else sum(row["est_ns"] for row in rows),
-            "hbf_read_bound_ns": sum(row["bound_ns"] for row in rows),
+            "hbf_read_est_ns": None if tpot["est"] is None else sum(h_by_kind["est"]),
+            "hbf_read_bound_ns": sum(h_by_kind["bound"]),
             "hbf_wait_share": wait_share["est"], "hbf_wait_share_bound": wait_share["bound"],
-            "hbm_fits": None if kv is None else weights + batch * kv <= gpu.hbm_capacity,
-            "hbm_fits_hbf": weights + batch * meta["hbm_tier_bytes_per_request"] + buffer <= gpu.hbm_capacity,
+            "hbm_fits": None if kv is None else weights + batch * kv <= eff_gpu.hbm_capacity,
+            "hbm_fits_hbf": weights + batch * meta["hbm_tier_bytes_per_request"] + buffer <= eff_gpu.hbm_capacity,
         })
     pre_avg = pre[0] if len(set(pre)) == 1 else sum(pre) / len(pre)
     post_avg = post[0] if len(set(post)) == 1 else sum(post) / len(post)
-    context = {"model": model, "gpu": gpu, "options": options, "meta": meta, "scale": scale,
-               "pre_ns": pre_avg, "post_ns": post_avg, "pre_layer_ns": pre, "post_layer_ns": post,
-               "lm_head_ns": head, "weights_bytes": weights,
-               "ridge_batch": model.weight_bytes * flops / (2 * bandwidth)}
+    context = {
+        "model": model, "gpu": eff_gpu, "base_gpu": gpu, "options": options, "meta": meta, "scale": scale,
+        "pre_ns": pre_avg, "post_ns": post_avg, "pre_layer_ns": pre, "post_layer_ns": post,
+        "lm_head_ns": head, "weights_bytes": weights,
+        "ridge_batch": (model.weight_bytes * flops / (2 * bandwidth)) if bandwidth > 0 else math.inf,
+        # Packaging & capacity fields (R13.5)
+        "attach": pkg.attach,
+        "hbm_stacks": pkg.hbm_stacks,
+        "hbf_stacks": pkg.hbf_stacks,
+        "effective_hbm_gb": eff_gpu.hbm_gb,
+        "effective_hbm_gb_s": eff_gpu.hbm_gb_s,
+        "base_die_sram_per_stack_mib": pkg.base_die_sram_per_stack_mib,
+        "base_die_sram_mib": pkg.base_die_sram_mib,
+        "shared_link_gb_s": pkg.shared_link_gb_s,
+        "hbm_weights_gb": cap.hbm_weights_gb,
+        "hbm_activations_gb": cap.hbm_activations_gb,
+        "hbm_staging_gb": cap.hbm_staging_gb,
+        "hbm_pinned_kv_gb": cap.hbm_pinned_kv_gb,
+        "hbm_required_gb": cap.hbm_required_gb,
+        "sram_required_mib": cap.sram_required_mib,
+        "sram_fits": cap.sram_fits,
+        "hbf_fits_hbm": cap.fits,
+        "hbm_fit_message": cap.message,
+    }
     if use_aic:
         context["timing"] = "aic"
         context["aic_commit"] = aic_tables.commit if aic_tables is not None else None
@@ -331,6 +706,7 @@ def evaluate(layer_rows, model, gpu, options, meta):
         context["aic_version"] = (aic_tables.version if aic_tables is not None
                                   else (options.aic_version or DEFAULT_VERSION))
         context["aic_gpu"] = aic_tables.gpu if aic_tables is not None else None
+        context["aic_hbm_bw_scale"] = bw_scale
         context["aic_fallbacks"] = list(aic_fallbacks)
     return SystemResult(layer_out, step_out, assumptions(context), context)
 
@@ -339,12 +715,13 @@ def assumptions(context):
     """Every modelling assumption behind the result, as Chinese report lines."""
     model, gpu, options, meta = context["model"], context["gpu"], context["options"], context["meta"]
     batch, stacks, b = meta["batch"], meta["stacks"], meta["analysis_batch"]
+    ridge_str = f"{context['ridge_batch']:.0f}" if math.isfinite(context["ridge_batch"]) else "∞"
     lines = [
         "线性层（QKV 投影、输出投影、MLP）和 lm_head 按 roofline 计时：max(2·B·P / F, P·w / BW)，"
         "F = tensor_flops × compute_eff，BW = hbm_bytes_s × memory_eff，w = weight_bits / 8。"
         "每个序列每步只有一个 query token（不考虑投机解码）；lm_head 每步一次。",
         f"compute_eff = {gpu.compute_eff:g} 是 prefill 的 MFU 数字（假设），用于 decode；"
-        f"按此值线性层在 B < {context['ridge_batch']:.0f} 时受 HBM 带宽限制（B* = w·F / (2·BW)）。",
+        f"按此值线性层在 B < {ridge_str} 时受 HBM 带宽限制（B* = w·F / (2·BW)）。",
         f"memory_eff = {gpu.memory_eff:g} 是 decode 能达到的 HBM 带宽比例（假设）。",
         f"tensor_flops 取 BF16 稠密峰值；weight_bits = {model.weight_bits} 只决定权重字节，不改变算力。",
         "权重全部放在 HBM（weights = hbm）。norm、bias、RoPE、残差加法、embedding 查表和采样不计时间；"
@@ -400,6 +777,24 @@ def assumptions(context):
     if options.mode != "prefetch":
         lines.append("serial 与 ideal 不计预取缓冲。")
     lines.append("等待占比的分母 T 是各层时间之和，不含 lm_head 与 layer_overhead。")
+    if (options.attach != "cascade" or options.hbm_stacks is not None
+            or context.get("shared_link_gb_s") is not None):
+        pkg_line = (
+            f"封装配置：attach = `{context['attach']}`，有效 HBM {context['hbm_stacks']} stack"
+            f"（{context['effective_hbm_gb']:g} GB、{context['effective_hbm_gb_s'] / 1e3:g} TB/s），"
+            f"HBF {context['hbf_stacks']} stack。"
+        )
+        if context["attach"] == "hbf_only":
+            pkg_line += (
+                f"decode 暂存与激活工作空间放入 base-die SRAM"
+                f"（{context['base_die_sram_per_stack_mib']:g} MiB × {context['hbf_stacks']} = "
+                f"{context['base_die_sram_mib']:g} MiB）。"
+            )
+        elif context.get("shared_link_gb_s") is not None:
+            pkg_line += f"级联共享链路上限 = {context['shared_link_gb_s']:g} GB/s。"
+        lines.append(pkg_line)
+    if not context.get("hbf_fits_hbm", True):
+        lines.append(f"容量警告：{context['hbm_fit_message']}")
     if options.timing == "aic":
         commit_short = (context.get("aic_commit") or "none")[:12]
         lines.append(
@@ -408,13 +803,23 @@ def assumptions(context):
             "decode 线性层（QKV、O、MLP、lm_head）查 GEMM 表，HBM 基线 decode 注意力查 generation_attention 表；"
             "KV 在 HBF 时的 decode 注意力不查表，仍用 HBF 后端读时间加解析计算量。超出表覆盖范围时回退到 roofline。"
         )
+        bw_sc = context.get("aic_hbm_bw_scale", 1.0)
+        if 0 < bw_sc != 1.0:
+            lines.append(
+                f"AIC 查表带宽缩放：表数据在满配 {context['base_gpu'].hbm_stacks} HBM stack 下实测，"
+                f"当前 {context['hbm_stacks']} HBM stack 按 HBM 带宽比 {bw_sc:g} 缩放内存受限 SOL。"
+            )
         for fb in context.get("aic_fallbacks") or ():
             lines.append(f"AIC 查表回退：{fb}")
     return lines
 
 
 def _ms(value):
-    return "—" if value is None else f"{value / 1e6:.3f}"
+    if value is None:
+        return "—"
+    if not math.isfinite(value):
+        return "∞"
+    return f"{value / 1e6:.3f}"
 
 
 def _fits(value):
@@ -431,13 +836,16 @@ def report_lines(result):
         f"模型 `{model.name}`：{model.layers} 层，hidden {model.hidden}，Q/KV head {model.q_heads}/{model.kv_heads}，"
         f"head_dim {model.head_dim}，权重 {context['weights_bytes'] / 1e9:.2f} GB。"
         f"GPU `{gpu.name}`：BF16 {gpu.tensor_flops / 1e12:g} TFLOP/s × {gpu.compute_eff:g}，"
-        f"HBM {gpu.hbm_bytes_s / 1e12:g} TB/s × {gpu.memory_eff:g}，容量 {gpu.hbm_capacity / 1e9:g} GB。", "",
+        f"HBM {gpu.hbm_bytes_s / 1e12:g} TB/s × {gpu.memory_eff:g}，容量 {gpu.hbm_capacity / 1e9:g} GB"
+        f"（{context['hbm_stacks']} HBM stack，装法 `{context['attach']}`）。", "",
         f"计算批 B = {meta['batch']}，HBF stack {meta['stacks']} 个，每个 stack 的分析批 b = {meta['analysis_batch']}；"
         f"重叠方式 `{options.overlap}`，KV 消费 {consume}，选择 `{meta['selection'] or '未给出'}`，"
         f"KV 格式 `{meta['kv_format'] or '未给出'}`。"
         f"每层 pre {context['pre_ns'] / 1e3:.1f} µs、post {context['post_ns'] / 1e3:.1f} µs，"
         f"lm_head {context['lm_head_ns'] / 1e3:.1f} µs。", "",
     ]
+    if not context.get("hbf_fits_hbm", True):
+        lines += [f"> 容量警告：{context['hbm_fit_message']}", ""]
     if options.timing == "aic":
         commit_short = (context.get("aic_commit") or "none")[:12]
         lines += [
@@ -458,7 +866,8 @@ def report_lines(result):
             f"{'—' if row['tokens_per_s_hbf'] is None else format(row['tokens_per_s_hbf'], '.0f')} | "
             f"{row['tokens_per_s_hbm']:.0f} | "
             f"{'—' if row['hbf_over_hbm'] is None else format(row['hbf_over_hbm'], '.2f')} | "
-            f"{row['hbf_over_hbm_bound']:.2f} | {_ms(row['gpu_ns'])} | "
+            f"{'—' if row['hbf_over_hbm_bound'] is None else format(row['hbf_over_hbm_bound'], '.2f')} | "
+            f"{_ms(row['gpu_ns'])} | "
             f"{'—' if row['hbf_wait_share'] is None else format(row['hbf_wait_share'], '.3f')} | "
             f"{_fits(row['hbm_fits'])} | {_fits(row['hbm_fits_hbf'])} |")
     lines += ["", "## 假设", ""] + [f"- {line}" for line in result.assumptions]
@@ -521,6 +930,16 @@ def main(argv=None):
     parser.add_argument("--aic-version", help="AIConfigurator framework version (default: manifest default)")
     parser.add_argument("--aic-tables-dir", type=Path,
                         help="directory containing extracted AIConfigurator npz tables and manifest.json")
+    parser.add_argument("--attach", choices=ATTACHS,
+                        help="HBF attachment mode: cascade (default), replace, or hbf_only")
+    parser.add_argument("--hbm-stacks", type=int,
+                        help="override HBM stack count (validated against --attach)")
+    parser.add_argument("--base-die-sram-mib", type=float,
+                        help="per-stack base-die SRAM capacity in MiB for hbf_only (default: 64.0)")
+    parser.add_argument("--shared-link-gb-s", type=float,
+                        help="aggregate shared link bandwidth cap in GB/s for cascade mode")
+    parser.add_argument("--strict-hbm-fit", action="store_true",
+                        help="fail with an error when HBM (or hbf_only base-die SRAM) capacity is exceeded")
     parser.add_argument("--output", type=Path, help="output directory (default: RUN_DIR)")
     args = parser.parse_args(argv)
     meta = json.loads((args.run_dir / "meta.json").read_text())
@@ -546,6 +965,13 @@ def main(argv=None):
         aic_fw = args.aic_framework if args.aic_framework is not None else system.get("aic_framework")
         aic_ver = args.aic_version if args.aic_version is not None else system.get("aic_version")
         aic_dir = args.aic_tables_dir if args.aic_tables_dir is not None else system.get("aic_tables_dir")
+        attach = args.attach or system.get("attach") or "cascade"
+        hbm_stacks = args.hbm_stacks if args.hbm_stacks is not None else system.get("hbm_stacks")
+        base_sram = (args.base_die_sram_mib if args.base_die_sram_mib is not None
+                     else system.get("base_die_sram_mib", 64.0))
+        shared_link = (args.shared_link_gb_s if args.shared_link_gb_s is not None
+                       else system.get("shared_link_gb_s"))
+        strict_fit = bool(args.strict_hbm_fit or system.get("strict_hbm_fit", False))
         options = SystemOptions(
             overlap=args.overlap or system.get("overlap") or "serial",
             kv_consume=args.kv_consume or system.get("kv_consume") or "stream",
@@ -553,6 +979,11 @@ def main(argv=None):
             aic_framework=aic_fw,
             aic_version=aic_ver,
             aic_tables_dir=aic_dir,
+            attach=attach,
+            hbm_stacks=hbm_stacks,
+            base_die_sram_mib=base_sram,
+            shared_link_gb_s=shared_link,
+            strict_hbm_fit=strict_fit,
         )
         check_shape(meta.get("shape"), model, system_meta(system)["analysis_batch"])
         result = evaluate(read_layers(args.run_dir / "analysis_layers.csv"), model, gpu, options, system)
@@ -560,17 +991,34 @@ def main(argv=None):
         parser.error(str(error))
     out_dir = args.output or args.run_dir
     write_outputs(result, out_dir)
-    if options.timing == "aic":
+    non_default_pkg = (
+        options.attach != "cascade"
+        or options.hbm_stacks is not None
+        or options.shared_link_gb_s is not None
+    )
+    if options.timing == "aic" or non_default_pkg:
         updated = dict(meta)
         sys_meta = dict(updated.get("system") or {})
-        sys_meta.update({
-            "timing": "aic",
-            "aic_commit": result.context.get("aic_commit"),
-            "aic_framework": result.context.get("aic_framework"),
-            "aic_version": result.context.get("aic_version"),
-        })
-        if result.context.get("aic_fallbacks"):
-            sys_meta["aic_fallbacks"] = result.context["aic_fallbacks"]
+        if options.timing == "aic":
+            sys_meta.update({
+                "timing": "aic",
+                "aic_commit": result.context.get("aic_commit"),
+                "aic_framework": result.context.get("aic_framework"),
+                "aic_version": result.context.get("aic_version"),
+            })
+            if result.context.get("aic_fallbacks"):
+                sys_meta["aic_fallbacks"] = result.context["aic_fallbacks"]
+        if non_default_pkg:
+            sys_meta.update({
+                "attach": result.context["attach"],
+                "hbm_stacks": result.context["hbm_stacks"],
+                "hbf_stacks": result.context["hbf_stacks"],
+                "effective_hbm_gb": result.context["effective_hbm_gb"],
+                "effective_hbm_gb_s": result.context["effective_hbm_gb_s"],
+                "base_die_sram_mib": result.context["base_die_sram_mib"],
+                "shared_link_gb_s": result.context["shared_link_gb_s"],
+                "hbf_fits_hbm": result.context["hbf_fits_hbm"],
+            })
         updated["system"] = sys_meta
         (Path(out_dir) / "meta.json").write_text(json.dumps(updated, indent=2) + "\n")
     return result

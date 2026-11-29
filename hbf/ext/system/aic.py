@@ -600,13 +600,35 @@ class AicTableSet:
 
     # ---- public query API ----
 
-    def query_gemm_ms(self, m: float, n: float, k: float, *, dtype: str = "bfloat16") -> float | None:
+    def query_gemm_ms(
+        self,
+        m: float,
+        n: float,
+        k: float,
+        *,
+        dtype: str = "bfloat16",
+        hbm_bw_scale: float = 1.0,
+    ) -> float | None:
         if dtype == "fp8_static":
             dtype = "fp8"
         idx = self._load_gemm().get(dtype)
         if idx is None:
             return None
-        return idx.query(float(m), float(n), float(k))
+        lat = idx.query(float(m), float(n), float(k))
+        if lat is None or hbm_bw_scale == 1.0:
+            return lat
+        if hbm_bw_scale <= 0:
+            return None
+        # AIC GEMM tables were measured at full stock GPU HBM bandwidth. When packaging reduces
+        # HBM stacks (e.g. attach='replace'), preserve the empirical kernel utilization (SOL / lat)
+        # against the scaled SOL where mem_bw is multiplied by hbm_bw_scale and tc_flops is unchanged.
+        sol_base = _gemm_sol_ms(float(m), float(n), float(k), dtype, self.hardware)
+        base_bw = float(self.hardware.get("mem_bw") or 0.0)
+        scaled_hw = dict(self.hardware, mem_bw=base_bw * float(hbm_bw_scale))
+        sol_scaled = _gemm_sol_ms(float(m), float(n), float(k), dtype, scaled_hw)
+        if sol_base > 0 and sol_scaled > 0:
+            return lat * (sol_scaled / sol_base)
+        return lat
 
     def _context_fused_ops_ms(
         self,
@@ -679,9 +701,12 @@ class AicTableSet:
         kv_dtype: str = "bfloat16",
         window_size: int = 0,
         avg_samples: int = 1,
+        hbm_bw_scale: float = 1.0,
     ) -> float | None:
         if seq_len <= 0 or batch_size <= 0:
             return 0.0
+        if hbm_bw_scale <= 0:
+            return None
         lanes, grids = self._load_generation_attention()
         nkv_lookup = 0 if num_heads == num_kv_heads else int(num_kv_heads)
         skey = (kv_dtype, nkv_lookup, int(head_dim), int(window_size))
@@ -696,9 +721,23 @@ class AicTableSet:
         def sol_fn(nh, b, s):
             return _generation_attn_sol_ms(nh, nkv_lookup, head_dim, window_size, kv_dtype, b, s, self.hardware)
 
+        def _scale_bw(lat: float | None, q_seq: float) -> float | None:
+            if lat is None or hbm_bw_scale == 1.0:
+                return lat
+            sol_base = sol_fn(float(num_heads), float(batch_size), q_seq)
+            base_bw = float(self.hardware.get("mem_bw") or 0.0)
+            scaled_hw = dict(self.hardware, mem_bw=base_bw * float(hbm_bw_scale))
+            sol_scaled = _generation_attn_sol_ms(
+                float(num_heads), nkv_lookup, head_dim, window_size, kv_dtype, float(batch_size), q_seq, scaled_hw
+            )
+            if sol_base > 0 and sol_scaled > 0:
+                return lat * (sol_scaled / sol_base)
+            return lat
+
         if avg_samples <= 1:
             q_seq = max(float(seq_len), 2.0)
-            return grid.query((float(num_heads), float(batch_size), q_seq), sol_fn, sqrt_axis=None)
+            lat = grid.query((float(num_heads), float(batch_size), q_seq), sol_fn, sqrt_axis=None)
+            return _scale_bw(lat, q_seq)
 
         s_int = max(int(round(seq_len)), 1)
         s_min = max(int(s_int * 0.9), 1)
@@ -706,7 +745,8 @@ class AicTableSet:
         total = 0.0
         for i in range(avg_samples):
             s_i = s_min + ((s_max - s_min) * i) // (avg_samples - 1)
-            val = grid.query((float(num_heads), float(batch_size), max(float(s_i), 2.0)), sol_fn, sqrt_axis=None)
+            q_s = max(float(s_i), 2.0)
+            val = _scale_bw(grid.query((float(num_heads), float(batch_size), q_s), sol_fn, sqrt_axis=None), q_s)
             if val is None:
                 return None
             total += val
@@ -811,7 +851,14 @@ def kv_dtype_for_format(kv_format: str | None) -> str | None:
     return None
 
 
-def model_layer_pre_ns(tables: AicTableSet, model, layer: int, batch: int) -> tuple[float | None, str | None]:
+def model_layer_pre_ns(
+    tables: AicTableSet,
+    model,
+    layer: int,
+    batch: int,
+    *,
+    hbm_bw_scale: float = 1.0,
+) -> tuple[float | None, str | None]:
     """AIC lookup time (ns) for layer ``layer`` pre-attention linear projection (fused QKV)."""
     if model.layer_kind(layer) == "S":
         return None, "pre_linear: SSM layer unsupported in AIC table, fallback to roofline"
@@ -823,13 +870,20 @@ def model_layer_pre_ns(tables: AicTableSet, model, layer: int, batch: int) -> tu
     q_mult = 2 if model.gated_attention else 1
     n = (q_mult * model.q_heads + 2 * model.kv_heads) * model.head_dim
     k = model.hidden
-    ms = tables.query_gemm_ms(batch, n, k, dtype=dtype)
+    ms = tables.query_gemm_ms(batch, n, k, dtype=dtype, hbm_bw_scale=hbm_bw_scale)
     if ms is None:
         return None, f"pre_linear: GEMM ({batch}, {n}, {k}, {dtype}) out of AIC coverage, fallback to roofline"
     return ms * NS_PER_MS, None
 
 
-def model_layer_post_ns(tables: AicTableSet, model, layer: int, batch: int) -> tuple[float | None, str | None]:
+def model_layer_post_ns(
+    tables: AicTableSet,
+    model,
+    layer: int,
+    batch: int,
+    *,
+    hbm_bw_scale: float = 1.0,
+) -> tuple[float | None, str | None]:
     """AIC lookup time (ns) for layer ``layer`` post-attention projections (O + MLP)."""
     if model.layer_kind(layer) == "S":
         return None, "post_linear: SSM layer unsupported in AIC table, fallback to roofline"
@@ -840,25 +894,35 @@ def model_layer_post_ns(tables: AicTableSet, model, layer: int, batch: int) -> t
     dtype = gemm_dtype_for_model(model)
     if dtype is None:
         return None, f"post_linear: weight_bits={model.weight_bits} unsupported in AIC table, fallback to roofline"
-    o_ms = tables.query_gemm_ms(batch, model.hidden, model.q_heads * model.head_dim, dtype=dtype)
+    o_ms = tables.query_gemm_ms(batch, model.hidden, model.q_heads * model.head_dim, dtype=dtype,
+                                hbm_bw_scale=hbm_bw_scale)
     if o_ms is None:
         return None, f"post_linear: O GEMM ({batch}, {model.hidden}, {model.q_heads * model.head_dim}) out of AIC coverage"
     if model.gated_mlp:
-        up_ms = tables.query_gemm_ms(batch, 2 * model.intermediate, model.hidden, dtype=dtype)
+        up_ms = tables.query_gemm_ms(batch, 2 * model.intermediate, model.hidden, dtype=dtype,
+                                     hbm_bw_scale=hbm_bw_scale)
     else:
-        up_ms = tables.query_gemm_ms(batch, model.intermediate, model.hidden, dtype=dtype)
-    down_ms = tables.query_gemm_ms(batch, model.hidden, model.intermediate, dtype=dtype)
+        up_ms = tables.query_gemm_ms(batch, model.intermediate, model.hidden, dtype=dtype,
+                                     hbm_bw_scale=hbm_bw_scale)
+    down_ms = tables.query_gemm_ms(batch, model.hidden, model.intermediate, dtype=dtype,
+                                   hbm_bw_scale=hbm_bw_scale)
     if up_ms is None or down_ms is None:
         return None, f"post_linear: MLP GEMM out of AIC coverage (intermediate={model.intermediate}, hidden={model.hidden})"
     return (o_ms + up_ms + down_ms) * NS_PER_MS, None
 
 
-def model_lm_head_ns(tables: AicTableSet, model, batch: int) -> tuple[float | None, str | None]:
+def model_lm_head_ns(
+    tables: AicTableSet,
+    model,
+    batch: int,
+    *,
+    hbm_bw_scale: float = 1.0,
+) -> tuple[float | None, str | None]:
     """AIC lookup time (ns) for ``lm_head`` projection."""
     dtype = gemm_dtype_for_model(model)
     if dtype is None:
         return None, f"lm_head: weight_bits={model.weight_bits} unsupported in AIC table, fallback to roofline"
-    ms = tables.query_gemm_ms(batch, model.vocab, model.hidden, dtype=dtype)
+    ms = tables.query_gemm_ms(batch, model.vocab, model.hidden, dtype=dtype, hbm_bw_scale=hbm_bw_scale)
     if ms is None:
         return None, f"lm_head: GEMM ({batch}, {model.vocab}, {model.hidden}, {dtype}) out of AIC coverage"
     return ms * NS_PER_MS, None
@@ -871,6 +935,8 @@ def model_hbm_decode_attn_ns(
     batch: int,
     seq_len: float,
     kv_format: str | None,
+    *,
+    hbm_bw_scale: float = 1.0,
 ) -> tuple[float | None, str | None]:
     """AIC generation-attention lookup (ns) for the HBM-resident decode baseline ONLY.
 
@@ -896,6 +962,7 @@ def model_hbm_decode_attn_ns(
         batch,
         kv_dtype=kv_dtype,
         window_size=window,
+        hbm_bw_scale=hbm_bw_scale,
     )
     if ms is None:
         return None, (
