@@ -12,6 +12,9 @@ STACK_POLICIES = (None, "per_request", "striped")
 STACK_ASSIGNMENTS = ("least_loaded", "hash")
 STACK_HASH_KEYS = ("session", "prefix", "request")
 LIFETIME_BUCKETS = ("none", "start_time", "output_len")
+PREFIX_CACHE_MODES = ("group", "block")
+RETAIN_KV_MODES = ("none", "prompt", "all")
+PREFIX_SCOPES = ("stack", "global")
 CAUSE = {cause: index for index, cause in enumerate(CAUSES)}
 EPS = 1e-6
 OPEN, FULL = 1, 2  # segment states (0: never written)
@@ -32,6 +35,10 @@ class SimOptions:
     share: float = 1.0  # pages sensed per stored page per decode step
     retention_s: float = 86400.0  # 0: retention refresh off
     prefix_reads: str = "per_request"
+    prefix_mode: str = "group"  # group (whole-group control) | block (hash-chain LRU block prefix cache)
+    prefix_block_tokens: int = 512  # block prefix cache granularity in tokens (16..512, Mooncake default 512)
+    retain_kv: str = "all"  # finished request KV retention: none | prompt | all (default all)
+    prefix_scope: str = "stack"  # multi-stack shared prefix placement: stack (per-stack copy) | global (single copy, cross-stack read)
     hours: float = 24.0
     warmup_h: float = 1.0
     quantum_s: float = 1.0
@@ -84,6 +91,14 @@ class SimOptions:
             raise ValueError("prefill must be disaggregated or colocated")
         if self.prefix_reads not in ("per_request", "once") or self.align not in ("row", "none"):
             raise ValueError("prefix_reads is per_request or once; align is row or none")
+        if self.prefix_mode not in PREFIX_CACHE_MODES:
+            raise ValueError(f"prefix_mode must be one of {PREFIX_CACHE_MODES}")
+        if type(self.prefix_block_tokens) is not int or not (16 <= self.prefix_block_tokens <= 512):
+            raise ValueError("prefix_block_tokens must be an integer in [16, 512]")
+        if self.retain_kv not in RETAIN_KV_MODES:
+            raise ValueError(f"retain_kv must be one of {RETAIN_KV_MODES}")
+        if self.prefix_scope not in PREFIX_SCOPES:
+            raise ValueError(f"prefix_scope must be one of {PREFIX_SCOPES}")
         if self.m5 not in M5_MODES + ("off",):
             raise ValueError(f"m5 must be one of {', '.join(M5_MODES + ('off',))}")
         if self.m5 == "suspend" and self.suspend_ns is None:

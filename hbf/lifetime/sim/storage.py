@@ -68,6 +68,35 @@ class _StorageMixin:
         self.n["dead_pages"] += retired
         return max(0.0, rem)
 
+    def _retire_newest(self, e, n):
+        """Drop ``n`` newest live pages of entry ``e`` (used by ``retain_kv='prompt'`` to drop decode output)."""
+        if n <= EPS or not self.e_rows.get(e):
+            return max(0.0, float(n))
+        self._entry_reads(e)
+        rows = sorted(self.e_rows[e].values(), key=lambda i: (-self.c_t[i], -i))
+        rem = float(n)
+        for i in rows:
+            if rem <= EPS:
+                break
+            avail = float(self.c_n[i])
+            if avail <= rem + EPS:
+                _, dropped = self._drop(i)
+                rem -= dropped
+            else:
+                s = int(self.c_s[i])
+                p = self.part_of[s]
+                self.c_n[i] -= rem
+                self.e_pages[e] -= rem
+                self.live[s] -= rem
+                self.part_live[p] -= rem
+                self.drops += 1
+                self.part_ver[p] += 1
+                if self.live[s] < EPS:
+                    self.live[s] = 0.0
+                    self._release(s)
+                rem = 0.0
+        return max(0.0, rem)
+
     def _max_request_pages(self):
         w = self.workload
 
@@ -93,7 +122,8 @@ class _StorageMixin:
                   ("e_ttl", float, math.inf), ("e_kind", np.int8, 0), ("e_part", np.int64, 0),
                   ("e_dseg", np.int64, -1), ("e_tokens", float, 0), ("e_steps", float, 0),
                   ("e_stored", np.int64, 0), ("e_bucket", np.int64, 0),
-                  ("e_epoch", np.int64, -1), ("e_last_used", float, 0.0))  # e_stored: context position up to which the entry is on HBF
+                  ("e_epoch", np.int64, -1), ("e_last_used", float, 0.0),
+                  ("e_depth", np.int64, 0))  # e_stored: context position up to which the entry is on HBF
         old = self.e_cap
         for name, kind, fill in fields:
             grown = np.full(new, fill, dtype=kind)
@@ -110,7 +140,7 @@ class _StorageMixin:
         self.e_pages[e] = self.e_readers[e] = self.e_steps[e] = 0.0
         self.e_state[e], self.e_ttl[e], self.e_kind[e] = ACTIVE, math.inf, kind
         self.e_part[e], self.e_dseg[e], self.e_tokens[e], self.e_stored[e] = part, -1, tokens, 0
-        self.e_bucket[e], self.e_epoch[e], self.e_last_used[e] = int(bucket), int(epoch), self.t
+        self.e_bucket[e], self.e_epoch[e], self.e_last_used[e], self.e_depth[e] = int(bucket), int(epoch), self.t, 0
         self.e_rows[e], self.e_owned[e] = {}, []
         return e
 
@@ -371,6 +401,15 @@ class _StorageMixin:
                 np.add.at(rate, pre, 1.0)
             else:
                 rate[np.unique(pre)] = 1.0
+        if self.opt.prefix_mode == "block":
+            seen = set()
+            for slot in on.tolist():
+                for be in self.sl_prefix_blocks[slot]:
+                    if self.opt.prefix_reads == "per_request":
+                        rate[be] += 1.0
+                    elif be not in seen:
+                        seen.add(be)
+                        rate[be] = 1.0
         n = self.c_count
         weight = self.c_n[:n] * rate[self.c_e[:n]]
         weight[~self.c_v[:n]] = 0.0

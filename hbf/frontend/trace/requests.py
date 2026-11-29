@@ -298,6 +298,8 @@ class Request:
     retain_s: float = 0.0  # idle lifetime of the request's KV after it completes
     prefix_tokens: int = 0  # per-request shared prefix length (0 -> use workload.prefix_tokens)
     session_id: int = -1  # optional conversation/session routing id (distinct from chained agentic session)
+    prefix_hashes: tuple = ()  # optional block-level hash sequence for block prefix caching (R12.4)
+    prefix_hash_block_tokens: int = 512  # token granularity of each element in prefix_hashes
 
 
 class Stream:
@@ -353,6 +355,7 @@ class Stream:
         w = self.workload
         offset = cycle * self._script_loop_s
         for item in self._script_items:
+            raw_hashes = item.get("prefix_hashes", ())
             self._push(Request(
                 self._id(),
                 float(item.get("arrival", 0.0)) + offset,
@@ -362,6 +365,8 @@ class Stream:
                 retain_s=float(item.get("retain_s", w.retain_s)),
                 prefix_tokens=int(item.get("prefix_tokens", 0)),
                 session_id=int(item.get("session_id", -1)),
+                prefix_hashes=tuple(raw_hashes) if raw_hashes else (),
+                prefix_hash_block_tokens=int(item.get("prefix_hash_block_tokens", 512)),
             ))
 
     def _fill_script(self, until):
@@ -484,6 +489,8 @@ class RequestRecord:
     prefix_id: int | None = None
     prefix_tokens: int | None = None
     session_id: int | None = None
+    prefix_hashes: tuple = ()
+    prefix_hash_block_tokens: int = 512
 
     def __post_init__(self):
         if not math.isfinite(self.arrival_s) or self.arrival_s < 0:
@@ -722,12 +729,14 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
             session_key_to_id[skey] = len(session_key_to_id)
 
     records = []
-    for i, (rel_s, prompt, output, _) in enumerate(raw):
+    for i, (rel_s, prompt, output, hashes) in enumerate(raw):
         key = keys[i]
         pid = key_to_id[key] if key is not None else None
         ptok = key_to_ptok[key] if key is not None else None
         skey = session_keys[i]
         sid = session_key_to_id[skey] if skey is not None else None
+        max_blocks = prompt // block_tokens
+        trimmed_hashes = hashes[:max_blocks] if (prefix_mode != "none" and hashes and max_blocks > 0) else ()
         records.append(RequestRecord(
             arrival_s=max(0.0, rel_s - base_s),
             prompt_tokens=prompt,
@@ -735,6 +744,8 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
             prefix_id=pid,
             prefix_tokens=ptok,
             session_id=sid,
+            prefix_hashes=trimmed_hashes,
+            prefix_hash_block_tokens=block_tokens,
         ))
     return records
 
@@ -864,6 +875,9 @@ def workload_from_requests(records, *, name="requests", prefix_tokens=None, reta
             item["prefix_tokens"] = int(pt)
         if rec.session_id is not None:
             item["session_id"] = int(rec.session_id)
+        if rec.prefix_hashes:
+            item["prefix_hashes"] = tuple(rec.prefix_hashes)
+            item["prefix_hash_block_tokens"] = int(rec.prefix_hash_block_tokens)
         script.append(item)
         uncached_inputs.append(own_in)
         outputs.append(rec.output_tokens)

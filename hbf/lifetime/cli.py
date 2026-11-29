@@ -115,6 +115,14 @@ def build_parser():
                       help="retention refresh interval in hours (spec section 9: 24 h; 0 turns it off)")
     wear.add_argument("--prefix-reads", choices=("per_request", "once"), default="per_request",
                       help="a shared prefix is read once per sharing request per step, or once per step")
+    wear.add_argument("--prefix-mode", choices=("group", "block"), default="group",
+                      help="prefix cache management: group (whole-group control, default) or block (hash-chain LRU)")
+    wear.add_argument("--prefix-block-tokens", type=int, default=512,
+                      help="block prefix cache granularity in tokens (16..512, default 512)")
+    wear.add_argument("--retain-kv", choices=("none", "prompt", "all"), default="all",
+                      help="finished request KV retention: all (default), prompt (prompt only), or none")
+    wear.add_argument("--prefix-scope", choices=("stack", "global"), default="stack",
+                      help="multi-stack shared prefix placement: stack (per-stack copy, default) or global (single copy)")
     device = parser.add_argument_group("device (defaults from hbf/configs/parameters.json and the OCP spec)")
     device.add_argument("--topology", default="ocp",
                         help="device topology preset (default ocp; also ocp-16x64, ocp-16x32, ocp-8ch)")
@@ -330,7 +338,12 @@ def configure(args):
             "requests_format": args.requests_format, "pages_per_block": ppbs, "x_values": xs, "pe_limits": limits,
             "hot": args.rd_hot, "read_share": args.read_share,
             "retention_s": args.retention_h * 3600 if args.retention_h else 0.0,
-            "prefix_reads": args.prefix_reads, "capacity_gib": args.capacity_gib, "stacks": args.stacks,
+            "prefix_reads": args.prefix_reads,
+            "prefix_mode": args.prefix_mode,
+            "prefix_block_tokens": args.prefix_block_tokens,
+            "retain_kv": args.retain_kv,
+            "prefix_scope": args.prefix_scope,
+            "capacity_gib": args.capacity_gib, "stacks": args.stacks,
             "stack_policy": None if args.stack_policy == "none" else args.stack_policy,
             "stack_assign": args.stack_assign, "stack_hash_key": args.stack_hash_key,
             "ucie_grade": args.ucie_grade, "shared_link_gb_s": args.shared_link_gb_s,
@@ -490,7 +503,12 @@ def _simulation_run(directory, config):
             device = _device_for(config, ppb)
             options = SimOptions(
                 policy=config["policy"], x=x, hot=config["hot"], share=share, retention_s=config["retention_s"],
-                prefix_reads=config["prefix_reads"], hours=config["hours"], warmup_h=config["warmup_h"],
+                prefix_reads=config["prefix_reads"],
+                prefix_mode=config.get("prefix_mode", "group"),
+                prefix_block_tokens=config.get("prefix_block_tokens", 512),
+                retain_kv=config.get("retain_kv", "all"),
+                prefix_scope=config.get("prefix_scope", "stack"),
+                hours=config["hours"], warmup_h=config["warmup_h"],
                 quantum_s=config["quantum_s"], report_s=config["report_s"], rd_slack=config["rd_slack"],
                 wear=config["wear"], refresh=config["refresh"], refresh_idle=config["refresh_idle"],
                 reclaim=config["reclaim"], victim=config.get("victim", "greedy"),

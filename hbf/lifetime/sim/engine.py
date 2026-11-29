@@ -94,7 +94,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.free_entries = []
         self._grow_entries(256)
         self.e_rows, self.e_owned, self.e_key, self.e_ids, self.e_dsegs = {}, {}, {}, {}, {}
-        self.prefix_entry, self.session_entry = {}, {}
+        self.prefix_entry, self.block_prefix_entry, self.session_entry = {}, {}, {}
         self.protected = set()
         # occupancy rows
         self.c_e = np.zeros(4096, dtype=np.int64)
@@ -110,6 +110,8 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.sl_req = [None] * cap
         self.sl_entry = np.full(cap, -1, dtype=np.int64)
         self.sl_prefix = np.full(cap, -1, dtype=np.int64)
+        self.sl_prefix_blocks = [[] for _ in range(cap)]
+        self.sl_prompt_pages = np.zeros(cap)
         self.sl_ctx = np.zeros(cap, dtype=np.int64)
         self.sl_end = np.zeros(cap, dtype=np.int64)
         self.sl_gen = np.zeros(cap, dtype=np.int64)
@@ -158,7 +160,9 @@ class Simulator(_StorageMixin, _OpsMixin):
                                   "m5_die_s", "m5_bank_s", "m5_affected_s", "m5_active_s",
                                   "stranded_s", "prefill_s"), 0.0)
         self.n = dict.fromkeys(("completed", "admitted", "refresh_rd", "refresh_ret", "compaction", "evicted_pages",
-                                "recompute_tokens", "stalls", "reclaims", "waves", "quanta", "dead_pages"), 0.0)
+                                "recompute_tokens", "stalls", "reclaims", "waves", "quanta", "dead_pages",
+                                "prefix_write_pages", "cross_stack_read_pages",
+                                "prefix_blocks_hit", "prefix_blocks_miss"), 0.0)
         self.prefill_dt = 0.0
         self.guard = False
         self.pending_reads = False
@@ -269,13 +273,42 @@ class Simulator(_StorageMixin, _OpsMixin):
             for idx, slot in enumerate(on.tolist()):
                 self._vllm_write(int(self.sl_entry[slot]), int(ctx0[idx]), int(ctx1[idx]))
         np.add.at(self.e_steps, self.sl_entry[on], k)
+        cross_global = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
         pre = self.sl_prefix[on]
-        pre = pre[pre >= 0]
-        if len(pre):
+        pre_mask = pre >= 0
+        if pre_mask.any():
+            pre_valid = pre[pre_mask]
             if self.opt.prefix_reads == "per_request":
-                np.add.at(self.e_steps, pre, k)
+                np.add.at(self.e_steps, pre_valid, k)
             else:
-                self.e_steps[np.unique(pre)] += k
+                self.e_steps[np.unique(pre_valid)] += k
+            if cross_global:
+                seen_cs = set()
+                for slot in on[pre_mask].tolist():
+                    pe = int(self.sl_prefix[slot])
+                    req_st = int(self.sl_part[slot]) // self.intra_parts
+                    pre_st = int(self.e_part[pe]) // self.intra_parts
+                    if req_st != pre_st:
+                        if self.opt.prefix_reads == "per_request" or (pe, req_st) not in seen_cs:
+                            seen_cs.add((pe, req_st))
+                            self.n["cross_stack_read_pages"] += k * float(self.e_pages[pe])
+        if self.opt.prefix_mode == "block":
+            seen_blk = set()
+            seen_cs = set()
+            for slot in on.tolist():
+                blks = self.sl_prefix_blocks[slot]
+                if not blks:
+                    continue
+                req_st = int(self.sl_part[slot]) // self.intra_parts if cross_global else 0
+                for be in blks:
+                    if self.opt.prefix_reads == "per_request" or be not in seen_blk:
+                        seen_blk.add(be)
+                        self.e_steps[be] += k
+                    if cross_global:
+                        pre_st = int(self.e_part[be]) // self.intra_parts
+                        if req_st != pre_st and (self.opt.prefix_reads == "per_request" or (be, req_st) not in seen_cs):
+                            seen_cs.add((be, req_st))
+                            self.n["cross_stack_read_pages"] += k * float(self.e_pages[be])
         self.pending_reads = True
         self.sl_ctx[on] = ctx1
         self.sl_gen[on] += k
@@ -621,6 +654,13 @@ class Simulator(_StorageMixin, _OpsMixin):
         row["legal"] = o.policy != "vllm_pool"
         row["stack_policy"] = o.stack_policy or "single"
         row["stack_assign"] = o.stack_assign
+        row["prefix_mode"] = o.prefix_mode
+        row["prefix_scope"] = o.prefix_scope
+        row["retain_kv"] = o.retain_kv
+        row["prefix_write_gb"] = n["prefix_write_pages"] * page / 1e9
+        row["cross_stack_read_gb"] = n["cross_stack_read_pages"] * page / 1e9
+        row["prefix_blocks_hit"] = int(n["prefix_blocks_hit"])
+        row["prefix_blocks_miss"] = int(n["prefix_blocks_miss"])
         row["tpot_p50_ms"] = _weighted_pct(self.tpot_samples, 50)
         row["tpot_p90_ms"] = _weighted_pct(self.tpot_samples, 90)
         row["tpot_p99_ms"] = _weighted_pct(self.tpot_samples, 99)

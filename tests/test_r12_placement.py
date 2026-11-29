@@ -193,3 +193,133 @@ def test_r12_3_split_evict_and_compact_watermarks():
         SimOptions(evict_watermark=1.0)
 
 
+# ---- R12.4: block-level hash-chain prefix cache, retain_kv, and prefix_scope -----------------
+
+def test_r12_4_block_prefix_cache_hash_chain_partial_hit_and_lru():
+    """R12.4: block-level hash-chain prefix cache supports partial hits, configurable block size, and logical LRU."""
+    model = load_model("llama-3.1-8b")
+    geo, _ = geometry_for(model, "bf16")
+    dev = Device(topology="ocp", capacity_gib=64.0, pages_per_block=256)
+    clock = ConstantClock(10e6, layers=model.layers)
+
+    # 3 requests with 512-tok hash chains:
+    # req0: [10, 20, 30, 40] -> 4 misses
+    # req1: [10, 20, 99, 40] -> partial hit on [10, 20] (2 hits), chain breaks at 99 -> 2 misses (even though 40 matches!)
+    # req2: [10, 20, 30, 50] -> partial hit on [10, 20, 30] (3 hits), 1 miss
+    ws = scripted([
+        {"arrival": 0.0, "input": 2048, "output": 16, "prefix_hashes": (10, 20, 30, 40)},
+        {"arrival": 0.5, "input": 2048, "output": 16, "prefix_hashes": (10, 20, 99, 40)},
+        {"arrival": 1.0, "input": 2048, "output": 16, "prefix_hashes": (10, 20, 30, 50)},
+    ], retain_s=60.0)
+
+    sim512 = simulate(geo, clock, ws, dev, SimOptions(
+        policy="packed", x=1e9, hours=0.01, warmup_h=0.0,
+        prefix_mode="block", prefix_block_tokens=512,
+    ))
+    assert sim512.result["completed"] == 3
+    assert sim512.result["prefix_blocks_hit"] == 5   # 0 + 2 + 3
+    assert sim512.result["prefix_blocks_miss"] == 7  # 4 + 2 + 1
+    assert sim512.result["prefix_write_gb"] > 0
+
+    # Configurable finer block size (64 tokens = 8 sub-blocks per 512-token hash): 8x hits and 8x misses.
+    sim64 = simulate(geo, clock, ws, dev, SimOptions(
+        policy="packed", x=1e9, hours=0.01, warmup_h=0.0,
+        prefix_mode="block", prefix_block_tokens=64,
+    ))
+    assert sim64.result["prefix_blocks_hit"] == 5 * 8
+    assert sim64.result["prefix_blocks_miss"] == 7 * 8
+
+    # Validation on block size bounds (16..512).
+    SimOptions(prefix_mode="block", prefix_block_tokens=16)
+    with pytest.raises(ValueError, match="prefix_block_tokens"):
+        SimOptions(prefix_mode="block", prefix_block_tokens=8)
+    with pytest.raises(ValueError, match="prefix_block_tokens"):
+        SimOptions(prefix_mode="block", prefix_block_tokens=1024)
+
+
+def test_r12_4_retain_kv_none_prompt_all():
+    """R12.4: retain_kv controls finished-request retention (all vs prompt-only vs none)."""
+    model = load_model("llama-3.1-8b")
+    geo, _ = geometry_for(model, "bf16")
+    dev = Device(topology="ocp", capacity_gib=64.0, pages_per_block=256)
+    clock = ConstantClock(10e6, layers=model.layers)
+
+    # Single request with 1024 prompt + 512 output, retain_s=600 s.
+    ws = scripted([{"arrival": 0.0, "input": 1024, "output": 512, "retain_s": 600.0}], retain_s=600.0)
+    sims = {}
+    for mode in ("none", "prompt", "all"):
+        sims[mode] = simulate(geo, clock, ws, dev, SimOptions(
+            policy="packed", x=1e9, hours=0.01, warmup_h=0.0, retain_kv=mode,
+        ))
+    idle_none = float(sims["none"].live.sum())
+    idle_prompt = float(sims["prompt"].live.sum())
+    idle_all = float(sims["all"].live.sum())
+    assert idle_none == pytest.approx(0.0, abs=1e-6)
+    assert idle_prompt == pytest.approx(sims["prompt"].pages(1024), rel=1e-6)
+    assert idle_all == pytest.approx(sims["all"].pages(1536), rel=1e-6)
+    assert idle_none < idle_prompt < idle_all
+
+
+@pytest.mark.parametrize("prefix_mode", ("group", "block"))
+def test_r12_4_prefix_scope_stack_vs_global_both_paths(prefix_mode):
+    """R12.4: prefix_scope='stack' vs 'global' works consistently in both lifetime Simulator and snapshot placement."""
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, check_write_order
+    from hbf.device.address import place
+
+    # 1. Lifetime path (N=4 per_request least_loaded, 4 requests sharing the same 4096-tok prefix across 4 stacks).
+    model = load_model("llama-3.1-8b")
+    geo, _ = geometry_for(model, "bf16")
+    dev = Device(topology="ocp", capacity_gib=64.0, pages_per_block=256)
+    clock = ConstantClock(20e6, layers=model.layers)
+    ws = scripted([
+        {"arrival": i * 0.01, "input": 512, "output": 64, "prefix": 0, "prefix_tokens": 4096,
+         "prefix_hashes": (1, 2, 3, 4, 5, 6, 7, 8)}
+        for i in range(4)
+    ], prefix_groups=1, prefix_tokens=4096, retain_s=60.0)
+
+    sim_st = simulate(geo, clock, ws, dev, SimOptions(
+        policy="packed", x=1e9, hours=0.01, warmup_h=0.0,
+        stacks=4, stack_policy="per_request", stack_assign="least_loaded",
+        prefix_mode=prefix_mode, prefix_scope="stack",
+    ))
+    sim_gl = simulate(geo, clock, ws, dev, SimOptions(
+        policy="packed", x=1e9, hours=0.01, warmup_h=0.0,
+        stacks=4, stack_policy="per_request", stack_assign="least_loaded",
+        prefix_mode=prefix_mode, prefix_scope="global",
+    ))
+    assert sim_st.result["completed"] == 4 and sim_gl.result["completed"] == 4
+    # stack scope replicates prefix on all 4 stacks (~4x prefix writes), zero cross-stack reads.
+    assert sim_st.result["cross_stack_read_gb"] == pytest.approx(0.0, abs=1e-12)
+    assert sim_st.result["prefix_write_gb"] == pytest.approx(4.0 * sim_gl.result["prefix_write_gb"], rel=1e-4)
+    # global scope writes prefix once and serves 3 remote stacks cross-stack.
+    assert sim_gl.result["cross_stack_read_gb"] > 0
+
+    # 2. Snapshot path (only run once, independent of lifetime prefix_mode).
+    if prefix_mode == "group":
+        from hbf.frontend.kv.tensors import Shape
+        cfg = load("ocp", stacks=4, stack_interleave="page", blocks_per_plane=16)
+        shape = Shape(2, 4, 128, 2048)
+        reqs = tuple(BatchRequest(2048, 0) for _ in range(4))
+
+        spec_st = BatchSpec(reqs, allocation="packed", stack_policy="per_request", stack_assign="least_loaded",
+                            prefix_tokens=1024, prefix_groups=1, prefix_scope="stack")
+        spec_gl = BatchSpec(reqs, allocation="packed", stack_policy="per_request", stack_assign="least_loaded",
+                            prefix_tokens=1024, prefix_groups=1, prefix_scope="global")
+        # Unified default is "stack" on both BatchSpec and SimOptions.
+        assert BatchSpec(reqs).prefix_scope == SimOptions().prefix_scope == "stack"
+
+        lay_st = PageTableLayout(cfg, shape, spec_st)
+        lay_gl = PageTableLayout(cfg, shape, spec_gl)
+        assert check_write_order(cfg, lay_st.snapshot)["legal"]
+        assert check_write_order(cfg, lay_gl.snapshot)["legal"]
+        assert lay_st.snapshot.cross_stack_prefix_pages == 0
+        assert lay_st.snapshot.prefix_pages == 4 * lay_gl.snapshot.prefix_pages
+        assert lay_gl.snapshot.cross_stack_prefix_pages == 3 * lay_gl.snapshot.prefix_pages
+        # In stack scope, every request's pages (including prefix) live on a single stack.
+        for r in range(4):
+            lpas = lay_st.snapshot.table[r]
+            st_set = set(place(cfg, lpas[lpas >= 0]).stack.tolist())
+            assert len(st_set) == 1
+
+
+
