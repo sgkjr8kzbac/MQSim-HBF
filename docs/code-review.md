@@ -21,7 +21,7 @@
 | K | lifetime 模拟的 `_written` 缓存（G5） | `561a17e` |
 | L | 测试代码的小整理 | `36a9bbd` |
 
-- **结果：** 共改 33 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
+- **结果：** 共改 34 项；G2、G3、L4 记录但不改（理由见表）；F1、F2 两项会改变输出，本分支不改，需要决定。“已核实、不需要改的”一节列了看过但保留的地方。
 - **代码量：** `hbf/` 净减少 177 行（+327、−504），`tests/` 净减少 4 行。
 - **输出：** 除 H3 的两个路径文字外，所有数值、CSV、`config.json`、`meta.json` 与 master 逐字节相同。
 
@@ -101,7 +101,7 @@
 
 ### I. 报错信息及其他
 
-用 51 组边界参数（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3、I4 是顺手做的小精简。
+用 51 组边界参数（batch/stacks 不整除、context 为 0 或 1、非法的格式参数、未知模型和 GPU、`--weights split` 缺参数、`--attach replace` 与 HBM stack 数不符、混合/SSM/MLA/MoE 模型、lifetime 的极小容量和 vLLM 池等）跑 `hbf run`、`hbf lifetime`，没有一组抛出未处理的 Python 异常，非法输入都给了报错。I1、I2 两处报错不说具体哪里错；I3–I5 是顺手做的小精简。
 
 | 编号 | 位置 | 问题 | 改法 | 状态 |
 |---|---|---|---|---|
@@ -109,6 +109,7 @@
 | I2 | `frontend/trace/tokens.py` 的 `read_access`（`--access-csv`） | 表头不对、某行缺字段或数字写错时，不说期望的表头，也不说第几行；数字写错时只有 Python 的 `invalid literal for int()` | 报错带文件名、行号和期望的表头 | 已改（I 批） |
 | I3 | `lifetime/cli.py` 的 `configure` | 设备参数的命令行标记列表和 `load_device_cfg` 的覆盖字典，从同一对参数（`--read-ns`、`--aggregate-gb-s`）各建了一遍 | 先建覆盖字典，标记列表由它生成；`config.json` 的 `device_flags` 不变 | 已改（I 批） |
 | I4 | `run.py` 的 `resolved_run_config` | `isinstance(requests, BatchSpec)` 的三元表达式写了 10 次，`(generation or {})` 写了 4 次，`heads`、`batch` 是两层嵌套的三元表达式 | 先判定一次是请求放置还是 `--batch` 模拟，heads、batch 用一个 if 链求出，放置字段用一个小函数取默认值 | 已改（I 批） |
+| I5 | `cli.py` 的 `pipeline` | `fmt = kv_format` 只是改名，`weights != "hbm"` 判断写了两次（另一次存成 `has_weights`） | 直接用 `kv_format`；`has_weights` 提前定义、两处共用 | 已改（I 批之后） |
 
 ### L. 测试代码
 

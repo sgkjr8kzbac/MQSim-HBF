@@ -220,7 +220,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
                              f"a stack (KV heads r x {requests[1]} + h); a batched trace must cover them all")
     validate_weight_options(weights, weight_hbf_frac=weight_hbf_frac, weight_hbf_layers=weight_hbf_layers)
     weight_model = model if model is not None else (system["model"] if system is not None else None)
-    if weights != "hbm" and weight_model is None:
+    has_weights = weights != "hbm"
+    if has_weights and weight_model is None:
         raise ValueError(f"--weights {weights} requires --model")
     directory.mkdir(parents=True, exist_ok=False)  # after the inputs are known to be valid
     access_path = directory / "access.csv"
@@ -238,7 +239,6 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             "kv_format": kv_format.name if kv_format else "tensors" if tensors else "bf16",
             "overlap": so.overlap, "kv_consume": so.kv_consume} | system_option_extras(
             so, WeightOptions(weights, weight_hbf_frac, weight_hbf_layers), weights_in_trace=True)
-    fmt = kv_format
     if prefill_layout is None:
         prefill_layout = (binary is not None and cfg.planes > 1 and input_csv is None
                           and not isinstance(requests, BatchSpec) and mode != "write_then_read")
@@ -253,7 +253,6 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         expected_steps=expected_steps, protocol=protocol, layout_name=layout_name,
         config_meta={"mode": mode, **generation} if input_csv is None else {"input_csv": str(input_csv)},
     )
-    has_weights = weights != "hbm"
     prefill_weights = bool(has_weights and binary is not None and (prefill_layout or emit_placement_writes or cfg.planes > 1))
     needs_schedule = (binary is not None or prefill_layout or emit_placement_writes
                       or prefill_weights or any(access.op == "W" for access in accesses))
@@ -295,8 +294,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     meta_doc = {
         "shape": asdict(shape), "layout": layout_name,
         "system": system_meta,
-        "format": None if fmt is None else {"name": fmt.name, "params": fmt.params,
-                                            "attn_dims": fmt.attn_dims},
+        "format": None if kv_format is None else {"name": kv_format.name, "params": kv_format.params,
+                                                  "attn_dims": kv_format.attn_dims},
         "batch": None if not isinstance(requests, BatchSpec) else {
             "allocation": requests.allocation, "partition": requests.partition,
             "intra": requests.intra, "flush_order": requests.flush_order,
@@ -319,7 +318,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         meta_doc["weights"] = weight_meta
     dump(directory / "meta.json", meta_doc)
 
-    attn_dims = fmt.attn_dims if fmt else 2 * shape.head_dim
+    attn_dims = kv_format.attn_dims if kv_format else 2 * shape.head_dim
     for row in layer_rows:
         row["attn_dims"] = attn_dims
     if layer_rows:
@@ -357,8 +356,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         write_table(directory / "system_layers.csv", outcome.layers)
         write_table(directory / "system_steps.csv", outcome.steps)
         report += ev.report_lines(outcome) + [""]
-        if fmt and fmt.notes:
-            report += ["KV 格式假设：", ""] + [f"- {note}" for note in fmt.notes] + [""]
+        if kv_format and kv_format.notes:
+            report += ["KV 格式假设：", ""] + [f"- {note}" for note in kv_format.notes] + [""]
     if kv_spec is not None:
         report += [f"KV 分组 `{kv_spec.name}` 的假设：", ""] + [f"- {note}" for note in kv_spec.notes] + [""]
     result = None
