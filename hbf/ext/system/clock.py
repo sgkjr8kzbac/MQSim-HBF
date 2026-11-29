@@ -3,7 +3,7 @@ import math
 
 import numpy as np
 
-from ...frontend.weights import resolve_weight_split
+from ...frontend.weights import resolve_weight_split, weight_pages_and_rounds
 from ...lifetime.clock import StepClock, StepTime, stack_link_floor_ns, stack_read_load
 from ...lifetime.geometry import F1
 from ...lifetime.interference import hbf_gaps
@@ -34,14 +34,13 @@ class Clock(StepClock):
             weight_hbf_frac=self.options.weight_hbf_frac,
             weight_hbf_layers=self.options.weight_hbf_layers,
         )
-        self._weight_layer_pages = tuple(
-            math.ceil(b / getattr(geometry, "page_bytes", 4096)) if b > 0 else 0
+        page_bytes = getattr(geometry, "page_bytes", 4096)
+        weight_pr = [
+            weight_pages_and_rounds(b, stacks=self.stacks, banks=self.banks, page_bytes=page_bytes)
             for b in self.weight_split.layer_hbf_bytes
-        )
-        self._weight_layer_rounds = tuple(
-            math.ceil(p / (self.stacks * self.banks)) if p > 0 else 0
-            for p in self._weight_layer_pages
-        )
+        ]
+        self._weight_layer_pages = tuple(p for p, _ in weight_pr)
+        self._weight_layer_rounds = tuple(r for _, r in weight_pr)
         self.layer_ns, self.round_ns, self.balance = layer_ns, round_ns, balance
         self.ratios = dict(ratios or {})
         self.selection, self.kv_format = selection, kv_format

@@ -872,26 +872,32 @@ class Simulator(_StorageMixin, _OpsMixin):
                 "weight_refresh_gb_s": d_w_pages * page / span / 1e9,
                 "weight_avg_pec_per_day": w_avg_day,
             })
-            if self.gpu is not None:
-                from ...registry import REGISTRY
-                ev = REGISTRY.get_evaluator("system")
-                if ev is not None:
-                    sys_opts = getattr(self.clock, "options", None)
-                    if sys_opts is None:
-                        sys_opts = ev.SystemOptions(
-                            weights=o.weights,
-                            weight_hbf_frac=o.weight_hbf_frac,
-                            weight_hbf_layers=o.weight_hbf_layers,
-                        )
-                    cap_batch = max(1, int(round(row["mean_batch"] or 1)))
-                    cap = ev.check_hbm_capacity(
-                        self.model, self.gpu, batch=cap_batch,
-                        options=sys_opts, hbf_stacks=o.stacks,
-                        staging_bytes=self.staging_peak,
-                        weights_on_hbm_frac=self.weight_split.hbm_frac,
+        sys_opts = getattr(self.clock, "options", None)
+        non_default_pkg = sys_opts is not None and (
+            getattr(sys_opts, "attach", "cascade") != "cascade"
+            or getattr(sys_opts, "hbm_stacks", None) is not None
+            or getattr(sys_opts, "strict_hbm_fit", False)
+        )
+        if self.gpu is not None and self.model is not None and (o.weights != "hbm" or non_default_pkg):
+            from ...registry import REGISTRY
+            ev = REGISTRY.get_evaluator("system")
+            if ev is not None:
+                if sys_opts is None:
+                    sys_opts = ev.SystemOptions(
+                        weights=o.weights,
+                        weight_hbf_frac=o.weight_hbf_frac,
+                        weight_hbf_layers=o.weight_hbf_layers,
                     )
-                    row["hbm_fits"] = cap.fits
-                    row["hbm_fit_message"] = cap.message
+                cap_batch = max(1, int(round(row["mean_batch"] or 1)))
+                w_hbm_frac = self.weight_split.hbm_frac if self.weight_split is not None else 1.0
+                cap = ev.check_hbm_capacity(
+                    self.model, self.gpu, batch=cap_batch,
+                    options=sys_opts, hbf_stacks=o.stacks,
+                    staging_bytes=self.staging_peak,
+                    weights_on_hbm_frac=w_hbm_frac,
+                )
+                row["hbm_fits"] = cap.fits
+                row["hbm_fit_message"] = cap.message
         return row
 
     def segment_rows(self):

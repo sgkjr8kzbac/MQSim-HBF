@@ -312,14 +312,21 @@ class Device:
         return self.segment_banks * self.pages_per_block
 
 
-def resolve_prefill_tok_s(model, gpu, tokens, *, prefill_rate=None):
-    """Prefill throughput (tok/s): explicit ``prefill_rate`` (float or callable) or registered GPU hook."""
+def resolve_prefill_tok_s(model, gpu, tokens, *, prefill_rate=None, timing="roofline",
+                          aic_framework=None, aic_version=None, aic_tables_dir=None, kv_format="bf16"):
+    """Prefill throughput (tok/s): explicit ``prefill_rate``, AIC lookup (``timing='aic'``), or roofline."""
     if prefill_rate is not None:
         rate = prefill_rate(tokens) if callable(prefill_rate) else prefill_rate
         if rate <= 0:
             raise ValueError("prefill_rate must be positive")
         return float(rate)
     from ..registry import REGISTRY
+    if timing == "aic":
+        fn = REGISTRY.get_prefill_rate("gpu_aic", required=True)
+        return fn(
+            model, gpu, tokens,
+            framework=aic_framework, version=aic_version, tables_dir=aic_tables_dir, kv_format=kv_format,
+        )
     fn = REGISTRY.get_prefill_rate("gpu_roofline", required=True)
     return fn(model, gpu, tokens)
 

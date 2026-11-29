@@ -112,14 +112,10 @@ class SimOptions:
     free_order: str = cli_option("fresh", group="sim", section="placement",
                                  help="initial vLLM free queue, fresh or shuffled:<seed>")
     vllm_reuse: str = cli_option("fifo", group="sim", choices=("fifo", "lifo"), help="freed vLLM block reuse order")
-    weights: str = cli_option("hbm", group="system", section="ext.system", choices=WEIGHT_MODES,
-                              help="model weight placement: hbm (default), hbf, or split")
-    weight_hbf_frac: float | None = cli_option(None, group="system", section="ext.system", type=float,
-                                               omit_default=True,
-                                               help="fraction of weights on HBF when --weights split (0 < f < 1)")
-    weight_hbf_layers: int | None = cli_option(None, group="system", section="ext.system", type=int,
-                                               omit_default=True,
-                                               help="number of layers on HBF when --weights split")
+    # Weight CLI options are defined once on hbf.frontend.weights.WeightOptions.
+    weights: str = "hbm"
+    weight_hbf_frac: float | None = None
+    weight_hbf_layers: int | None = None
 
     def __post_init__(self):
         validate_choices(self)
