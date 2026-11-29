@@ -186,3 +186,25 @@ def test_both_blocking_units_and_geometry_inferred(tmp_path):
     assert row["max_step_extra_bank_ns"] >= row["extra_step_bank_ns"]
     report = (tmp_path / "out" / "interference_report.md").read_text()
     assert "TPOT′(die)" in report and "TPOT′(bank)" in report and "单步最大(die)" in report and "单步最大(bank)" in report
+
+
+def test_arrival_process_clips_at_observation_boundaries():
+    from hbf.lifetime.interference import interference_arrival_process
+
+    events = [(-1, -1, 100 * ROW), (-0.5, 0.5, 2 * ROW), (1.5, 2.5, 2 * ROW), (2, 2, 100 * ROW)]
+    result = interference_arrival_process(events, 2, 1, load(), "fifo", T_PROG, T_BERS,
+                                         bg_programs_per_step=ROW)
+    assert result["prefill_programs_total"] == pytest.approx(2 * ROW)
+    assert result["mean_programs_per_step"] == pytest.approx(2 * ROW)
+    assert result["extra_step_ns"] == result["average_extra_step_ns"] == 2 * T_PROG
+
+
+def test_arrival_duty_matches_two_state_interference():
+    step = load(10 * ROW, prefill_programs=8 * ROW, prefill_duty=0.25, gap_ns=100_000)
+    burst = interference(step, "gaps", T_PROG, T_BERS, write_model="arrival")
+    active = interference(step | {"programs": 34 * ROW}, "gaps", T_PROG, T_BERS)
+    idle = interference(step | {"programs": 2 * ROW}, "gaps", T_PROG, T_BERS)
+    assert burst["extra_step_ns"] == pytest.approx(.25 * active["extra_step_ns"] + .75 * idle["extra_step_ns"])
+    assert burst["max_step_extra_ns"] == active["max_step_extra_ns"]
+    assert interference(step | {"prefill_duty": 1}, "gaps", T_PROG, T_BERS, write_model="arrival") == (
+        interference(step, "gaps", T_PROG, T_BERS))

@@ -4,11 +4,22 @@ import numpy as np
 import pytest
 
 from hbf.device.config import load
+from hbf.frontend.kv.formats import parse_format
+from hbf.frontend.timeline import build_timeline
 from hbf.frontend.trace.requests import Workload, scripted
 from hbf.lifetime.clock import ConstantClock
-from hbf.lifetime.geometry import Device, geometry_for
+from hbf.lifetime.geometry import Device, Geometry, geometry_for
+from hbf.lifetime.interference import interference_arrival_process
 from hbf.lifetime.sim import SimOptions, simulate
 from hbf.models import load_model
+
+
+@pytest.fixture
+def prefill_geometry():
+    cfg = load("16x64", channels=1, chips=1, dies=1, planes=4,
+               blocks_per_plane=16, pages_per_block=16, aggregate_gb_s=64,
+               plane_rule="independent", coalesce_ns=None, read_plane_ns=None)
+    return cfg, Geometry(2, 2, parse_format("bf16", 128).tensors, cfg.page_bytes)
 
 
 # ---- R12.1: dedicated under multi-stack (striped & per_request) and control vs packed --------
@@ -323,3 +334,88 @@ def test_r12_4_prefix_scope_stack_vs_global_both_paths(prefix_mode):
 
 
 
+
+
+@pytest.mark.parametrize("prefill_mode", ("colocated", "disaggregated"))
+def test_r12_5_timed_prefill_writes_and_m5_use_same_arrivals(prefill_geometry, prefill_mode):
+    cfg, geo = prefill_geometry
+    pages = int(geo.stored_pages(np.array([64]))[0])
+    options = {"prefill_rate": 320} if prefill_mode == "colocated" else {
+        "prefill_transfer_gb_s": pages * cfg.page_bytes / 0.2 / 1e9,
+    }
+    workload = scripted([
+        {"arrival": 0.0, "input": 64, "output": 8},
+        {"arrival": 0.25, "input": 64, "output": 2},
+    ], max_batch=2)
+    trace, stats = build_timeline(cfg, geo, workload, steps=12, step_s=0.1, align="none",
+                                  prefill_mode=prefill_mode, **options)
+    assert np.asarray(stats["prefill_events"]) == pytest.approx(np.array([(0.0, 0.2, pages), (0.25, 0.45, pages)]))
+    writes = {}
+    first_reads = {}
+    for chunk in trace.chunks:
+        for lpa in chunk.lpa[(chunk.op == "W") & (chunk.cls == "prefill")]:
+            writes.setdefault(chunk.step, set()).add(lpa)
+        for lpa in chunk.lpa[(chunk.op == "R") & (chunk.cls == "kv")]:
+            first_reads.setdefault(lpa, chunk.step)
+
+    assert {step: len(lpas) for step, lpas in writes.items()} == {
+        0: pages // 2, 1: pages // 2, 2: pages // 4, 3: pages // 2, 4: pages // 4,
+    }
+    assert {first_reads[lpa] for lpa in writes[0] | writes[1]} == {2}
+    assert {first_reads[lpa] for lpa in writes[2] | writes[3] | writes[4]} == {5}
+    assert stats["completed"] == 2
+    assert stats["programs_by_cause"]["prefill"] == 2 * pages
+
+    load_step = {"gap_ns": 100_000, "layers": 3, "wave_banks": 4}
+    m5 = interference_arrival_process(stats["prefill_events"], stats["duration_s"], 0.1,
+                                      load_step, "gaps", 100_000, 1_000_000, dies=1, banks_per_die=4)
+    assert m5["prefill_programs_total"] == pytest.approx(2 * pages)
+    assert m5["mean_programs_per_step"] == pytest.approx(2 * pages / 12)
+    assert m5["peak_programs_per_step"] == pytest.approx(pages / 2)
+    assert m5["active_step_frac"] == pytest.approx(5 / 12)
+    assert m5["average_extra_step_ns"] == pytest.approx(0.0)
+    assert m5["extra_step_ns"] > 0
+    assert m5["p99_step_extra_ns"] > m5["extra_step_ns"]
+
+
+def test_r12_5_shared_prefix_waits_and_transfers_only_missing_pages(prefill_geometry):
+    cfg, geo = prefill_geometry
+    workload = scripted([
+        {"arrival": 0.0, "input": 64, "output": 2, "prefix": 0, "prefix_tokens": 64},
+        {"arrival": 0.05, "input": 64, "output": 2, "prefix": 0, "prefix_tokens": 64},
+    ], max_batch=2, retain_s=1)
+    pages = int(geo.stored_pages(np.array([64]))[0])
+    _, stats = build_timeline(cfg, geo, workload, steps=8, step_s=0.1, align="none",
+                              prefill_mode="colocated", prefill_rate=640)
+    assert np.asarray(stats["prefill_events"]) == pytest.approx(np.array([(0, .2, 2 * pages), (.2, .3, pages)]))
+    assert stats["completed"] == 2
+    assert stats["programs_by_cause"]["prefill"] == 3 * pages
+
+
+@pytest.mark.parametrize(("kwargs", "error"), [
+    ({"prefill_mode": "colocated", "prefill_rate": 0}, "prefill_rate"),
+    ({"prefill_mode": "disaggregated", "prefill_transfer_gb_s": math.inf}, "prefill_transfer_gb_s"),
+])
+def test_r12_5_prefill_timing_validates_rates(prefill_geometry, kwargs, error):
+    cfg, geo = prefill_geometry
+    workload = scripted([{"arrival": 0.0, "input": 64, "output": 2}])
+    with pytest.raises(ValueError, match=error):
+        build_timeline(cfg, geo, workload, steps=4, step_s=0.1, **kwargs)
+
+
+def test_r12_5_transfers_share_link_and_stop_at_trace_horizon(prefill_geometry):
+    cfg, geo = prefill_geometry
+    pages = int(geo.stored_pages(np.array([64]))[0])
+    workload = scripted([{"arrival": 0.0, "input": 64, "output": 2}] * 2, max_batch=2)
+    trace, stats = build_timeline(
+        cfg, geo, workload, steps=3, step_s=0.1, align="none", prefill_mode="disaggregated",
+        prefill_transfer_gb_s=pages * cfg.page_bytes / 0.2 / 1e9,
+    )
+    assert np.asarray(stats["prefill_events"]) == pytest.approx(np.array([(0, .2, pages), (.2, .4, pages)]))
+    assert stats["programs_by_cause"]["prefill"] == 3 * pages // 2
+    assert stats["completed"] == 0
+    assert sum(np.count_nonzero(chunk.op == "R") for chunk in trace.chunks) == pages
+    load_step = {"gap_ns": 100_000, "layers": 2, "wave_banks": 4}
+    m5 = interference_arrival_process(stats["prefill_events"], stats["duration_s"], 0.1,
+                                      load_step, "gaps", 100_000, 1_000_000, dies=1, banks_per_die=4)
+    assert m5["prefill_programs_total"] == pytest.approx(stats["programs_by_cause"]["prefill"])
