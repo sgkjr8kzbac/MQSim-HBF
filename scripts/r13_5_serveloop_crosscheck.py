@@ -265,8 +265,7 @@ def run_hbfsim_hybrid_decode_step(
         hbm_l_bytes = float(dd_l["hbm"]["read_bytes"]) * (model.layers / sample_layers)
         hbf_l_bytes = float(dd_l["hbf"]["physical_read_bytes"]) * (model.layers / sample_layers)
 
-        # LM head on HBM
-        t1 = float(res_layers["blocking_finish_ns"])
+        # LM head on HBM (SimulationSession uses batch_relative_ns, so issue_ns starts at 0.0)
         txs_lm = []
         rem = lm_head_bytes
         lm_ids = []
@@ -277,13 +276,13 @@ def run_hbfsim_hybrid_decode_step(
             seq_id += 1
             txs_lm.append(Transaction(
                 id=tid, target="HBM", op="R", addr=hbm_addr % (sys_cfg.hbm_capacity_bytes - sz_aligned),
-                bytes=sz_aligned, issue_ns=t1, dependencies=(),
+                bytes=sz_aligned, issue_ns=0.0, dependencies=(),
             ))
             hbm_addr += sz_aligned
             lm_ids.append(tid)
             rem -= sz
         txs_lm.append(Transaction(id="blm", target="BARRIER", op=None, addr=0, bytes=0,
-                                  issue_ns=t1, dependencies=tuple(lm_ids)))
+                                  issue_ns=0.0, dependencies=tuple(lm_ids)))
         res_lm = sess.submit(TransactionBatch(
             batch_id=1, transactions=tuple(txs_lm), frontier=("blm",), completions=False,
         ))
