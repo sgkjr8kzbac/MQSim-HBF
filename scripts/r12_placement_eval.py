@@ -76,12 +76,14 @@ def placement_and_reclaim(geo):
                            low_watermark=4, admission_cap=cap)
 
     workload = scripted([
-        {"arrival": i * 0.25, "input": 1024, "output": 32, "prefix": i % 16, "prefix_tokens": 8192}
-        for i in range(64)
-    ], prefix_groups=16, prefix_tokens=8192, retain_s=600.0, max_batch=16, script_loop_s=16.5)
-    yield lifetime_row("R12.3", "legacy_watermark", geo, workload, clock_10ms, 20, 0.03, separate_prefix=True)
-    yield lifetime_row("R12.3", "evict80_compact95", geo, workload, clock_10ms, 20, 0.03, separate_prefix=True,
-                       evict_watermark=0.8, compact_watermark=0.95)
+        {"arrival": i * 0.25, "input": 2048 + 512 * (i % 3), "output": 450 if i % 5 == 0 else 24,
+         "prefix": i % 8, "prefix_tokens": 4096}
+        for i in range(160)
+    ], prefix_groups=8, prefix_tokens=4096, retain_s=40.0, max_batch=32)
+    yield lifetime_row("R12.3", "legacy_watermark", geo, workload, clock_10ms, 8, 50 / 3600,
+                       normalize=True, quantum_s=0.1)
+    yield lifetime_row("R12.3", "evict75_compact90", geo, workload, clock_10ms, 8, 50 / 3600,
+                       normalize=True, quantum_s=0.1, evict_watermark=0.75, compact_watermark=0.90)
 
 
 def prefix_controls(model, geo, mooncake):
