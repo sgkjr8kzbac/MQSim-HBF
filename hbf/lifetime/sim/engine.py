@@ -79,7 +79,15 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.part_pec = np.zeros(self.parts)  # sum of segment PECs per partition (tie-break for new entries)
         self.part_ver = np.zeros(self.parts, dtype=np.int64)
         self.reclaim_blocked = np.full(self.parts, -1, dtype=np.int64)
-        self.frontier = [-1] * self.parts
+        if o.lifetime_bucket == "output_len":
+            self.n_buckets = len(o.lifetime_bucket_bounds) + 1
+        elif o.lifetime_bucket == "start_time":
+            self.n_buckets = int(o.lifetime_bucket_count)
+        else:
+            self.n_buckets = 1
+        self.bucket_frontiers = [[-1] * self.parts for _ in range(self.n_buckets)]
+        self.bucket_epoch = [[-1] * self.parts for _ in range(self.n_buckets)]
+        self.frontier = self.bucket_frontiers[0]
         self.prefix_frontier = [-1] * self.parts
         # entries
         self.e_cap = 0

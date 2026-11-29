@@ -92,7 +92,8 @@ class _StorageMixin:
         fields = (("e_pages", float, 0), ("e_readers", float, 0), ("e_state", np.int8, 0),
                   ("e_ttl", float, math.inf), ("e_kind", np.int8, 0), ("e_part", np.int64, 0),
                   ("e_dseg", np.int64, -1), ("e_tokens", float, 0), ("e_steps", float, 0),
-                  ("e_stored", np.int64, 0))  # e_stored: context position up to which the entry is on HBF
+                  ("e_stored", np.int64, 0), ("e_bucket", np.int64, 0),
+                  ("e_epoch", np.int64, -1))  # e_stored: context position up to which the entry is on HBF
         old = self.e_cap
         for name, kind, fill in fields:
             grown = np.full(new, fill, dtype=kind)
@@ -102,15 +103,33 @@ class _StorageMixin:
         self.free_entries.extend(range(new - 1, old - 1, -1))
         self.e_cap = new
 
-    def _new_entry(self, kind, part, tokens):
+    def _new_entry(self, kind, part, tokens, *, bucket=0, epoch=-1):
         if not self.free_entries:
             self._grow_entries(2 * self.e_cap)
         e = self.free_entries.pop()
         self.e_pages[e] = self.e_readers[e] = self.e_steps[e] = 0.0
         self.e_state[e], self.e_ttl[e], self.e_kind[e] = ACTIVE, math.inf, kind
         self.e_part[e], self.e_dseg[e], self.e_tokens[e], self.e_stored[e] = part, -1, tokens, 0
+        self.e_bucket[e], self.e_epoch[e] = int(bucket), int(epoch)
         self.e_rows[e], self.e_owned[e] = {}, []
         return e
+
+    def _bucket_for(self, req=None, *, is_prefix=False):
+        """Return ``(bucket, epoch)`` for a new entry under ``lifetime_bucket``."""
+        mode = self.opt.lifetime_bucket
+        if mode == "none":
+            return 0, -1
+        if is_prefix:
+            if self.opt.separate_prefix:
+                return 0, -1
+            return self.n_buckets - 1, -1
+        if mode == "output_len":
+            out_len = int(req.output) if req is not None else 0
+            b = sum(1 for bound in self.opt.lifetime_bucket_bounds if out_len > bound)
+            return b, -1
+        # start_time: group requests admitted within the same time window epoch.
+        epoch = int(math.floor(self.t / self.opt.lifetime_bucket_window_s + 1e-12))
+        return epoch % self.n_buckets, epoch
 
     def _program(self, cause, n):
         self.programs[CAUSE[cause]] += n
@@ -204,9 +223,9 @@ class _StorageMixin:
             self.stack_erases[self.stack_of[s]] += self.row
         self.reads[s] = 0.0
 
-    def _open(self, part, cause, owner=-1, prefix=False):
+    def _open(self, part, cause, owner=-1, prefix=False, bucket=0, epoch=-1):
         """Take a free segment of ``part`` and write its row 0 (an erase), reclaiming first when none is free."""
-        front = self.prefix_frontier if (prefix and self.opt.separate_prefix) else self.frontier
+        front = self.prefix_frontier if (prefix and self.opt.separate_prefix) else self.bucket_frontiers[bucket]
         s = self._take(part)
         if s < 0 and not self.guard:
             self._reclaim(part, force=True, target=lambda: self.free_count[part] >= 1 or (owner < 0 and front[part] >= 0))
@@ -222,13 +241,16 @@ class _StorageMixin:
             self.e_owned[owner].append(s)
         else:
             front[part] = s
+            if not (prefix and self.opt.separate_prefix) and epoch >= 0:
+                self.bucket_epoch[bucket][part] = max(self.bucket_epoch[bucket][part], epoch)
         return s
 
     def _close(self, s):
         self.state[s] = FULL
         p = self.part_of[s]
-        if self.frontier[p] == s:
-            self.frontier[p] = -1
+        for b in range(self.n_buckets):
+            if self.bucket_frontiers[b][p] == s:
+                self.bucket_frontiers[b][p] = -1
         if self.prefix_frontier[p] == s:
             self.prefix_frontier[p] = -1
         o = self.owner[s]
@@ -248,7 +270,9 @@ class _StorageMixin:
         """Append ``n`` pages of entry ``e`` onto a single partition ``part``."""
         dedicated = self.opt.policy == "dedicated"
         use_prefix = self.opt.separate_prefix and self.e_kind[e] == PREFIX
-        front = self.prefix_frontier if use_prefix else self.frontier
+        bucket = 0 if use_prefix else int(self.e_bucket[e])
+        epoch = -1 if use_prefix else int(self.e_epoch[e])
+        front = self.prefix_frontier if use_prefix else self.bucket_frontiers[bucket]
         st = int(self.stack_of_part[part])
         while n > EPS:
             if dedicated:
@@ -265,6 +289,12 @@ class _StorageMixin:
                         self.e_dseg[e] = s
             else:
                 s = front[part]
+                if (s >= 0 and not use_prefix and cause == "prefill"
+                        and self.opt.lifetime_bucket == "start_time"
+                        and epoch >= 0 and self.bucket_epoch[bucket][part] >= 0
+                        and epoch > self.bucket_epoch[bucket][part]):
+                    self._close(s)
+                    s = -1
                 if s >= 0 and align and self.opt.align == "row":
                     pad = math.ceil(self.fill[s] / self.row - 1e-9) * self.row - self.fill[s]
                     if pad > EPS:
@@ -275,7 +305,7 @@ class _StorageMixin:
                             self._close(s)
                             s = -1
                 if s < 0:
-                    s = self._open(part, cause, prefix=use_prefix)
+                    s = self._open(part, cause, prefix=use_prefix, bucket=bucket, epoch=epoch)
                 align = False
             k = min(n, self.P - self.fill[s])
             self.fill[s] += k
@@ -426,48 +456,105 @@ class _StorageMixin:
             rem = (geo.stored_pages(self.sl_end[on]) - geo.stored_pages(self.sl_ctx[on])).sum()
         return float(rem + self.sl_staged[on].sum()) * scale
 
-    def _frontier_rem(self, part, prefix=False):
+    def _outstanding_by_bucket(self, part):
+        """Outstanding decode + staged pages in ``part`` broken down per lifetime bucket."""
+        out = [0.0] * self.n_buckets
+        if not self.writes_decode:
+            return out
+        if self.striped_stacks:
+            lp = part % self.intra_parts
+            on = np.flatnonzero(self.sl_on & ((self.sl_part % self.intra_parts) == lp))
+            scale = 1.0 / self.n_stacks
+        else:
+            on = np.flatnonzero(self.sl_on & (self.sl_part == part))
+            scale = 1.0
+        if not len(on):
+            return out
+        geo = self.geo
+        if hasattr(geo, "written_pages"):
+            rem = geo.written_pages(self.sl_ctx[on], self.sl_end[on])
+        else:
+            rem = geo.stored_pages(self.sl_end[on]) - geo.stored_pages(self.sl_ctx[on])
+        tot = (rem + self.sl_staged[on]) * scale
+        buckets = self.e_bucket[self.sl_entry[on]]
+        for b in range(self.n_buckets):
+            m = buckets == b
+            if m.any():
+                out[b] = float(tot[m].sum())
+        return out
+
+    def _frontier_rem(self, part, prefix=False, bucket=0):
         if self.opt.policy == "dedicated":
             return 0.0
-        front = self.prefix_frontier if (prefix and self.opt.separate_prefix) else self.frontier
+        front = self.prefix_frontier if (prefix and self.opt.separate_prefix) else self.bucket_frontiers[bucket]
         s = front[part]
         return (self.P - self.fill[s]) if s >= 0 else 0.0
 
-    def _room(self, part, prefix=False):
-        return float(self.free_count[part] * self.P) + self._frontier_rem(part, prefix)
+    def _room(self, part, prefix=False, bucket=0):
+        return float(self.free_count[part] * self.P) + self._frontier_rem(part, prefix, bucket)
 
-    def _segs_needed(self, part, main_pages, prefix_pages=0.0):
+    def _segs_needed(self, part, main_pages, prefix_pages=0.0, bucket=0, *, outstanding_by_bucket=None,
+                     req_epoch=-1, pre_bucket=0):
         """Free segments of ``part`` needed to write ``main_pages`` and ``prefix_pages``."""
         if self.opt.policy == "dedicated":
             s_main = math.ceil(main_pages / self.P - 1e-9) if main_pages > EPS else 0
             s_pre = math.ceil(prefix_pages / self.P - 1e-9) if prefix_pages > EPS else 0
             return s_main + s_pre
+        if self.n_buckets > 1 and outstanding_by_bucket is not None:
+            segs = 0
+            for b in range(self.n_buckets):
+                add = main_pages + (self.row if (self.opt.align == "row" and main_pages > EPS) else 0.0) if b == bucket else 0.0
+                want_b = outstanding_by_bucket[b] + add
+                if not self.opt.separate_prefix and b == pre_bucket:
+                    want_b += prefix_pages + (self.row if (self.opt.align == "row" and prefix_pages > EPS) else 0.0)
+                if want_b <= EPS:
+                    continue
+                rem_b = self._frontier_rem(part, prefix=False, bucket=b)
+                if (b == bucket and self.opt.lifetime_bucket == "start_time"
+                        and req_epoch >= 0 and self.bucket_epoch[b][part] >= 0
+                        and req_epoch > self.bucket_epoch[b][part]):
+                    # Rollover closes current frontier for new epoch; old epoch's outstanding still uses a new segment too.
+                    rem_b = 0.0
+                segs += max(0, math.ceil((want_b - rem_b) / self.P - 1e-9))
+            if self.opt.separate_prefix and prefix_pages > EPS:
+                rem_pre = self._frontier_rem(part, prefix=True)
+                segs += max(0, math.ceil((prefix_pages - rem_pre) / self.P - 1e-9))
+            return segs
         if self.opt.separate_prefix:
-            rem_main = self._frontier_rem(part, prefix=False)
+            rem_main = self._frontier_rem(part, prefix=False, bucket=bucket)
             rem_pre = self._frontier_rem(part, prefix=True)
             s_main = max(0, math.ceil((main_pages - rem_main) / self.P - 1e-9)) if main_pages > EPS else 0
             s_pre = max(0, math.ceil((prefix_pages - rem_pre) / self.P - 1e-9)) if prefix_pages > EPS else 0
             return s_main + s_pre
         total = main_pages + prefix_pages
-        rem = self._frontier_rem(part, prefix=False)
+        rem = self._frontier_rem(part, prefix=False, bucket=bucket)
         return max(0, math.ceil((total - rem) / self.P - 1e-9)) if total > EPS else 0
 
-    def _space(self, part, need, prefix_need=0.0):
+    def _space(self, part, need, prefix_need=0.0, bucket=0, *, req_epoch=-1, pre_bucket=0):
         """Room for ``need`` (and ``prefix_need``) pages plus outstanding writes and reserve, reclaiming when short."""
         if self.striped_stacks:
             lp = part % self.intra_parts
             need_s, pre_s = need / self.n_stacks, prefix_need / self.n_stacks
-            return all(self._space_part(st * self.intra_parts + lp, need_s, pre_s) for st in range(self.n_stacks))
-        return self._space_part(part, need, prefix_need)
+            return all(self._space_part(st * self.intra_parts + lp, need_s, pre_s,
+                                        bucket=bucket, req_epoch=req_epoch, pre_bucket=pre_bucket)
+                       for st in range(self.n_stacks))
+        return self._space_part(part, need, prefix_need, bucket=bucket, req_epoch=req_epoch, pre_bucket=pre_bucket)
 
-    def _space_part(self, part, need, prefix_need=0.0):
-        want = need + self._outstanding(part)
+    def _space_part(self, part, need, prefix_need=0.0, bucket=0, *, req_epoch=-1, pre_bucket=0):
         reserve = self.low_wm - 1
-        if self.free_count[part] >= self._segs_needed(part, want, prefix_need) + reserve:
+        if self.n_buckets > 1 and self.opt.policy != "dedicated":
+            out_b = self._outstanding_by_bucket(part)
+            need_fn = lambda: self._segs_needed(
+                part, need, prefix_need, bucket=bucket,
+                outstanding_by_bucket=out_b, req_epoch=req_epoch, pre_bucket=pre_bucket,
+            )
+        else:
+            want = need + self._outstanding(part)
+            need_fn = lambda: self._segs_needed(part, want, prefix_need, bucket=bucket)
+        if self.free_count[part] >= need_fn() + reserve:
             return True
-        self._reclaim(part, force=True,
-                      target=lambda: self.free_count[part] >= self._segs_needed(part, want, prefix_need) + reserve)
-        return self.free_count[part] >= self._segs_needed(part, want, prefix_need)
+        self._reclaim(part, force=True, target=lambda: self.free_count[part] >= need_fn() + reserve)
+        return self.free_count[part] >= need_fn()
 
     def _vllm_tokens(self, tokens):
         return max(0, int(tokens) - self._vllm_residual)

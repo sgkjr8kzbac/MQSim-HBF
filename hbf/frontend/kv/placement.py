@@ -59,7 +59,7 @@ ALLOCATIONS = ("layer_major", "dedicated", "packed", "vllm_pool")
 PARTITIONS = ("none", "channel", "die")
 FLUSH_ORDERS = ("layer", "rotate")
 ALIGNS = ("stagger", "row")
-FRONTIERS = ("single", "class")
+FRONTIERS = ("single", "class", "output_len", "start_time")
 PREFIX_READS = ("coalesced", "per_request")
 STACK_POLICIES = ("striped", "per_request")
 STACK_ASSIGNMENTS = ("least_loaded", "hash")
@@ -96,6 +96,8 @@ class BatchSpec:
     kv_spec: object | None = None
     stack_policy: str = "striped"
     stack_assign: str = "least_loaded"
+    lifetime_bucket_bounds: tuple = (64, 256, 1024)
+    lifetime_bucket_window: int = 64
 
     def __post_init__(self):
         if not self.requests or any(type(r.prompt) is not int or r.prompt <= 0 or type(r.generated) is not int
@@ -114,8 +116,10 @@ class BatchSpec:
             raise ValueError("free_order must be fresh or shuffled:<seed>")
         if self.frontiers not in FRONTIERS:
             raise ValueError(f"frontiers must be one of {FRONTIERS}")
-        if self.frontiers == "class" and self.allocation not in ("dedicated", "packed"):
-            raise ValueError("frontiers='class' applies to the dedicated and packed allocations")
+        if self.frontiers != "single" and self.allocation not in ("dedicated", "packed"):
+            raise ValueError(f"frontiers={self.frontiers!r} applies to the dedicated and packed allocations")
+        if type(self.lifetime_bucket_window) is not int or self.lifetime_bucket_window < 1:
+            raise ValueError("lifetime_bucket_window must be a positive integer")
         if type(self.prefix_tokens) is not int or self.prefix_tokens < 0:
             raise ValueError("prefix_tokens must be a nonnegative integer")
         if type(self.prefix_groups) is not int or self.prefix_groups < 1:
@@ -127,7 +131,7 @@ class BatchSpec:
         if self.stack_assign not in STACK_ASSIGNMENTS:
             raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")
 
-        if self.frontiers != "single" or self.prefix_tokens > 0 or self.kv_spec is not None:
+        if self.frontiers == "class" or self.prefix_tokens > 0 or self.kv_spec is not None:
             from ...registry import REGISTRY
             REGISTRY.get_hook("placement_k7", required=True).validate_spec(self)
 
@@ -973,12 +977,24 @@ class Segments(Placer):
         return min(range(self.parts), key=lambda q: (self.load[q], q))
 
     def _class_of(self, t):
-        if self.spec.frontiers == "single":
+        if self.spec.frontiers != "class":
             return "single"
         return "short" if self.meta[t].short_lived else "long"
 
+    def _bucket_of(self, r):
+        if self.spec.frontiers == "output_len":
+            gen = self.spec.requests[r].generated
+            return sum(1 for b in self.spec.lifetime_bucket_bounds if gen > b)
+        if self.spec.frontiers == "start_time":
+            longest = max(req.generated for req in self.spec.requests)
+            admitted = longest - self.spec.requests[r].generated
+            return admitted // self.spec.lifetime_bucket_window
+        return 0
+
     def _frontier_key(self, r, cls):
         if self.spec.allocation == "packed":
+            if self.spec.frontiers in ("output_len", "start_time"):
+                return ("packed", self.owner[r], cls, self._bucket_of(r))
             return ("packed", self.owner[r], cls)
         return ("dedicated", r, cls)
 
@@ -1084,7 +1100,7 @@ class Segments(Placer):
         self.prefix_admitted[p] = idx + 1
         share_g = -(-self.spec.prefix_groups // self.parts)
         offset = idx * max(self.banks // share_g, 1) % self.banks if self.spec.align == "stagger" else 0
-        cls = "prefix" if self.spec.frontiers == "class" else "single"
+        cls = "prefix" if self.spec.frontiers != "single" else "single"
         key = ("packed", p, cls) if self.spec.allocation == "packed" else ("prefix", g)
         starts = {t: 0 for t in active}
         ends = {t: counts[t] for t in active}
@@ -1114,7 +1130,7 @@ class Segments(Placer):
         self.admitted[p] = index + 1
         share_r = -(-len(self.spec.requests) // self.parts)
         offset = index * max(self.banks // share_r, 1) % self.banks if self.spec.align == "stagger" else 0
-        classes = ("single",) if self.spec.frontiers == "single" else ("long", "short")
+        classes = ("long", "short") if self.spec.frontiers == "class" else ("single",)
         for cls in classes:
             active = [t for t in active_all if self._class_of(t) == cls]
             if not active:

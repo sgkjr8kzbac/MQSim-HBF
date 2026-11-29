@@ -44,10 +44,13 @@ class _OpsMixin:
             v_hi = self._vllm_tokens(end if self.writes_decode else start)
             vllm_need += max(0, v_hi // bt - self._vllm_tokens(have) // bt)
             vllm_need += self._vllm_outstanding()
+        req_bucket, req_epoch = self._bucket_for(req, is_prefix=False)
+        pre_bucket, pre_epoch = self._bucket_for(req, is_prefix=True)
         keep = [e for e in (sess, pre) if e >= 0]
         self.protected.update(keep)  # a forced reclaim must not evict what this request reuses
         try:
-            if not self._space(part, need, pre_need) or not self._vllm_ensure(vllm_need):
+            if not self._space(part, need, pre_need, bucket=req_bucket,
+                               req_epoch=req_epoch, pre_bucket=pre_bucket) or not self._vllm_ensure(vllm_need):
                 return False
         finally:
             self.protected.difference_update(keep)
@@ -55,7 +58,7 @@ class _OpsMixin:
             if pre >= 0:
                 self._read_once(pre)
             else:
-                pre = self._new_entry(PREFIX, part, pre_tokens)
+                pre = self._new_entry(PREFIX, part, pre_tokens, bucket=pre_bucket, epoch=pre_epoch)
                 self.prefix_entry[pre_key], self.e_key[pre] = pre, ("prefix", pre_key)
                 self._write(pre, self.pages(pre_tokens), "prefill", align=True)
                 self._vllm_write(pre, 0, pre_tokens)
@@ -69,7 +72,8 @@ class _OpsMixin:
                 if dead_sess > EPS:
                     self._retire_dead(e, dead_sess)
         else:
-            e = self._new_entry(SESSION if req.session >= 0 else PRIVATE, part, 0)
+            e = self._new_entry(SESSION if req.session >= 0 else PRIVATE, part, 0,
+                                bucket=req_bucket, epoch=req_epoch)
             if req.session >= 0:
                 self.session_entry[req.session], self.e_key[e] = e, ("session", req.session)
                 self.n["recompute_tokens"] += req.history  # an evicted history is recomputed
@@ -323,13 +327,21 @@ class _OpsMixin:
             keep = (self.e_state[e] == ACTIVE) & v
             if self.protected:
                 keep |= np.isin(e, list(self.protected)) & v
-        if self.opt.separate_prefix:
-            is_pre = self.e_kind[e] == PREFIX
-            copy_main = np.bincount(self.c_s[:n][keep & ~is_pre], self.c_n[:n][keep & ~is_pre], self.S)
-            copy_pre = np.bincount(self.c_s[:n][keep & is_pre], self.c_n[:n][keep & is_pre], self.S)
-            copy = copy_main + copy_pre
+        multi_front = self.opt.separate_prefix or self.n_buckets > 1
+        if multi_front:
+            is_pre = (self.e_kind[e] == PREFIX) if self.opt.separate_prefix else np.zeros(n, dtype=bool)
+            copy_pre = (np.bincount(self.c_s[:n][keep & is_pre], self.c_n[:n][keep & is_pre], self.S)
+                        if self.opt.separate_prefix else np.zeros(self.S))
+            copy_buckets = []
+            eb = self.e_bucket[e]
+            for b in range(self.n_buckets):
+                mask_b = keep & ~is_pre & (eb == b)
+                copy_buckets.append(np.bincount(self.c_s[:n][mask_b], self.c_n[:n][mask_b], self.S))
+            copy = copy_pre.copy()
+            for cb in copy_buckets:
+                copy += cb
         else:
-            copy_main = copy_pre = None
+            copy_buckets = copy_pre = None
             copy = np.bincount(self.c_s[:n][keep], self.c_n[:n][keep], self.S)
         owner_idle = np.zeros(self.S, dtype=bool)
         owned = self.owner >= 0
@@ -338,10 +350,11 @@ class _OpsMixin:
             if self.protected:
                 owner_idle[owned] &= ~np.isin(self.owner[owned], list(self.protected))
             copy[owner_idle] = 0.0
-            if self.opt.separate_prefix:
-                copy_main[owner_idle] = 0.0
+            if multi_front:
                 copy_pre[owner_idle] = 0.0
-        return [copy, owner_idle, None, copy_main, copy_pre]
+                for cb in copy_buckets:
+                    cb[owner_idle] = 0.0
+        return [copy, owner_idle, None, copy_buckets, copy_pre]
 
     def _oldest_times(self, state):
         if state[2] is None:
@@ -356,7 +369,7 @@ class _OpsMixin:
         """Reclaim victim of ``part``: fewest pages to copy (greedy) or highest (1 - u) * age / (1 + u)."""
         if state is None:
             state = self._victim_state()
-        copy, owner_idle, _, copy_main, copy_pre = state
+        copy, owner_idle, _, copy_buckets, copy_pre = state
         sl = slice(part, self.S, self.parts)
         cand = (~self.busy[sl] & ~self.is_free[sl] & (self.live[sl] > EPS)
                 & (((self.state[sl] == FULL) & (self.owner[sl] == -1)) | owner_idle[sl]))
@@ -364,13 +377,17 @@ class _OpsMixin:
         if not len(local):
             return -1
         index = part + local * self.parts
-        if self.opt.separate_prefix:
-            rem_main = self._frontier_rem(part, prefix=False)
-            rem_pre = self._frontier_rem(part, prefix=True)
-            cm, cp = copy_main[index], copy_pre[index]
-            segs_main = np.where(cm > EPS, np.maximum(0, np.ceil((cm - rem_main) / self.P - 1e-9)), 0)
-            segs_pre = np.where(cp > EPS, np.maximum(0, np.ceil((cp - rem_pre) / self.P - 1e-9)), 0)
-            fits = (copy[index] < self.P - EPS) & (segs_main + segs_pre <= self.free_count[part])
+        if copy_buckets is not None:
+            segs_need = np.zeros(len(index), dtype=float)
+            for b, cb in enumerate(copy_buckets):
+                rem_b = self._frontier_rem(part, prefix=False, bucket=b)
+                cm = cb[index]
+                segs_need += np.where(cm > EPS, np.maximum(0, np.ceil((cm - rem_b) / self.P - 1e-9)), 0)
+            if self.opt.separate_prefix:
+                rem_pre = self._frontier_rem(part, prefix=True)
+                cp = copy_pre[index]
+                segs_need += np.where(cp > EPS, np.maximum(0, np.ceil((cp - rem_pre) / self.P - 1e-9)), 0)
+            fits = (copy[index] < self.P - EPS) & (segs_need <= self.free_count[part])
             index = index[fits]
             if not len(index):
                 return -1

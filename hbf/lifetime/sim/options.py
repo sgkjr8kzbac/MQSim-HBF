@@ -11,6 +11,7 @@ VICTIMS = ("greedy", "cost_benefit")
 STACK_POLICIES = (None, "per_request", "striped")
 STACK_ASSIGNMENTS = ("least_loaded", "hash")
 STACK_HASH_KEYS = ("session", "prefix", "request")
+LIFETIME_BUCKETS = ("none", "start_time", "output_len")
 CAUSE = {cause: index for index, cause in enumerate(CAUSES)}
 EPS = 1e-6
 OPEN, FULL = 1, 2  # segment states (0: never written)
@@ -45,6 +46,10 @@ class SimOptions:
     prefill_rate: float | None = None  # optional explicit prefill tok/s (core, no GPU required)
     pre_open: bool = False  # pre-open free segments in idle time (takes non-replay erases off M5)
     separate_prefix: bool = False  # keep shared prefixes on their own write frontier per partition
+    lifetime_bucket: str = "none"  # none | start_time | output_len (HBFlex §5.4 bucketed frontiers)
+    lifetime_bucket_count: int = 4  # start_time: active time-window frontier ring size
+    lifetime_bucket_window_s: float = 10.0  # start_time: admission window per frontier epoch (seconds)
+    lifetime_bucket_bounds: tuple = (64, 256, 1024)  # output_len: upper token boundaries between buckets
     low_watermark: int | None = None  # free segments per partition kept by reclaim (default 2 + one request)
     align: str = "row"  # packed: a new entry starts on a row
     slots: int | None = None  # running requests at most (layer_major: slots per wave)
@@ -111,6 +116,16 @@ class SimOptions:
             raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")
         if self.stack_hash_key not in STACK_HASH_KEYS:
             raise ValueError(f"stack_hash_key must be one of {STACK_HASH_KEYS}")
+        if self.lifetime_bucket not in LIFETIME_BUCKETS:
+            raise ValueError(f"lifetime_bucket must be one of {LIFETIME_BUCKETS}")
+        if type(self.lifetime_bucket_count) is not int or self.lifetime_bucket_count < 2:
+            raise ValueError("lifetime_bucket_count must be an integer >= 2")
+        if self.lifetime_bucket_window_s <= 0:
+            raise ValueError("lifetime_bucket_window_s must be positive")
+        if self.lifetime_bucket == "output_len":
+            bounds = tuple(self.lifetime_bucket_bounds)
+            if not bounds or any(type(b) is not int or b < 1 for b in bounds) or list(bounds) != sorted(set(bounds)):
+                raise ValueError("lifetime_bucket_bounds must be strictly increasing positive integers")
         if self.stack_policy is not None and self.stacks > 1 and self.policy in ("layer_major", "vllm_pool"):
             raise ValueError(
                 f"Multi-stack simulation (stacks={self.stacks}, stack_policy={self.stack_policy!r}) "

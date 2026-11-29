@@ -175,6 +175,14 @@ def build_parser():
                      help="pre-open free segments in idle time (takes non-replay erases off M5 interference)")
     sim.add_argument("--separate-prefix", action="store_true",
                      help="place shared prefixes on their own write frontier per partition (hot/cold separation)")
+    sim.add_argument("--lifetime-bucket", choices=("none", "start_time", "output_len"), default="none",
+                     help="lifetime-bucketed write frontiers (HBFlex §5.4): none, start_time, or output_len")
+    sim.add_argument("--lifetime-bucket-count", type=int, default=4,
+                     help="start_time frontier ring count (default 4)")
+    sim.add_argument("--lifetime-bucket-window-s", type=float, default=10.0,
+                     help="start_time frontier window duration in seconds (default 10)")
+    sim.add_argument("--lifetime-bucket-bounds", default="64,256,1024",
+                     help="output_len comma-separated token thresholds between buckets (default 64,256,1024)")
     sim.add_argument("--block-tokens", type=int,
                      help="vllm_pool: tokens per vLLM block (default: lcm of HBF tensors' tokens per page)")
     sim.add_argument("--free-order", default="fresh",
@@ -328,7 +336,12 @@ def configure(args):
             "analytic": args.analytic, "hours": args.hours, "warmup_h": args.warmup_h, "wear": args.wear,
             "refresh": args.refresh, "refresh_idle": args.refresh_idle, "reclaim": args.reclaim,
             "victim": args.victim, "prefill": args.prefill, "pre_open": args.pre_open,
-            "separate_prefix": args.separate_prefix, "block_tokens": args.block_tokens,
+            "separate_prefix": args.separate_prefix,
+            "lifetime_bucket": args.lifetime_bucket,
+            "lifetime_bucket_count": args.lifetime_bucket_count,
+            "lifetime_bucket_window_s": args.lifetime_bucket_window_s,
+            "lifetime_bucket_bounds": tuple(_list(args.lifetime_bucket_bounds, int, "lifetime-bucket-bounds")),
+            "block_tokens": args.block_tokens,
             "free_order": args.free_order, "vllm_reuse": args.vllm_reuse,
             "low_watermark": args.low_watermark, "report_s": args.report_s, "quantum_s": args.quantum_s,
             "rd_slack": args.rd_slack, "slots": args.slots, "align": args.align, "stagger": not args.no_stagger}
@@ -473,6 +486,10 @@ def _simulation_run(directory, config):
                 reclaim=config["reclaim"], victim=config.get("victim", "greedy"),
                 prefill=config.get("prefill", "disaggregated"), pre_open=config.get("pre_open", False),
                 separate_prefix=config.get("separate_prefix", False),
+                lifetime_bucket=config.get("lifetime_bucket", "none"),
+                lifetime_bucket_count=config.get("lifetime_bucket_count", 4),
+                lifetime_bucket_window_s=config.get("lifetime_bucket_window_s", 10.0),
+                lifetime_bucket_bounds=tuple(config.get("lifetime_bucket_bounds", (64, 256, 1024))),
                 block_tokens=config.get("block_tokens"), free_order=config.get("free_order", "fresh"),
                 vllm_reuse=config.get("vllm_reuse", "fifo"),
                 low_watermark=config["low_watermark"], align=config["align"],
