@@ -339,6 +339,31 @@ class TestWeightSystemTimingAndCapacity:
         rel = abs(r_analytic.steps[0]["hbf_read_bound_ns"] - r_traced.steps[0]["hbf_read_bound_ns"]) / r_traced.steps[0]["hbf_read_bound_ns"]
         assert rel < 0.05
 
+    def test_system_cli_weights_flags(self, tmp_path):
+        import json
+        from hbf.ext.system.evaluate import main as sys_main
+        from hbf.util import write_table
+
+        m = load_model("llama-3.1-8b")
+        run_dir = tmp_path / "run"
+        run_dir.mkdir()
+        rows = [{"group": 1, "step": 0, "layer": l, "est_ns": 20000.0, "bound_ns": 16000.0,
+                 "burst_bytes": 1_000_000, "hbm_bytes": 0, "attended_tokens": 2048, "dequant_ops": 0.0}
+                for l in range(m.layers)]
+        write_table(run_dir / "analysis_layers.csv", rows)
+        (run_dir / "meta.json").write_text(json.dumps({
+            "system": {"model": "llama-3.1-8b", "gpu": "b200", "batch": 4, "stacks": 4,
+                       "analysis_batch": 1, "selection": "static", "kv_format": "bf16"},
+        }))
+        out_hbf = tmp_path / "out_hbf"
+        res_hbf = sys_main([str(run_dir), "--attach", "hbf_only", "--weights", "hbf", "--strict-hbm-fit",
+                            "--output", str(out_hbf)])
+        assert math.isfinite(res_hbf.steps[0]["tpot_hbf_est_ns"])
+        meta_out = json.loads((out_hbf / "meta.json").read_text())
+        assert meta_out["system"]["weights"] == "hbf"
+        assert meta_out["system"]["hbf_fits_hbm"] is True
+
+
 
 class TestWeightLifetimeAndRefresh:
     def _closed_workload(self, name, *, concurrency=1, input_n=1024, output_n=128):
@@ -507,6 +532,26 @@ class TestWeightLifetimeAndRefresh:
         assert sim.result["weight_segments"] >= 2
         assert sim.result["weight_refresh_events_rd"] > 0
         assert sim.result["hbm_fits"] is True
+
+    def test_lifetime_cli_weights_hbf(self, tmp_path):
+        from hbf.lifetime.cli import main as lifetime_main
+
+        out = tmp_path / "run_w"
+        lifetime_main([
+            "--model", "llama-3.1-8b",
+            "--workload", "chat",
+            "--weights", "hbf",
+            "--hours", "0.02",
+            "--warmup-h", "0",
+            "--rd-threshold", "1e5",
+            "--no-calibrate",
+            "--output", str(out),
+        ])
+        assert (out / "endurance_summary.csv").is_file()
+        report_txt = (out / "report.md").read_text(encoding="utf-8")
+        assert "权重放置 `hbf`" in report_txt
+        assert "权重放置为 `hbf`" in report_txt
+
 
 
 

@@ -114,6 +114,8 @@ def sim_report_lines(rows, config, calibrations=()):
         extras.append("预开段 `--pre-open`")
     if config.get("separate_prefix"):
         extras.append("前缀独立前沿 `--separate-prefix`")
+    if config.get("weights", "hbm") != "hbm":
+        extras.append(f"权重放置 `{config['weights']}`")
     if config["policy"] == "vllm_pool":
         extras.append(f"vLLM 重用 `{config.get('vllm_reuse', 'fifo')}`、空闲顺序 `{config.get('free_order', 'fresh')}`")
     extra_note = ("；" + "，".join(extras)) if extras else ""
@@ -207,6 +209,12 @@ def assumptions(config):
         "速率按每个 stack 计": "速率按每个 stack 计；N 个 stack 时只模拟一个 stack（并发 round(C/N) 或到达率 λ/N），GPU 计算批为 b × N。",
         "vllm_pool：": None,
     }
+    if config.get("weights", "hbm") != "hbm":
+        replace_items["权重放在 HBM。"] = (
+            f"权重放置为 `{config['weights']}`（R14）：HBF 常驻权重按固定条带均匀分布到所有 stack 与分区，"
+            "与 KV 分开写入前沿与擦除段、不混装；每个 decode 步与每次 prefill 迭代按页累加权重块读次数，"
+            "达到 X 时复用读干扰刷新逻辑搬移。"
+        )
     out = []
     for item in items:
         prefix = next((key for key in replace_items if item.startswith(key)), None)
