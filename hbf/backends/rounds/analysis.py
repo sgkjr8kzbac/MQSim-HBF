@@ -126,8 +126,10 @@ class Protocol:
       that offset; ``whole`` senses every plane of the group at that offset as soon as one command
       arrives (a megaplane), so the other pages are cache hits and a ``trigger`` host needs one
       command per offset. With independent planes both give the same rounds.
-    * ``ucie_grade`` - optional speed grade 1-3 for a link bound: a host channel moves at most
-      48, 94 or 188 GB/s of read data, so a round of tR carries at most that much.
+    * ``ucie_grade`` - optional speed grade 1-3 for a per-stack link bound: each host channel moves
+      at most 48, 94 or 188 GB/s of read data, so a round of tR carries at most that much.
+    * ``shared_link_gb_s`` - optional aggregate link bandwidth cap (GB/s) shared across all stacks
+      (e.g. HBF stacks daisy-chained behind HBM).
     """
     mocs: int | None = None
     read_burst: bool = False
@@ -135,6 +137,7 @@ class Protocol:
     host_order: str = "fcfs"
     ucie_grade: int | None = None
     group_sense: str = "arrived"
+    shared_link_gb_s: float | None = None
 
     def __post_init__(self):
         if self.mocs is not None and self.mocs not in MOCS_VALUES:
@@ -147,6 +150,10 @@ class Protocol:
             raise ValueError(f"group_sense must be one of {GROUP_SENSES}")
         if self.ucie_grade is not None and self.ucie_grade not in UCIE_GRADES:
             raise ValueError("ucie_grade must be 1, 2 or 3 (OCP section 5.1.2)")
+        if self.shared_link_gb_s is not None and (
+            type(self.shared_link_gb_s) not in (int, float) or self.shared_link_gb_s <= 0
+        ):
+            raise ValueError("shared_link_gb_s must be a positive number")
 
     def commands(self, cfg, req):
         """Read commands one page request needs in total."""
@@ -190,13 +197,17 @@ def protocol_rounds(cfg, reads, group, offsets, protocol):
     queues = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     commands = 0
     data = defaultdict(int)
+    total_data = 0
     for req in reads:
+        stack_idx, _ = cfg.stack_and_local(req.lpa)
         die, plane, offset = locate(cfg, req.lpa, offsets)
-        host = cfg.host_channel(req.lpa)
+        host = stack_idx * cfg.host_channels + cfg.host_channel(req.lpa)
         queues[host][die, plane // group][offset].append(
             protocol.commands(cfg, req) if whole else protocol.sensing_credits(cfg, req))
         commands += protocol.commands(cfg, req)
-        data[host] += protocol.read_bytes(cfg, req)
+        rb = protocol.read_bytes(cfg, req)
+        data[host] += rb
+        total_data += rb
     rounds = credit = 0
     for groups in queues.values():
         for items in groups.values():
@@ -230,6 +241,8 @@ def protocol_rounds(cfg, reads, group, offsets, protocol):
     if protocol.ucie_grade is not None and data:
         per_round = UCIE_GRADES[protocol.ucie_grade] * cfg.read_ns  # GB/s x ns = bytes
         link = -(-max(data.values()) // per_round)
+    if protocol.shared_link_gb_s is not None and total_data:
+        link = max(link, ceil(total_data / (protocol.shared_link_gb_s * cfg.read_ns)))
     return rounds, credit, commands, link
 
 
@@ -272,10 +285,12 @@ def summarize(layers, protocol=None, timing=False):
 def _group_rounds(cfg, placed, group, part=slice(None)):
     """(rounds, sensed pages, active planes) of the pages ``part`` of a layer, as ``analyze_group``."""
     np = _numpy()
-    _, per_die = plane_geometry(cfg)
+    dies, per_die = plane_geometry(cfg)
     die, plane, offset = placed.die[part], placed.plane[part], placed.offset[part]
     if not len(die):
         return 0, 0, 0
+    if cfg.stacks > 1 and placed.stack is not None:
+        die = placed.stack[part] * dies + die
     if group == 1:
         counts = np.bincount(die * per_die + plane)
         return int(counts.max()), len(die), int(np.count_nonzero(counts))
@@ -303,10 +318,14 @@ def _protocol_part(cfg, pages, placed, group, protocol, part):
         data = burst
     credits = np.ones_like(commands) if protocol.host_order == "trigger" else commands
     host = placed.host[part]
+    if cfg.stacks > 1 and placed.stack is not None:
+        host = placed.stack[part] * cfg.host_channels + host
     link = 0
     if protocol.ucie_grade is not None and len(host):
         per_round = UCIE_GRADES[protocol.ucie_grade] * cfg.read_ns
         link = -(-int(np.bincount(host, data).max()) // per_round)
+    if protocol.shared_link_gb_s is not None and len(data):
+        link = max(link, ceil(int(data.sum()) / (protocol.shared_link_gb_s * cfg.read_ns)))
     total = int(commands.sum())
     order = np.argsort(host, kind="stable")
     hosts, starts = np.unique(host[order], return_index=True)
@@ -317,8 +336,11 @@ def _protocol_part(cfg, pages, placed, group, protocol, part):
                  for lpa, u, b, r in zip(pages.lpa[part], useful, burst, runs)]
         rounds, credit, _, _ = protocol_rounds(cfg, reads, group, None, protocol)
         return rounds, credit, total, link
-    _, per_die = plane_geometry(cfg)
-    bank = placed.die[part] * per_die + placed.plane[part]
+    dies, per_die = plane_geometry(cfg)
+    die = placed.die[part]
+    if cfg.stacks > 1 and placed.stack is not None:
+        die = placed.stack[part] * dies + die
+    bank = die * per_die + placed.plane[part]
     sizes = np.diff(np.append(starts, len(order)))
     rounds = credit = 0
     for start, size, cost in zip(starts.tolist(), sizes.tolist(), low.tolist()):
@@ -347,7 +369,7 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
         check_host_channels(cfg)
         check_protocol(cfg, protocol)
     dies, per_die = plane_geometry(cfg)
-    total_planes = dies * per_die
+    total_planes = dies * per_die * cfg.stacks
     limit = cfg.batch_pages
     rows = {group: [] for group in groups}
     block_reads, reads, current = {}, None, None
@@ -359,11 +381,16 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
             if layer.step != current:  # pages arrive in step order: keep only each step's maximum
                 if reads is not None:
                     block_reads[current] = int(reads.max())
-                current, reads = layer.step, np.zeros(cfg.units * cfg.blocks_per_plane, dtype=np.int64)
+                current, reads = layer.step, np.zeros(cfg.total_units * cfg.blocks_per_plane, dtype=np.int64)
             reads += np.bincount(block_ids(cfg, placed), minlength=len(reads))
         count = len(layer)
         parts = [slice(start, start + limit) for start in range(0, count, limit)]
-        channel_max = int(np.bincount(placed.channel).max()) if count else 0
+        if count:
+            ch_idx = (placed.stack * cfg.channels + placed.channel
+                      if cfg.stacks > 1 and placed.stack is not None else placed.channel)
+            channel_max = int(np.bincount(ch_idx).max())
+        else:
+            channel_max = 0
         useful, bursts = int(layer.useful.sum()), int(layer.burst.sum())
         for group in groups:
             rounds, senses, active = _group_rounds(cfg, placed, group)
@@ -413,10 +440,16 @@ def _timing_columns(cfg, layer, placed, group, protocol, parts, row, channel_max
         effective = max(sensed, link)
         if effective > rounds:
             bottleneck = "link" if link >= sensed else "credit"
-        if protocol.ucie_grade is not None and len(layer):
+        if (protocol.ucie_grade is not None or protocol.shared_link_gb_s is not None) and len(layer):
             data = (np.full(len(layer), cfg.page_bytes, dtype=np.int64) if protocol.read_unit == "page"
                     else layer.burst)
-            link_ns = -(-int(np.bincount(placed.host, data).max()) // UCIE_GRADES[protocol.ucie_grade])
+            if protocol.ucie_grade is not None:
+                host_idx = (placed.stack * cfg.host_channels + placed.host
+                            if cfg.stacks > 1 and placed.stack is not None else placed.host)
+                link_ns = -(-int(np.bincount(host_idx, data).max()) // UCIE_GRADES[protocol.ucie_grade])
+            if protocol.shared_link_gb_s is not None:
+                shared_ns = ceil(int(data.sum()) / protocol.shared_link_gb_s)
+                link_ns = max(link_ns, shared_ns)
     channel_ns = channel_max * cfg.transfer_ns
     if channel_ns > effective * cfg.read_ns:
         bottleneck = "channel"

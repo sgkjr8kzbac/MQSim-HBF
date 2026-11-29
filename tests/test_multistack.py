@@ -270,3 +270,54 @@ def test_lifetime_sim_multistack_per_request_vs_striped():
     # Under per_request with unbalanced arrival onto a subset of stacks, write interference affects < 100% when idle stacks exist.
     assert sim_hash.result["m5_affected_when_writing"] <= 1.0
 
+
+def test_rounds_timing_slowest_stack_and_link_caps():
+    """R11.3: rounds backend times each stack independently, takes slowest stack, and enforces UCIe + shared link caps."""
+    from hbf.backends.rounds.analysis import Protocol, analyze_trace
+    from hbf.frontend.addrtrace import iter_trace
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, generate_batch
+    from hbf.frontend.kv.tensors import Shape
+
+    cfg4 = load("ocp", stacks=4, stack_interleave="page", blocks_per_plane=16)
+    cfg1 = load("ocp", stacks=1, blocks_per_plane=16)
+    shape = Shape(2, 8, 128, 8192)
+
+    # 1. Balanced striped across 4 stacks: 4x fewer rounds than 1 stack holding the same batch.
+    reqs_bal = tuple(BatchRequest(8192, 0) for _ in range(4))
+    lay4 = PageTableLayout(cfg4, shape, BatchSpec(reqs_bal, allocation="packed", stack_policy="striped"))
+    _, ch4 = iter_trace(cfg4, lay4, generate_batch(cfg4, lay4, "dense"), expected_steps=(0,))
+    l4, s4 = analyze_trace(cfg4, ch4, (1,), timing=True)
+
+    lay1 = PageTableLayout(cfg1, shape, BatchSpec(reqs_bal, allocation="packed"))
+    _, ch1 = iter_trace(cfg1, lay1, generate_batch(cfg1, lay1, "dense"), expected_steps=(0,))
+    l1, s1 = analyze_trace(cfg1, ch1, (1,), timing=True)
+
+    assert l4[0]["planes"] == 4 * 1024
+    assert l4[0]["pages"] == l1[0]["pages"]
+    assert abs(l4[0]["rounds"] * 4 - l1[0]["rounds"]) <= 4
+    assert s4[0]["est_ns"] < s1[0]["est_ns"] * 0.35
+
+    # 2. Unbalanced per_request: 1 heavy request (8192) on stack 0 + 3 light requests (1024) on stacks 1..3.
+    reqs_unbal = (BatchRequest(8192, 0), BatchRequest(1024, 0), BatchRequest(1024, 0), BatchRequest(1024, 0))
+    lay_u = PageTableLayout(cfg4, shape, BatchSpec(reqs_unbal, allocation="packed", stack_policy="per_request"))
+    _, ch_u = iter_trace(cfg4, lay_u, generate_batch(cfg4, lay_u, "dense"), expected_steps=(0,))
+    lu, su = analyze_trace(cfg4, ch_u, (1,), timing=True)
+
+    # Compare against a single stack holding ONLY the 1 heavy request: slowest stack must match!
+    lay_heavy = PageTableLayout(cfg1, shape, BatchSpec((BatchRequest(8192, 0),), allocation="packed"))
+    _, ch_h = iter_trace(cfg1, lay_heavy, generate_batch(cfg1, lay_heavy, "dense"), expected_steps=(0,))
+    lh, sh = analyze_trace(cfg1, ch_h, (1,), timing=True)
+    assert lu[0]["rounds"] == lh[0]["rounds"]
+    assert su[0]["est_ns"] == sh[0]["est_ns"]
+
+    # 3. Shared link cap (e.g. daisy-chain 256 GB/s across 4 stacks) bounds aggregate throughput.
+    proto_shared = Protocol(ucie_grade=2, shared_link_gb_s=256.0)
+    _, ch4_p = iter_trace(cfg4, lay4, generate_batch(cfg4, lay4, "dense"), expected_steps=(0,), protocol=proto_shared)
+    lp, sp = analyze_trace(cfg4, ch4_p, (1,), protocol=proto_shared, timing=True)
+    total_layer_bytes = lp[0]["pages"] * cfg4.page_bytes
+    assert lp[0]["bottleneck"] == "link"
+    assert lp[0]["bound_ns"] >= total_layer_bytes / 256.0
+    assert lp[0]["est_ns"] >= lp[0]["bound_ns"]
+    assert sp[0]["est_ns"] > s4[0]["est_ns"] * 2.0
+
+

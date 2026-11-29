@@ -62,11 +62,9 @@ def round_pages(cfg, placed, group, part=slice(None)):
     return pages
 
 
-def estimate_ns(cfg, placed, group, part=slice(None)):
-    """``est_ns`` of the pages ``part`` (see the module docstring), or None for chip-as-plane."""
-    if cfg.dies == cfg.planes == 1:
-        return None
-    pages = round_pages(cfg, placed, group, part)
+def _estimate_single_stack_ns(cfg, placed, group, mask):
+    """``est_ns`` on a single stack's subset ``mask`` of placed pages."""
+    pages = round_pages(cfg, placed, group, mask)
     if not pages.shape[1]:
         return 0
     per_channel = cfg.chips * cfg.dies
@@ -92,3 +90,28 @@ def estimate_ns(cfg, placed, group, part=slice(None)):
             span = int((t + x * n).sum())
         worst = max(worst, span)
     return (cfg.coalesce_ns or 0) + worst + cfg.host_ns
+
+
+def estimate_ns(cfg, placed, group, part=slice(None)):
+    """``est_ns`` of the pages ``part`` (see the module docstring), or None for chip-as-plane.
+
+    With ``cfg.stacks > 1`` each stack is timed independently and the slowest stack sets the latency.
+    """
+    if cfg.dies == cfg.planes == 1:
+        return None
+    if cfg.stacks == 1 or placed.stack is None:
+        return _estimate_single_stack_ns(cfg, placed, group, part)
+    stacks = placed.stack[part]
+    if not len(stacks):
+        return 0
+    # Materialise integer indices of ``part`` so each stack slices cleanly.
+    if isinstance(part, slice):
+        start, stop, step = part.indices(len(placed.die))
+        base_idx = np.arange(start, stop, step, dtype=np.int64)
+    else:
+        base_idx = np.asarray(part)
+    worst = 0
+    for st in np.unique(stacks).tolist():
+        sel = base_idx[stacks == st]
+        worst = max(worst, _estimate_single_stack_ns(cfg, placed, group, sel))
+    return worst
