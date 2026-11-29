@@ -166,3 +166,107 @@ def test_hbfsim_multistack_coords_match_device_address():
     lpas_blk = np.array([0, 1, 2, 3, b1_base, b1_base + 1, b1_base + 2, b1_base + 3], dtype=np.int64)
     placed = place(cfg, lpas_blk)
     assert len(set(block_ids(cfg, placed).tolist())) == 8
+
+
+def test_frontend_placement_striped_vs_per_request():
+    """R11.2: frontend BatchSpec supports striped and per_request (least_loaded & hash) across N stacks."""
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, check_write_order
+    from hbf.frontend.kv.tensors import Shape
+
+    cfg = load("ocp", stacks=4, stack_interleave="page", blocks_per_plane=16)
+    shape = Shape(2, 4, 128, 2048)
+
+    # 1. Striped: every request spans all 4 stacks (~1/4 pages on each stack).
+    reqs = tuple(BatchRequest(2048, 0) for _ in range(4))
+    spec_s = BatchSpec(reqs, allocation="packed", stack_policy="striped")
+    lay_s = PageTableLayout(cfg, shape, spec_s)
+    assert check_write_order(cfg, lay_s.snapshot)["legal"]
+    for r in range(4):
+        lpas = lay_s.snapshot.table[r]
+        lpas = lpas[lpas >= 0]
+        st, _ = split_stacks(cfg, lpas)
+        counts = np.bincount(st, minlength=4)
+        assert counts.min() > 0 and counts.max() / counts.mean() < 1.05
+
+    # 2. per_request (least_loaded): each request lives on exactly 1 stack, spread across all 4 stacks.
+    spec_ll = BatchSpec(reqs, allocation="packed", stack_policy="per_request", stack_assign="least_loaded")
+    lay_ll = PageTableLayout(cfg, shape, spec_ll)
+    assert check_write_order(cfg, lay_ll.snapshot)["legal"]
+    assigned_ll = []
+    for r in range(4):
+        lpas = lay_ll.snapshot.table[r]
+        lpas = lpas[lpas >= 0]
+        st, _ = split_stacks(cfg, lpas)
+        unique = set(st.tolist())
+        assert len(unique) == 1
+        assigned_ll.append(next(iter(unique)))
+    assert set(assigned_ll) == {0, 1, 2, 3}
+
+    # 3. per_request (hash): requests sharing a conversation key land on the exact same stack.
+    reqs_h = (
+        BatchRequest(2048, 0, key="conv-alpha"),
+        BatchRequest(2048, 0, key="conv-beta"),
+        BatchRequest(2048, 0, key="conv-alpha"),
+        BatchRequest(2048, 0, key="conv-gamma"),
+    )
+    spec_h = BatchSpec(reqs_h, allocation="packed", stack_policy="per_request", stack_assign="hash")
+    lay_h = PageTableLayout(cfg, shape, spec_h)
+    assert check_write_order(cfg, lay_h.snapshot)["legal"]
+    stacks_h = []
+    for r in range(4):
+        lpas = lay_h.snapshot.table[r]
+        lpas = lpas[lpas >= 0]
+        st, _ = split_stacks(cfg, lpas)
+        assert len(set(st.tolist())) == 1
+        stacks_h.append(int(st[0]))
+    assert stacks_h[0] == stacks_h[2]
+
+
+def test_lifetime_sim_multistack_per_request_vs_striped():
+    """R11.2: lifetime Simulator divides erase segments per stack and models 1/N striped frontiers vs per_request."""
+    from hbf.frontend.trace.requests import Workload, scripted
+    from hbf.lifetime.clock import ConstantClock
+    from hbf.lifetime.geometry import Device, geometry_for
+    from hbf.lifetime.sim import SimOptions, simulate
+    from hbf.models import load_model
+
+    model = load_model("llama-3.1-8b")
+    geo, _ = geometry_for(model, "bf16")
+    dev = Device(topology="ocp", capacity_gib=64.0)
+    clock = ConstantClock(20e6, layers=model.layers)
+
+    # N=1 with stack_policy=None vs per_request vs striped must be identical on core wear metrics.
+    w1 = Workload(input="fixed:4096", output="fixed:32", concurrency=4, arrival="closed")
+    r_none = simulate(geo, clock, w1, dev, SimOptions(hours=0.02, warmup_h=0.0, stacks=1, stack_policy=None))
+    r_pr1 = simulate(geo, clock, w1, dev, SimOptions(hours=0.02, warmup_h=0.0, stacks=1, stack_policy="per_request"))
+    r_st1 = simulate(geo, clock, w1, dev, SimOptions(hours=0.02, warmup_h=0.0, stacks=1, stack_policy="striped"))
+    for key in ("avg_pec_per_day", "kv_write_gb_s", "completed", "mean_tpot_ms"):
+        assert r_pr1.result[key] == pytest.approx(r_none.result[key], rel=1e-9)
+        assert r_st1.result[key] == pytest.approx(r_none.result[key], rel=1e-9)
+
+    # N=4 striped: every stack frontier receives 1/4 of every request -> identical PEC & imbalance=1.0.
+    w4 = Workload(input="fixed:4096", output="fixed:64", concurrency=8, arrival="closed")
+    sim_st = simulate(geo, clock, w4, dev, SimOptions(hours=0.02, warmup_h=0.0, stacks=4, stack_policy="striped"))
+    assert sim_st.S == 4 * (dev.capacity_pages // dev.segment_pages)
+    assert sim_st.result["stack_imbalance_mean"] == pytest.approx(1.0, rel=1e-9)
+    assert sim_st.result["stack_pec_max_over_min"] == pytest.approx(1.0, rel=1e-9)
+    assert sim_st.result["m5_affected_when_writing"] == pytest.approx(1.0, rel=1e-9)
+    # Every stack received equal program pages (within float tolerance).
+    assert np.allclose(sim_st.stack_programs, sim_st.stack_programs[0], rtol=1e-6)
+
+    # N=4 per_request (hash): same prefix conversations hash to same stack and share prefix entry.
+    ws = scripted([
+        {"arrival": 0.0, "input": 1024, "output": 32, "prefix": 7, "prefix_tokens": 2048},
+        {"arrival": 0.01, "input": 1024, "output": 32, "prefix": 7, "prefix_tokens": 2048},
+        {"arrival": 0.02, "input": 1024, "output": 32, "prefix": 99, "prefix_tokens": 2048},
+        {"arrival": 0.03, "input": 1024, "output": 32, "prefix": 123, "prefix_tokens": 2048},
+    ], prefix_groups=128, prefix_tokens=2048, retain_s=60.0)
+    sim_hash = simulate(geo, clock, ws, dev, SimOptions(
+        hours=0.01, warmup_h=0.0, stacks=4, stack_policy="per_request", stack_assign="hash", m5="gaps",
+    ))
+    assert sim_hash.result["completed"] == 4
+    # Only one prefix entry was written for prefix 7 (reused on its hashed stack).
+    assert len(sim_hash.prefix_entry) == 3
+    # Under per_request with unbalanced arrival onto a subset of stacks, write interference affects < 100% when idle stacks exist.
+    assert sim_hash.result["m5_affected_when_writing"] <= 1.0
+

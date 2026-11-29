@@ -43,12 +43,13 @@ stays in HBM (staging) and is written when it fills, like every generated page, 
 request's write stream. Snapshot reads cover each request's live full pages; the staged tail (under
 one page per head and tensor) is left out.
 """
+import hashlib
 from dataclasses import dataclass, field, replace
 from random import Random
 
 import numpy as np
 
-from ...device.address import block_and_page, place
+from ...device.address import block_and_page, join_stacks, place
 from ..trace.synthetic import share
 from ..trace.tokens import Access
 from .layouts import LAYOUTS, Layout
@@ -60,6 +61,8 @@ FLUSH_ORDERS = ("layer", "rotate")
 ALIGNS = ("stagger", "row")
 FRONTIERS = ("single", "class")
 PREFIX_READS = ("coalesced", "per_request")
+STACK_POLICIES = ("striped", "per_request")
+STACK_ASSIGNMENTS = ("least_loaded", "hash")
 OCP_BANKS_PER_DIE = 16
 OCP_DIES_PER_HOST = 4
 
@@ -68,6 +71,7 @@ OCP_DIES_PER_HOST = 4
 class BatchRequest:
     prompt: int
     generated: int = 0
+    key: int | str | None = None
 
     @property
     def context(self):
@@ -76,7 +80,7 @@ class BatchRequest:
 
 @dataclass(frozen=True)
 class BatchSpec:
-    """B requests of one stack and how they are placed (see the module docstring)."""
+    """B requests across 1 or N stacks and how they are placed (see the module docstring)."""
     requests: tuple
     allocation: str = "packed"
     partition: str = "none"
@@ -90,6 +94,8 @@ class BatchSpec:
     prefix_groups: int = 1
     prefix_reads: str = "coalesced"
     kv_spec: object | None = None
+    stack_policy: str = "striped"
+    stack_assign: str = "least_loaded"
 
     def __post_init__(self):
         if not self.requests or any(type(r.prompt) is not int or r.prompt <= 0 or type(r.generated) is not int
@@ -116,6 +122,10 @@ class BatchSpec:
             raise ValueError("prefix_groups must be a positive integer")
         if self.prefix_reads not in PREFIX_READS:
             raise ValueError(f"prefix_reads must be one of {PREFIX_READS}")
+        if self.stack_policy not in STACK_POLICIES:
+            raise ValueError(f"stack_policy must be one of {STACK_POLICIES}")
+        if self.stack_assign not in STACK_ASSIGNMENTS:
+            raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")
 
         if self.frontiers != "single" or self.prefix_tokens > 0 or self.kv_spec is not None:
             from ...registry import REGISTRY
@@ -127,29 +137,65 @@ class BatchSpec:
         return (self.allocation == "layer_major" and len({r.context for r in self.requests}) == 1
                 and all(r.generated == 0 for r in self.requests)
                 and self.frontiers == "single" and self.prefix_tokens == 0
-                and self.kv_spec is None)
+                and self.kv_spec is None and self.stack_policy == "striped")
 
 
-def partition_geometry(cfg, partition):
+def _hash_stack(key, stacks):
+    """Deterministic stack index in ``[0, stacks)`` from a request/conversation key."""
+    if isinstance(key, int):
+        raw = str(key).encode("utf-8")
+    else:
+        raw = str(key).encode("utf-8")
+    digest = hashlib.blake2b(raw, digest_size=8).digest()
+    return int.from_bytes(digest, "little") % stacks
+
+
+def partition_geometry(cfg, partition, stack_policy="striped"):
     """(partitions, banks per partition, map from partition-local unit k and partition p to LPA row
     offset): the address space of one partition is LPAs ``lpa(p, k)`` for k = 0, 1, ...; a row of
-    the partition is its banks once each."""
+    the partition is its banks once each.
+
+    With ``cfg.stacks > 1``:
+    * ``stack_policy == 'striped'`` (and ``partition == 'none'``): one global partition spanning
+      all ``cfg.total_units`` banks, striping across stacks per ``cfg.stack_interleave`` (or
+      round-robin across stacks when ``stack_interleave == 'request'``).
+    * ``stack_policy == 'per_request'`` (or partitioned multi-stack): ``cfg.stacks * intra_parts``
+      partitions, where partition ``p = stack * intra_parts + local_p`` maps strictly onto
+      ``stack`` via ``join_stacks``.
+    """
     units = cfg.units
     if partition == "none":
-        return 1, units, lambda p, k: k
-    if cfg.address_map != "ocp":
-        raise ValueError("Channel and die partitions follow the OCP address map (--topology ocp)")
-    hosts = cfg.host_channels
-    if partition == "channel":
-        return hosts, units // hosts, lambda p, k: hosts * k + p
-    banks = cfg.banks_per_die
-    dph = cfg.dies_per_host_channel
+        intra_parts, intra_banks, local_to_lpa = 1, units, (lambda p, k: k)
+    else:
+        if cfg.address_map != "ocp":
+            raise ValueError("Channel and die partitions follow the OCP address map (--topology ocp)")
+        hosts = cfg.host_channels
+        if partition == "channel":
+            intra_parts, intra_banks = hosts, units // hosts
+            local_to_lpa = lambda p, k: hosts * k + p
+        else:
+            banks = cfg.banks_per_die
+            dph = cfg.dies_per_host_channel
 
-    def die_lpa(p, k):  # p = host channel * dph + die; k counts the die's banks row by row
-        host, die = divmod(p, dph)
-        local = (k // banks) * banks * dph + die * banks + k % banks
-        return hosts * local + host
-    return hosts * dph, banks, die_lpa
+            def die_lpa(p, k):  # p = host channel * dph + die; k counts the die's banks row by row
+                host, die = divmod(p, dph)
+                local = (k // banks) * banks * dph + die * banks + k % banks
+                return hosts * local + host
+            intra_parts, intra_banks, local_to_lpa = hosts * dph, banks, die_lpa
+
+    if cfg.stacks == 1:
+        return intra_parts, intra_banks, local_to_lpa
+
+    if stack_policy == "striped" and partition == "none":
+        if cfg.stack_interleave in ("page", "row"):
+            return 1, cfg.total_units, (lambda p, k: k)
+        return 1, cfg.total_units, (lambda p, k: join_stacks(cfg, k % cfg.stacks, k // cfg.stacks))
+
+    def stacked_lpa(p, k):
+        stack, lp = divmod(p, intra_parts)
+        return join_stacks(cfg, stack, local_to_lpa(lp, k))
+
+    return cfg.stacks * intra_parts, intra_banks, stacked_lpa
 
 
 def _clamp_window(window, context):
@@ -267,17 +313,24 @@ def _compile_tensors(shape, tensors, kv_spec):
 
 
 def segment_ids(cfg, partition, lpas):
-    """Segment index of each LPA for ``partition`` (superblock, channel block or die block)."""
+    """Segment index of each LPA for ``partition`` (superblock, channel block or die block), per stack."""
     lpas = np.asarray(lpas, dtype=np.int64)
     if not len(lpas):
         return np.zeros(0, dtype=np.int64)
     placed = place(cfg, lpas)
     blk = placed.offset // cfg.pages_per_block
     if partition == "none":
-        return blk.astype(np.int64)
-    if partition == "channel":
-        return (blk * cfg.host_channels + placed.host).astype(np.int64)
-    return (blk * cfg.hbf_dies + placed.die).astype(np.int64)
+        local_seg = blk.astype(np.int64)
+        stride = 1
+    elif partition == "channel":
+        local_seg = (blk * cfg.host_channels + placed.host).astype(np.int64)
+        stride = cfg.host_channels
+    else:
+        local_seg = (blk * cfg.hbf_dies + placed.die).astype(np.int64)
+        stride = cfg.hbf_dies
+    if cfg.stacks == 1 or placed.stack is None:
+        return local_seg
+    return (placed.stack * (cfg.blocks_per_plane * stride) + local_seg).astype(np.int64)
 
 
 def stranded_stats(cfg, live_lpas, dead_lpas, partition="none"):
@@ -621,9 +674,8 @@ def place_batch(cfg, shape, spec, tensors, tokens_per_page, *, meta=None):
             final_ranges[r, t] = fr
             live_counts[r, t] = fr[1] - fr[0]
     longest_blocks = max((hi for _, hi in final_ranges.values()), default=0)
-    if cfg.capacity_sectors // cfg.spp >= 2**31:
-        raise ValueError("The page table stores LPAs as int32")
-    table = np.full((count, shape.layers, shape.kv_heads, len(tensors), longest_blocks), -1, dtype=np.int32)
+    table_dtype = np.int64 if cfg.total_capacity_pages >= 2**31 or cfg.stacks > 1 else np.int32
+    table = np.full((count, shape.layers, shape.kv_heads, len(tensors), longest_blocks), -1, dtype=table_dtype)
     prefix_blocks = np.zeros((count, len(tensors)), dtype=np.int64)
     prefix_ranks = np.zeros(count, dtype=np.int64)
     group_seen = {}
@@ -874,7 +926,12 @@ class Segments(Placer):
     """dedicated and packed allocations in the address space of a partition (see the module docstring)."""
 
     def run(self, timeline):
-        self.parts, self.banks, self.to_lpa = partition_geometry(self.cfg, self.spec.partition)
+        self.parts, self.banks, self.to_lpa = partition_geometry(
+            self.cfg, self.spec.partition, stack_policy=self.spec.stack_policy
+        )
+        self.intra_parts = self.parts // self.cfg.stacks if (
+            self.cfg.stacks > 1 and (self.spec.stack_policy == "per_request" or self.spec.partition != "none")
+        ) else self.parts
         self.intra_cfg = self.cfg if self.banks == self.cfg.units else _PartitionCfg(self.cfg, self.banks)
         self.segment = self.banks * self.cfg.pages_per_block
         self.load = [0] * self.parts
@@ -882,6 +939,22 @@ class Segments(Placer):
         self.next_segment = [0] * self.parts
         self.prefix_admitted = {}
         super().run(timeline)
+
+    def _choose_partition(self, r):
+        """Select partition ``p`` for request ``r`` (least-loaded or hash-assigned stack)."""
+        if self.cfg.stacks > 1 and self.spec.stack_policy == "per_request" and self.spec.stack_assign == "hash":
+            req = self.spec.requests[r]
+            if req.key is not None:
+                key = req.key
+            elif self.spec.prefix_tokens > 0:
+                key = r % self.spec.prefix_groups
+            else:
+                key = r
+            st = _hash_stack(key, self.cfg.stacks)
+            lo = st * self.intra_parts
+            hi = lo + self.intra_parts
+            return min(range(lo, hi), key=lambda q: (self.load[q], q))
+        return min(range(self.parts), key=lambda q: (self.load[q], q))
 
     def _class_of(self, t):
         if self.spec.frontiers == "single":
@@ -990,7 +1063,7 @@ class Segments(Placer):
         if not active:
             self.prefix_table[g] = {}
             return
-        p = min(range(self.parts), key=lambda q: (self.load[q], q))
+        p = self._choose_partition(r)
         idx = self.prefix_admitted.get(p, 0)
         self.prefix_admitted[p] = idx + 1
         share_g = -(-self.spec.prefix_groups // self.parts)
@@ -1000,7 +1073,8 @@ class Segments(Placer):
         starts = {t: 0 for t in active}
         ends = {t: counts[t] for t in active}
         layer, head, t, block, mapped = self._place_span(key, p, active, starts, ends, offset, r)
-        pref = {tv: np.full((self.shape.layers, self.shape.kv_heads, counts[tv]), -1, dtype=np.int32) for tv in active}
+        pref_dtype = self.snapshot.table.dtype
+        pref = {tv: np.full((self.shape.layers, self.shape.kv_heads, counts[tv]), -1, dtype=pref_dtype) for tv in active}
         for tv in active:
             mask = t == tv
             pref[tv][layer[mask], head[mask], block[mask]] = mapped[mask]
@@ -1012,7 +1086,7 @@ class Segments(Placer):
             g = r % self.spec.prefix_groups
             self._write_prefix(r, g)
             self._alias_prefix_to_request(r, g)
-        p = min(range(self.parts), key=lambda q: (self.load[q], q))
+        p = self._choose_partition(r)
         self.owner[r] = p
         starts = {t: max(self.prompt_ranges[r, t][0], int(self.snapshot.prefix_blocks[r, t]))
                   for t in range(len(self.tensors))}

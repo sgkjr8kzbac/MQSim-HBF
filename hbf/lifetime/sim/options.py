@@ -8,6 +8,8 @@ SIM_POLICIES = ("packed", "dedicated", "hbm_decode", "layer_major", "vllm_pool")
 WEAR = ("none", "dynamic", "ideal", "remap")
 REFRESH = ("auto", "relocate", "replay")
 VICTIMS = ("greedy", "cost_benefit")
+STACK_POLICIES = (None, "per_request", "striped")
+STACK_ASSIGNMENTS = ("least_loaded", "hash")
 CAUSE = {cause: index for index, cause in enumerate(CAUSES)}
 EPS = 1e-6
 OPEN, FULL = 1, 2  # segment states (0: never written)
@@ -46,7 +48,9 @@ class SimOptions:
     align: str = "row"  # packed: a new entry starts on a row
     slots: int | None = None  # running requests at most (layer_major: slots per wave)
     stagger: bool = True
-    stacks: int = 1  # for the summary only (the workload is already one stack's share)
+    stacks: int = 1  # single-stack share count (stack_policy=None) or explicit N stacks simulated together
+    stack_policy: str | None = None  # None (single-stack share) | per_request | striped
+    stack_assign: str = "least_loaded"  # per_request: least_loaded | hash
     m5: str = "gaps"
     t_prog: float = 100000.0
     t_bers: float = 1000000.0
@@ -97,3 +101,9 @@ class SimOptions:
                 raise ValueError(f"Invalid free_order {self.free_order!r}: use fresh or shuffled:<int>") from None
         if self.vllm_reuse not in ("fifo", "lifo"):
             raise ValueError("vllm_reuse must be fifo or lifo")
+        if type(self.stacks) is not int or self.stacks < 1:
+            raise ValueError("stacks must be a positive integer")
+        if self.stack_policy not in STACK_POLICIES:
+            raise ValueError(f"stack_policy must be one of {STACK_POLICIES}")
+        if self.stack_assign not in STACK_ASSIGNMENTS:
+            raise ValueError(f"stack_assign must be one of {STACK_ASSIGNMENTS}")

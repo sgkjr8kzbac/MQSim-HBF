@@ -36,7 +36,8 @@ class StepClock(ABC):
         """Return a JSON-serialisable summary of clock parameters."""
 
     @abstractmethod
-    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None):
+    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
+             *, req_stacks=None, stack_policy=None):
         """Return ``StepTime`` of one decode step, or ``None`` when ``contexts`` is empty."""
 
 
@@ -97,7 +98,8 @@ class ReadTimeClock(StepClock):
             rounds = math.ceil(self.balance * pages / self.banks - 1e-9)
         return (rounds,) * self.layers, pages
 
-    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None):
+    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
+             *, req_stacks=None, stack_policy=None):
         """StepTime of one decode step, or None when nothing runs."""
         ctx = np.asarray(contexts, dtype=np.int64)
         b = len(ctx)
@@ -136,7 +138,8 @@ class ConstantClock(StepClock):
     def describe(self):
         return {"constant_tpot_ns": self.tpot_ns}
 
-    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None):
+    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
+             *, req_stacks=None, stack_policy=None):
         if not len(contexts):
             return None
         gap = self.tpot_ns * self.idle_share / self.layers

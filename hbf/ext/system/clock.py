@@ -34,7 +34,8 @@ class Clock(StepClock):
                 "ratios": self.ratios, "read_ns": self.read_ns, "banks": self.banks, "stacks": self.stacks,
                 "selection": self.selection, "kv_format": self.kv_format, "overlap": self.options.overlap}
 
-    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None):
+    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
+             *, req_stacks=None, stack_policy=None):
         """StepTime of one decode step, or None when nothing runs."""
         ctx = np.asarray(contexts, dtype=np.int64)
         b = len(ctx)

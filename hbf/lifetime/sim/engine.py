@@ -51,8 +51,12 @@ class Simulator(_StorageMixin, _OpsMixin):
             self.refresh = o.refresh
         self.writes_decode = o.policy in ("packed", "dedicated", "vllm_pool")
         self.hbm_out = o.policy in ("hbm_decode", "layer_major")
-        self.parts, self.row, self.P = d.parts, d.segment_banks, d.segment_pages
-        self.S = S = d.capacity_pages // self.P
+        self.multi_stack = o.stack_policy is not None and o.stacks > 1
+        self.n_stacks = o.stacks if o.stack_policy is not None else 1
+        self.striped_stacks = self.multi_stack and o.stack_policy == "striped"
+        self.intra_parts = d.parts
+        self.parts, self.row, self.P = self.n_stacks * d.parts, d.segment_banks, d.segment_pages
+        self.S = S = self.n_stacks * (d.capacity_pages // self.P)
         if S < 2 * self.parts:
             raise ValueError(f"The device holds {S} segments of {self.P} pages: need at least 2 per partition")
         self.read_mult = float(getattr(self.geo, "read_multiplier", 1.0))
@@ -65,6 +69,8 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.owner = np.full(S, -1, dtype=np.int64)
         self.busy = np.zeros(S, dtype=bool)
         self.part_of = np.arange(S) % self.parts
+        self.stack_of_part = np.arange(self.parts, dtype=np.int64) // self.intra_parts
+        self.stack_of = self.part_of // self.intra_parts
         self.erases = np.zeros((S, len(CAUSES)), dtype=np.int64)
         self.is_free = np.ones(S, dtype=bool)
         self.heaps = [[self._key(s) for s in range(p, S, self.parts)] for p in range(self.parts)]
@@ -79,7 +85,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.e_cap = 0
         self.free_entries = []
         self._grow_entries(256)
-        self.e_rows, self.e_owned, self.e_key, self.e_ids = {}, {}, {}, {}
+        self.e_rows, self.e_owned, self.e_key, self.e_ids, self.e_dsegs = {}, {}, {}, {}, {}
         self.prefix_entry, self.session_entry = {}, {}
         self.protected = set()
         # occupancy rows
@@ -138,8 +144,11 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.seg_erases = np.zeros(len(CAUSES), dtype=np.int64)
         self.block_erases = 0
         self.m5_erases = 0
+        self.stack_programs = np.zeros(self.n_stacks)
+        self.stack_erases = np.zeros(self.n_stacks, dtype=np.int64)
         self.acc = dict.fromkeys(("steps", "tokens", "batch_s", "ctx_s", "decode_s", "tpot_s", "m5_s",
-                                  "m5_die_s", "m5_bank_s", "stranded_s", "prefill_s"), 0.0)
+                                  "m5_die_s", "m5_bank_s", "m5_affected_s", "m5_active_s",
+                                  "stranded_s", "prefill_s"), 0.0)
         self.n = dict.fromkeys(("completed", "admitted", "refresh_rd", "refresh_ret", "compaction", "evicted_pages",
                                 "recompute_tokens", "stalls", "reclaims", "waves", "quanta", "dead_pages"), 0.0)
         self.prefill_dt = 0.0
@@ -148,12 +157,18 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.drops = 0  # bumps whenever live data dies or moves (retry point of a stalled admission)
         self.blocked = None
         self.m5_extra = self.m5_extra_die = self.m5_extra_bank = 0.0
+        self.m5_affected_frac = 0.0
+        self.m5_any_write = False
         self.max_step_extra = self.max_step_extra_die = self.max_step_extra_bank = self.staging_peak = 0.0
         self.m5_mark = (0.0, 0)
+        self.stack_m5_mark = (np.zeros(self.n_stacks), np.zeros(self.n_stacks, dtype=np.int64))
+        self.tpot_samples = []
+        self.imb_samples = []
         self.free_min = int(self.free_count.sum())
         self.warm = None
         self.timeseries = []
-        self.low_wm = o.low_watermark or min(2 + math.ceil(self._max_request_pages() / self.P - 1e-9),
+        max_req_p = self._max_request_pages() / (self.n_stacks if self.striped_stacks else 1)
+        self.low_wm = o.low_watermark or min(2 + math.ceil(max_req_p / self.P - 1e-9),
                                              max(1, S // self.parts // 2))
         self.wall_s = 0.0
 
@@ -171,11 +186,36 @@ class Simulator(_StorageMixin, _OpsMixin):
         idle = self.e_state == IDLE
         return float(self.e_ttl[idle].min()) if idle.any() else math.inf
 
+    def _stack_imbalance(self, on):
+        """Instantaneous max/mean HBF read-load ratio across all N stacks for the running set."""
+        if not self.multi_stack or self.striped_stacks or not len(on):
+            return 1.0
+        hbf_ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
+        if hasattr(self.geo, "per_request_layer_row_pages"):
+            per_req = self.geo.per_request_layer_row_pages(hbf_ctx).mean(axis=0)
+        else:
+            per_req = self.geo.per_request_row_pages(hbf_ctx)
+        st = self.sl_part[on] // self.intra_parts
+        loads = np.bincount(st, weights=per_req, minlength=self.n_stacks)
+        mean_l = float(loads.mean())
+        return float(loads.max() / mean_l) if mean_l > 0 else 1.0
+
     def _clock_step(self):
         on = np.flatnonzero(self.sl_on)
-        parts = self.sl_part[on] if self.parts > 1 else None
         hbm = self.sl_gen[on] if self.hbm_out else None
-        return self.clock.step(self.sl_ctx[on], parts, self.row if parts is not None else None, hbm)
+        if not self.multi_stack:
+            parts = self.sl_part[on] if self.parts > 1 else None
+            return self.clock.step(self.sl_ctx[on], parts, self.row if parts is not None else None, hbm)
+        intra = (self.sl_part[on] % self.intra_parts) if self.intra_parts > 1 else None
+        req_stacks = None if self.striped_stacks else (self.sl_part[on] // self.intra_parts)
+        return self.clock.step(
+            self.sl_ctx[on],
+            intra,
+            self.row if intra is not None else None,
+            hbm,
+            req_stacks=req_stacks,
+            stack_policy=self.opt.stack_policy,
+        )
 
     def _limit(self, n, T, horizon, warm):
         """Cut the quantum at the earliest predicted threshold crossing, retention deadline, warm-up end or horizon."""
@@ -271,7 +311,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         on = np.flatnonzero(self.sl_on & (self.sl_staged > EPS))
         if not len(on):
             return
-        row = self.row
+        row = self.row * self.n_stacks if self.striped_stacks else self.row
         if self.opt.policy == "dedicated":
             for slot in on.tolist():
                 whole = math.floor(self.sl_staged[slot] / row + 1e-9) * row
@@ -282,8 +322,9 @@ class Simulator(_StorageMixin, _OpsMixin):
                     if self.sl_dead[slot] > EPS:
                         self.sl_dead[slot] = self._retire_dead(e, float(self.sl_dead[slot]))
             return
-        for part in np.unique(self.sl_part[on]).tolist():
-            group = on[self.sl_part[on] == part]
+        part_keys = (self.sl_part[on] % self.intra_parts) if self.striped_stacks else self.sl_part[on]
+        for part in np.unique(part_keys).tolist():
+            group = on[part_keys == part]
             total = float(self.sl_staged[group].sum())
             whole = math.floor(total / row + 1e-9) * row
             if whole <= 0:
@@ -331,23 +372,71 @@ class Simulator(_StorageMixin, _OpsMixin):
 
     def _m5(self, step, steps):
         programs, erases = float(self.programs.sum()), self.m5_erases
+        if not self.multi_stack:
+            dp = programs - self.m5_mark[0]
+            de = erases - self.m5_mark[1]
+            self.m5_any_write = dp > EPS or de > 0
+            self.m5_affected_frac = 1.0 if self.m5_any_write else 0.0
+            if self.opt.m5 != "off":
+                o = self.opt
+                load = {"programs": dp / steps, "erases": de / steps,
+                        "wave_banks": self.row, "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns}
+                result = interference(load, o.m5, o.t_prog, o.t_bers, o.suspend_ns,
+                                      dies=self.dev.effective_dies, banks_per_die=self.dev.effective_banks_per_die,
+                                      block_unit=o.block_unit)
+                self.m5_extra = result["extra_step_ns"]
+                self.m5_extra_die = result.get("extra_step_die_ns", self.m5_extra)
+                self.m5_extra_bank = result.get("extra_step_bank_ns", self.m5_extra)
+                if self.warm is not None:
+                    self.max_step_extra = max(self.max_step_extra, result["max_step_extra_ns"])
+                    self.max_step_extra_die = max(self.max_step_extra_die,
+                                                  result.get("max_step_extra_die_ns", result["max_step_extra_ns"]))
+                    self.max_step_extra_bank = max(self.max_step_extra_bank,
+                                                   result.get("max_step_extra_bank_ns", result["max_step_extra_ns"]))
+            self.m5_mark = (programs, erases)
+            self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
+            return
+
+        # Multi-stack M5: evaluate write/erase interference independently per stack and track
+        # what fraction of currently running requests reside on a stack experiencing write/erase activity.
+        dp_s = self.stack_programs - self.stack_m5_mark[0]
+        de_s = self.stack_erases - self.stack_m5_mark[1]
+        active = (dp_s > EPS) | (de_s > 0)
+        self.m5_any_write = bool(active.any())
+        on = np.flatnonzero(self.sl_on)
+        if not self.m5_any_write or not len(on):
+            self.m5_affected_frac = 0.0
+        elif self.striped_stacks:
+            self.m5_affected_frac = 1.0
+        else:
+            req_st = self.sl_part[on] // self.intra_parts
+            self.m5_affected_frac = float(np.count_nonzero(active[req_st])) / len(on)
+
         if self.opt.m5 != "off":
             o = self.opt
-            load = {"programs": (programs - self.m5_mark[0]) / steps, "erases": (erases - self.m5_mark[1]) / steps,
-                    "wave_banks": self.row, "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns}
-            result = interference(load, o.m5, o.t_prog, o.t_bers, o.suspend_ns,
-                                  dies=self.dev.effective_dies, banks_per_die=self.dev.effective_banks_per_die,
-                                  block_unit=o.block_unit)
-            self.m5_extra = result["extra_step_ns"]
-            self.m5_extra_die = result.get("extra_step_die_ns", self.m5_extra)
-            self.m5_extra_bank = result.get("extra_step_bank_ns", self.m5_extra)
+            ex = ex_die = ex_bank = 0.0
+            mx = mx_die = mx_bank = 0.0
+            for st in range(self.n_stacks):
+                if not active[st]:
+                    continue
+                load = {"programs": float(dp_s[st]) / steps, "erases": float(de_s[st]) / steps,
+                        "wave_banks": self.row, "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns}
+                result = interference(load, o.m5, o.t_prog, o.t_bers, o.suspend_ns,
+                                      dies=self.dev.effective_dies, banks_per_die=self.dev.effective_banks_per_die,
+                                      block_unit=o.block_unit)
+                ex = max(ex, result["extra_step_ns"])
+                ex_die = max(ex_die, result.get("extra_step_die_ns", result["extra_step_ns"]))
+                ex_bank = max(ex_bank, result.get("extra_step_bank_ns", result["extra_step_ns"]))
+                mx = max(mx, result["max_step_extra_ns"])
+                mx_die = max(mx_die, result.get("max_step_extra_die_ns", result["max_step_extra_ns"]))
+                mx_bank = max(mx_bank, result.get("max_step_extra_bank_ns", result["max_step_extra_ns"]))
+            self.m5_extra, self.m5_extra_die, self.m5_extra_bank = ex, ex_die, ex_bank
             if self.warm is not None:
-                self.max_step_extra = max(self.max_step_extra, result["max_step_extra_ns"])
-                self.max_step_extra_die = max(self.max_step_extra_die,
-                                              result.get("max_step_extra_die_ns", result["max_step_extra_ns"]))
-                self.max_step_extra_bank = max(self.max_step_extra_bank,
-                                               result.get("max_step_extra_bank_ns", result["max_step_extra_ns"]))
+                self.max_step_extra = max(self.max_step_extra, mx)
+                self.max_step_extra_die = max(self.max_step_extra_die, mx_die)
+                self.max_step_extra_bank = max(self.max_step_extra_bank, mx_bank)
         self.m5_mark = (programs, erases)
+        self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
 
     def _staging(self):
         on = np.flatnonzero(self.sl_on)
@@ -383,12 +472,15 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self._update_stranded(self.t - before)
                 self._housekeeping()
                 self.m5_mark = (float(self.programs.sum()), self.m5_erases)
+                self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
                 self._admit_pending()
                 self._consume_prefill()
                 stuck = stuck + 1 if self.t <= before and not self.n_running else 0
                 if stuck > 1000:
                     raise RuntimeError(f"The simulation makes no progress at t = {self.t:.3f} s")
                 continue
+            on_now = np.flatnonzero(self.sl_on)
+            imb_now = self._stack_imbalance(on_now)
             step = self._clock_step()
             T = (step.tpot_ns + self.m5_extra) / 1e9
             n = self._limit(max(1, int(o.quantum_s / T + 1e-9)), T, horizon, warm)
@@ -407,6 +499,12 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self.acc["m5_die_s"] += steps * self.m5_extra_die / 1e9
                 self.acc["m5_bank_s"] += steps * self.m5_extra_bank / 1e9
                 self._m5(step, steps)
+                self.acc["m5_affected_s"] += steps * T * self.m5_affected_frac
+                if self.m5_any_write:
+                    self.acc["m5_active_s"] += steps * T
+                if self.warm is not None:
+                    self.tpot_samples.append(((step.tpot_ns + self.m5_extra) / 1e6, float(steps)))
+                    self.imb_samples.append((imb_now, float(steps)))
             self._admit_pending()
             self._consume_prefill()
         if self.warm is None:
@@ -483,7 +581,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                "kv_write_gb_s": host * page / span / 1e9}
         row |= {f"{cause}_gb_s": prog[i] * page / span / 1e9 for i, cause in enumerate(CAUSES)}
         row |= {"program_gb_s": total * page / span / 1e9,
-                "program_bw_share": total * page / span / (d.banks * page / (o.t_prog / 1e9)),
+                "program_bw_share": total * page / span / (d.banks * self.n_stacks * page / (o.t_prog / 1e9)),
                 "wa": total / host if host else None, "erase_amp": erased / total if total else None,
                 "erase_wa": erased / host if host else None, "refresh_to_kv": refresh / host if host else None,
                 "erases_per_s": erased / ppb / span, "avg_pec_per_day": avg_day, "max_pec_per_day": max_day}
@@ -494,10 +592,27 @@ class Simulator(_StorageMixin, _OpsMixin):
         row["pe_per_mtok"] = avg_day / (tokens / span * DAY / 1e6) if tokens else None
         row["break_even_x"] = None
         row["staging_peak_mib"] = self.staging_peak / 2 ** 20
-        row["pending_units_per_channel"] = row["mean_batch"] * self.geo.partial_pages() / d.effective_host_channels
+        row["pending_units_per_channel"] = row["mean_batch"] * self.geo.partial_pages() / (
+            d.effective_host_channels * self.n_stacks
+        )
         row["unit_open_s"] = max(self.geo.tpp) * tpot if steps else None
         row["replay_buffer_mib"] = self.P * page / 2 ** 20 if self.refresh == "replay" else 0.0
         row["legal"] = o.policy != "vllm_pool"
+        row["stack_policy"] = o.stack_policy or "single"
+        row["stack_assign"] = o.stack_assign
+        row["tpot_p50_ms"] = _weighted_pct(self.tpot_samples, 50)
+        row["tpot_p90_ms"] = _weighted_pct(self.tpot_samples, 90)
+        row["tpot_p99_ms"] = _weighted_pct(self.tpot_samples, 99)
+        row["stack_imbalance_mean"] = _weighted_mean(self.imb_samples)
+        row["stack_imbalance_p90"] = _weighted_pct(self.imb_samples, 90)
+        row["m5_affected_req_frac"] = (acc["m5_affected_s"] / acc["decode_s"]) if acc["decode_s"] > 0 else 0.0
+        row["m5_affected_when_writing"] = (acc["m5_affected_s"] / acc["m5_active_s"]) if acc["m5_active_s"] > 0 else 0.0
+        if self.n_stacks > 1:
+            per_stack_pec = [float(dpec[self.stack_of == st].mean()) / days for st in range(self.n_stacks)]
+            row["stack_pec_max_over_min"] = (max(per_stack_pec) / min(per_stack_pec)
+                                             if min(per_stack_pec) > 0 else (1.0 if max(per_stack_pec) == 0 else math.inf))
+        else:
+            row["stack_pec_max_over_min"] = 1.0
         row |= {"hours": o.hours, "warmup_h": o.warmup_h, "measured_h": span / 3600, "segments": self.S,
                 "segment_pages": self.P, "low_watermark": self.low_wm, "decode_steps": int(steps),
                 "completed": int(n["completed"]),
@@ -523,6 +638,29 @@ class Simulator(_StorageMixin, _OpsMixin):
             row |= {f"erases_{cause}": int(self.erases[s, i]) for i, cause in enumerate(CAUSES)}
             rows.append(row)
         return rows
+
+
+def _weighted_mean(samples):
+    if not samples:
+        return None
+    w = sum(weight for _, weight in samples)
+    return sum(val * weight for val, weight in samples) / w if w > 0 else None
+
+
+def _weighted_pct(samples, pct):
+    if not samples:
+        return None
+    ordered = sorted(samples, key=lambda x: x[0])
+    total = sum(weight for _, weight in ordered)
+    if total <= 0:
+        return None
+    target = (pct / 100.0) * total
+    acc = 0.0
+    for val, weight in ordered:
+        acc += weight
+        if acc >= target:
+            return float(val)
+    return float(ordered[-1][0])
 
 
 def simulate(geometry, clock, workload, device=None, options=None, model=None, gpu=None):

@@ -201,6 +201,7 @@ class _StorageMixin:
         self.block_erases += self.row
         if not self.opt.pre_open or cause == "replay":
             self.m5_erases += self.row
+            self.stack_erases[self.stack_of[s]] += self.row
         self.reads[s] = 0.0
 
     def _open(self, part, cause, owner=-1, prefix=False):
@@ -231,24 +232,37 @@ class _StorageMixin:
         if self.prefix_frontier[p] == s:
             self.prefix_frontier[p] = -1
         o = self.owner[s]
-        if o >= 0 and self.e_dseg[o] == s:
-            self.e_dseg[o] = -1
+        if o >= 0:
+            if self.e_dseg[o] == s:
+                self.e_dseg[o] = -1
+            dsegs = self.e_dsegs.get(o)
+            if dsegs is not None:
+                st = int(self.stack_of[s])
+                if dsegs[st] == s:
+                    dsegs[st] = -1
         self.part_ver[p] += 1
         self._release(s)
 
     # ---- writes ----------------------------------------------------------------------------
-    def _write(self, e, n, cause, align=False):
-        """Append n pages of entry e: the partition's frontier, or the entry's own segment (dedicated)."""
-        part = int(self.e_part[e])
+    def _write_part(self, e, part, n, cause, align=False):
+        """Append ``n`` pages of entry ``e`` onto a single partition ``part``."""
         dedicated = self.opt.policy == "dedicated"
         use_prefix = self.opt.separate_prefix and self.e_kind[e] == PREFIX
         front = self.prefix_frontier if use_prefix else self.frontier
+        st = int(self.stack_of_part[part])
         while n > EPS:
             if dedicated:
-                s = int(self.e_dseg[e])
-                if s < 0:
-                    s = self._open(part, cause, owner=e)
-                    self.e_dseg[e] = s
+                if self.striped_stacks:
+                    dsegs = self.e_dsegs.setdefault(e, [-1] * self.n_stacks)
+                    s = dsegs[st]
+                    if s < 0:
+                        s = self._open(part, cause, owner=e)
+                        dsegs[st] = s
+                else:
+                    s = int(self.e_dseg[e])
+                    if s < 0:
+                        s = self._open(part, cause, owner=e)
+                        self.e_dseg[e] = s
             else:
                 s = front[part]
                 if s >= 0 and align and self.opt.align == "row":
@@ -256,6 +270,7 @@ class _StorageMixin:
                     if pad > EPS:
                         self.fill[s] += pad
                         self._program("padding", pad)
+                        self.stack_programs[st] += pad
                         if self.fill[s] >= self.P - EPS:
                             self._close(s)
                             s = -1
@@ -269,9 +284,23 @@ class _StorageMixin:
             self.e_pages[e] += k
             self._row(e, s, k)
             self._program(cause, k)
+            self.stack_programs[st] += k
             n -= k
             if self.fill[s] >= self.P - EPS:
                 self._close(s)
+
+    def _write(self, e, n, cause, align=False, *, target_part=None):
+        """Append n pages of entry e: per-stack 1/N frontiers for striped multi-stack, or one partition."""
+        if target_part is not None:
+            self._write_part(e, int(target_part), n, cause, align=align)
+            return
+        if self.striped_stacks:
+            lp = int(self.e_part[e]) % self.intra_parts
+            per_stack = n / self.n_stacks
+            for st in range(self.n_stacks):
+                self._write_part(e, st * self.intra_parts + lp, per_stack, cause, align=align)
+            return
+        self._write_part(e, int(self.e_part[e]), n, cause, align=align)
 
     def _read_once(self, e):
         """Prefill attention over a cached entry: every page is read once (no share, no skew)."""
@@ -315,8 +344,50 @@ class _StorageMixin:
         return np.bincount(self.c_s[:n], weight, self.S) * self.read_scale
 
     # ---- admission and completion ------------------------------------------------------------
-    def _partition(self):
+    def _choose_stack(self, req):
+        """Select a stack index in ``[0, n_stacks)`` for ``stack_policy == 'per_request'``."""
+        if self.n_stacks == 1:
+            return 0
+        if self.opt.stack_assign == "hash":
+            import hashlib
+            key = req.prefix if req.prefix >= 0 else (req.session if req.session >= 0 else int(self.n["admitted"]))
+            digest = hashlib.blake2b(str(key).encode("utf-8"), digest_size=8).digest()
+            return int.from_bytes(digest, "little") % self.n_stacks
+        # least_loaded: stack with fewest live pages; tie-break by running count, PEC, then index.
+        live = self.part_live.reshape(self.n_stacks, self.intra_parts).sum(axis=1)
+        low = np.flatnonzero(live <= live.min() + EPS)
+        if len(low) == 1:
+            return int(low[0])
+        on = np.flatnonzero(self.sl_on)
+        run = np.bincount(self.sl_part[on] // self.intra_parts, minlength=self.n_stacks) if len(on) else np.zeros(self.n_stacks, dtype=np.int64)
+        low = low[run[low] == run[low].min()]
+        if len(low) == 1 or self.opt.wear == "none":
+            return int(low[0])
+        pec = self.part_pec.reshape(self.n_stacks, self.intra_parts).sum(axis=1)
+        return int(low[np.argmin(pec[low])])
+
+    def _partition(self, stack=None):
         """Partition of a new entry: least live pages; ties to the least worn (wear levelling) or lowest index."""
+        if stack is not None:
+            lo = stack * self.intra_parts
+            hi = lo + self.intra_parts
+            if self.intra_parts == 1:
+                return lo
+            sub = self.part_live[lo:hi]
+            low = lo + np.flatnonzero(sub <= sub.min() + EPS)
+            if self.opt.wear == "none":
+                return int(low[0])
+            return int(low[np.argmin(self.part_pec[low])])
+        if self.striped_stacks:
+            # Choose intra-stack partition with lowest total live pages across stacks.
+            if self.intra_parts == 1:
+                return 0
+            per_lp = self.part_live.reshape(self.n_stacks, self.intra_parts).sum(axis=0)
+            low = np.flatnonzero(per_lp <= per_lp.min() + EPS)
+            if self.opt.wear == "none":
+                return int(low[0])
+            pec_lp = self.part_pec.reshape(self.n_stacks, self.intra_parts).sum(axis=0)
+            return int(low[np.argmin(pec_lp[low])])
         if self.parts == 1:
             return 0
         low = np.flatnonzero(self.part_live <= self.part_live.min() + EPS)
@@ -328,7 +399,13 @@ class _StorageMixin:
         """Pages that running requests of ``part`` will still write (remaining decode plus staged)."""
         if not self.writes_decode:
             return 0.0
-        on = np.flatnonzero(self.sl_on & (self.sl_part == part))
+        if self.striped_stacks:
+            lp = part % self.intra_parts
+            on = np.flatnonzero(self.sl_on & ((self.sl_part % self.intra_parts) == lp))
+            scale = 1.0 / self.n_stacks
+        else:
+            on = np.flatnonzero(self.sl_on & (self.sl_part == part))
+            scale = 1.0
         if not len(on):
             return 0.0
         geo = self.geo
@@ -336,7 +413,7 @@ class _StorageMixin:
             rem = geo.written_pages(self.sl_ctx[on], self.sl_end[on]).sum()
         else:
             rem = (geo.stored_pages(self.sl_end[on]) - geo.stored_pages(self.sl_ctx[on])).sum()
-        return float(rem + self.sl_staged[on].sum())
+        return float(rem + self.sl_staged[on].sum()) * scale
 
     def _frontier_rem(self, part, prefix=False):
         if self.opt.policy == "dedicated":
@@ -366,6 +443,13 @@ class _StorageMixin:
 
     def _space(self, part, need, prefix_need=0.0):
         """Room for ``need`` (and ``prefix_need``) pages plus outstanding writes and reserve, reclaiming when short."""
+        if self.striped_stacks:
+            lp = part % self.intra_parts
+            need_s, pre_s = need / self.n_stacks, prefix_need / self.n_stacks
+            return all(self._space_part(st * self.intra_parts + lp, need_s, pre_s) for st in range(self.n_stacks))
+        return self._space_part(part, need, prefix_need)
+
+    def _space_part(self, part, need, prefix_need=0.0):
         want = need + self._outstanding(part)
         reserve = self.low_wm - 1
         if self.free_count[part] >= self._segs_needed(part, want, prefix_need) + reserve:

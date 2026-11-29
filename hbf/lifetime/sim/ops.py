@@ -15,7 +15,17 @@ class _OpsMixin:
         start = pre_tokens + req.history + req.input
         end = start + req.output
         sess = self.session_entry.get(req.session, -1) if req.session >= 0 else -1
-        pre = self.prefix_entry.get(req.prefix, -1) if req.prefix >= 0 else -1
+        if sess >= 0:
+            part = int(self.e_part[sess])
+            st = part // self.intra_parts
+        elif self.multi_stack and not self.striped_stacks:
+            st = self._choose_stack(req)
+            part = self._partition(stack=st)
+        else:
+            part = self._partition()
+            st = 0
+        pre_key = (st, req.prefix) if (self.multi_stack and not self.striped_stacks) else req.prefix
+        pre = self.prefix_entry.get(pre_key, -1) if req.prefix >= 0 else -1
         new_prefix = req.prefix >= 0 and pre < 0
         # A session's history is on HBF up to e_stored (under hbm_decode the last call's output is not:
         # it is written with this call's prompt); an evicted history is recomputed and rewritten.
@@ -34,7 +44,6 @@ class _OpsMixin:
             v_hi = self._vllm_tokens(end if self.writes_decode else start)
             vllm_need += max(0, v_hi // bt - self._vllm_tokens(have) // bt)
             vllm_need += self._vllm_outstanding()
-        part = int(self.e_part[sess]) if sess >= 0 else self._partition()
         keep = [e for e in (sess, pre) if e >= 0]
         self.protected.update(keep)  # a forced reclaim must not evict what this request reuses
         try:
@@ -47,7 +56,7 @@ class _OpsMixin:
                 self._read_once(pre)
             else:
                 pre = self._new_entry(PREFIX, part, pre_tokens)
-                self.prefix_entry[req.prefix], self.e_key[pre] = pre, ("prefix", req.prefix)
+                self.prefix_entry[pre_key], self.e_key[pre] = pre, ("prefix", pre_key)
                 self._write(pre, self.pages(pre_tokens), "prefill", align=True)
                 self._vllm_write(pre, 0, pre_tokens)
             self.e_state[pre], self.e_ttl[pre] = ACTIVE, math.inf
@@ -72,7 +81,8 @@ class _OpsMixin:
             prefill_toks = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
             if prefill_toks > 0:
                 cached = start - prefill_toks
-                dt = self.opt.stacks * prefill_toks / resolve_prefill_tok_s(
+                pf_scale = 1 if self.opt.stack_policy is not None else self.opt.stacks
+                dt = pf_scale * prefill_toks / resolve_prefill_tok_s(
                     self.model, self.gpu, cached + start, prefill_rate=self.opt.prefill_rate)
                 self.prefill_dt += dt
                 self.acc["prefill_s"] += dt
@@ -142,6 +152,7 @@ class _OpsMixin:
             if table.get(key[1]) == e:
                 del table[key[1]]
         del self.e_rows[e]
+        self.e_dsegs.pop(e, None)
         self.e_state[e], self.e_readers[e], self.e_pages[e], self.e_dseg[e] = 0, 0.0, 0.0, -1
         self.e_ttl[e], self.e_steps[e] = math.inf, 0.0
         self.free_entries.append(e)
@@ -233,6 +244,7 @@ class _OpsMixin:
                 self.acc["prefill_s"] += dt
         self._program("prefill", real)
         self._program("padding", span - real)
+        self.stack_programs[0] += span
         self.n["waves"] += 1
 
     def _end_wave(self):
@@ -254,6 +266,7 @@ class _OpsMixin:
         self._flush_reads()
         self._erase(s, "replay")
         self._program("replay", self.fill[s])
+        self.stack_programs[self.stack_of[s]] += self.fill[s]
         n = self.c_count
         self.c_t[:n][self.c_v[:n] & (self.c_s[:n] == s)] = self.t
 
@@ -265,12 +278,16 @@ class _OpsMixin:
         """
         self._flush_reads()
         self.busy[s] = True
+        src_part = int(self.part_of[s])
         o = int(self.owner[s])
         if o >= 0:
             self.e_owned[o].remove(s)
             self.owner[s] = -1
             if self.e_dseg[o] == s:
                 self.e_dseg[o] = -1
+            dsegs = self.e_dsegs.get(o)
+            if dsegs is not None and dsegs[int(self.stack_of[s])] == s:
+                dsegs[int(self.stack_of[s])] = -1
         if self.state[s] == OPEN:
             self._close(s)
         evict = self.opt.reclaim == "evict" if cause == "compaction" else self.opt.refresh_idle == "evict"
@@ -288,7 +305,7 @@ class _OpsMixin:
         self.protected.update(moved)
         try:
             for e, pages in moves:
-                self._write(e, pages, cause)
+                self._write(e, pages, cause, target_part=src_part)
         finally:
             self.protected.difference_update(moved)
         self.busy[s] = False
