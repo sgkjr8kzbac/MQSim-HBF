@@ -371,6 +371,7 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
                 )
             ),
             "stacks": system["stacks"] if system else 1,
+            # The plain Phase A layout keeps its historical label in serialized metadata.
             "alloc": requests.allocation if isinstance(requests, BatchSpec) else "layer_major",
             "partition": requests.partition if isinstance(requests, BatchSpec) else "none",
             "align": requests.align if isinstance(requests, BatchSpec) else "stagger",

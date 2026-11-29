@@ -23,13 +23,13 @@ class Clock(StepClock):
 
     def __init__(self, model, gpu, geometry, options=None, *, read_ns=4096, banks=1024, stacks=1,
                  layer_ns=F1["layer_ns"], round_ns=F1["round_ns"], balance=1.0, ratios=None, selection="static",
-                 kv_format="bf16", rounds_fn=None, ucie_grade=None, host_channels=16, shared_link_gb_s=None):
+                 kv_format="bf16", ucie_grade=None, host_channels=16, shared_link_gb_s=None):
         self.model, self.gpu, self.geometry = model, gpu, geometry
         self.options = options or SystemOptions()
         self.read_ns, self.banks, self.stacks = read_ns, banks, stacks
         self.layer_ns, self.round_ns, self.balance = layer_ns, round_ns, balance
         self.ratios = dict(ratios or {})
-        self.selection, self.kv_format, self.rounds_fn = selection, kv_format, rounds_fn
+        self.selection, self.kv_format = selection, kv_format
         self.ucie_grade = ucie_grade
         self.host_channels = int(host_channels)
         self.shared_link_gb_s = shared_link_gb_s
@@ -159,15 +159,9 @@ class Clock(StepClock):
             self.cache[key] = out
             return out
         per_req = geo.per_request_row_pages(hbf_ctx) * share
-        if (not all_stacks and partitions is None and self.rounds_fn is not None
-                and len(set(ctx.tolist())) == 1 and hbm_tokens is None):
-            pages = float(per_req.sum())
-            rounds = self.rounds_fn(b, int(ctx[0]))
-            max_share = 1.0
-        else:
-            rounds, max_share, pages = self._per_stack_rounds(
-                per_req, partitions, partition_banks, req_stacks, stack_policy
-            )
+        rounds, max_share, pages = self._per_stack_rounds(
+            per_req, partitions, partition_banks, req_stacks, stack_policy
+        )
         d = geo.demand(hbf_ctx, None if hbm_tokens is None else hbm_tokens)
         d = {key: value * r.get(scale[key], 1.0) for key, value in d.items()}
         link_sig = (round(max_share, 4),) if has_link else ()

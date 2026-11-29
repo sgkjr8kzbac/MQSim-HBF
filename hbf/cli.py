@@ -68,7 +68,7 @@ def timing_report(cfg, step_rows, plane_groups=(1,), protocol=None):
     return report
 
 
-ALLOCATION_NAMES = {"layer_major": "按层优先预留（第 2 阶段 A 的批近似）", "dedicated": "每个请求独占整段",
+ALLOCATION_NAMES = {"dedicated": "每个请求独占整段",
                     "packed": "全局写前沿顺序追加", "vllm_pool": "vLLM 式块池"}
 
 
@@ -163,7 +163,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         if k5 is not None:
             k5.enrich_generation(kv_format, mode, generation)
     from .frontend.kv.placement import BatchSpec, PageTableLayout, check_write_order, generate_batch, place_batch
-    placed = isinstance(requests, BatchSpec) and not requests.default
+    placed = isinstance(requests, BatchSpec)
     has_selection_realism = (generation.get("select_static") or generation.get("reuse", 0)
                              or generation.get("query_groups", 1) != 1 or generation.get("full_tensors")
                              or generation.get("channels") is not None or generation.get("channel_groups")
@@ -471,9 +471,9 @@ def build_run_parser(prog="python -m hbf run"):
     parser.add_argument("--write-order", choices=("read_first", "fifo"),
                         help="HBF write/read chip service order under T-HBFW2 (read_first default, or fifo)")
     batch = parser.add_argument_group("request placement (multi-request KV placement)")
-    batch.add_argument("--alloc", choices=("layer_major", "dedicated", "packed", "vllm_pool"), default=None,
+    batch.add_argument("--alloc", choices=("dedicated", "packed", "vllm_pool"), default=None,
                        help="how each request's KV is placed: packed (default for multi-request batches), "
-                            "dedicated segments, layer_major (phase A emulation), or vLLM-style block pools")
+                            "dedicated segments, or vLLM-style block pools")
     batch.add_argument("--partition", choices=("none", "channel", "die"), default="none",
                        help="dedicated/packed: stripe each request over all banks, or keep it in one host "
                             "channel (64 banks) or one die (16 banks)")
@@ -505,7 +505,7 @@ def build_run_parser(prog="python -m hbf run"):
     return parser
 
 
-def batch_spec(args, per_stack, *, default_alloc="layer_major"):
+def batch_spec(args, per_stack, *, default_alloc=None):
     """The BatchSpec of the placement flags, or None for phase A's plain --batch emulation."""
     from .frontend.kv.placement import BatchRequest, BatchSpec
 
@@ -524,10 +524,16 @@ def batch_spec(args, per_stack, *, default_alloc="layer_major"):
         raise ValueError("--block-tokens and --free-order apply to --alloc vllm_pool")
     prompts = values(args.contexts, "contexts") if args.contexts is not None else [args.context] * per_stack
     generated = values(args.generated, "generated")
-    spec = BatchSpec(tuple(BatchRequest(p, g) for p, g in zip(prompts, generated)), alloc, args.partition,
+    if min(prompts) <= 0:
+        raise ValueError("A batch needs requests with a positive prompt")
+    requires_placement = (len(set(prompts)) > 1 or any(generated) or args.partition != "none"
+                          or args.frontiers != "single" or args.prefix_tokens != 0 or args.check_writes)
+    if alloc is None and not requires_placement:
+        return None, max(prompts)
+    spec = BatchSpec(tuple(BatchRequest(p, g) for p, g in zip(prompts, generated)), alloc or "packed", args.partition,
                      args.layout, args.flush_order, args.block_tokens, args.free_order, args.align,
                      args.frontiers, args.prefix_tokens, args.prefix_groups, args.prefix_reads)
-    return None if spec.default and not args.check_writes else spec, max(prompts)
+    return spec, max(prompts)
 
 
 def configure(args):
@@ -663,7 +669,7 @@ def configure(args):
         or args.partition != "none" or args.frontiers != "single"
         or args.prefix_tokens > 0 or args.check_writes
     )
-    default_alloc = "packed" if (is_multi_or_placement and not not_placeable) else "layer_major"
+    default_alloc = "packed" if (is_multi_or_placement and not not_placeable) else None
     spec, context = batch_spec(args, per_stack, default_alloc=default_alloc)
     if context != shape.context:  # --contexts sets the stored context (equal prompts keep phase A's path)
         shape = Shape(shape.layers, shape.kv_heads, shape.head_dim, context)

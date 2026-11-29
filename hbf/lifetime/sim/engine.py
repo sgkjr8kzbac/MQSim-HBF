@@ -7,7 +7,7 @@ import numpy as np
 
 from ...frontend.trace.requests import Stream
 from ..clock import ReadPlacement
-from ..geometry import CAUSES, DAY, GIB, Device, region_pages, sci, threshold_steps
+from ..geometry import CAUSES, DAY, GIB, Device, sci, threshold_steps
 from ..interference import hbf_gaps, interference
 from .ops import _OpsMixin
 from .options import (ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION,
@@ -25,7 +25,7 @@ class Simulator(_StorageMixin, _OpsMixin):
     in a segment puts n / banks pages in each of its blocks and segment-level counts are exact.
 
     State (struct of arrays): segments (fill, live, pec, block reads since erase x hot, state,
-    owner: a dedicated entry or -2 for a wave region, erases per cause); entries (a request's own
+    owner: a dedicated entry, erases per cause); entries (a request's own
     KV, a shared prefix or a session history: pages, readers, active or idle, idle deadline);
     occupancy rows (entry, segment, pages, oldest write time) in COO arrays; running requests in
     slot arrays (context, end context, staged decode pages, entry, prefix entry, partition).
@@ -43,16 +43,13 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.opt = o = options or SimOptions()
         self.model = model if model is not None else getattr(clock, "model", None)
         self.gpu = gpu if gpu is not None else getattr(clock, "gpu", None)
-        if o.policy in ("layer_major", "vllm_pool") and d.partition != "none":
+        if o.policy == "vllm_pool" and d.partition != "none":
             raise ValueError(f"{o.policy} uses the whole device (no partition)")
         if o.prefill == "colocated" and o.prefill_rate is None and (self.model is None or self.gpu is None):
             raise ValueError("prefill='colocated' needs prefill_rate, or model and gpu (from Clock or arguments)")
-        if o.refresh == "auto":
-            self.refresh = "replay" if o.policy == "layer_major" else "relocate"
-        else:
-            self.refresh = o.refresh
+        self.refresh = "relocate" if o.refresh == "auto" else o.refresh
         self.writes_decode = o.policy in ("packed", "dedicated", "vllm_pool")
-        self.hbm_out = o.policy in ("hbm_decode", "layer_major")
+        self.hbm_out = o.policy == "hbm_decode"
         self.multi_stack = o.stack_policy is not None and o.stacks > 1
         self.n_stacks = o.stacks if o.stack_policy is not None else 1
         self.striped_stacks = self.multi_stack and o.stack_policy == "striped"
@@ -125,7 +122,6 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.queue = []
         self.stream = Stream(workload, stagger=o.stagger)
         self.prefill_arrivals = PrefillArrivals(cap, self.n_stacks) if o.prefill_write_model == "arrival" else None
-        self.region, self.region_cache = [], {}
         # vLLM free-list tracker (runs alongside packed wear when policy == "vllm_pool")
         self.vllm = None
         self.block_tokens = 0
@@ -393,13 +389,12 @@ class Simulator(_StorageMixin, _OpsMixin):
     def _quantum(self, n, T, stop=math.inf):
         """Run n decode steps of length T; requests complete and arrive at their exact step. Returns steps run."""
         t0, done, prefill_q = self.t, 0, 0.0
-        splits = self.opt.policy != "layer_major"
         while done < n:
             on = self._decode_slots()
             if not len(on):
                 break
             k = max(1, min(n - done, int((self.sl_end[on] - self.sl_ctx[on]).min())))
-            if splits and self.free_slots and self.blocked != self.drops:
+            if self.free_slots and self.blocked != self.drops:
                 arrival = self.stream.next_time()
                 if arrival < t0 + n * T + prefill_q:
                     k = min(k, max(1, math.ceil((arrival - t0 - prefill_q) / T - 1e-9) - done))
@@ -476,22 +471,21 @@ class Simulator(_StorageMixin, _OpsMixin):
             for s in np.unique(self.c_s[:n][due]).tolist():
                 if self.live[s] > EPS:
                     self._refresh(s, "refresh_ret")
-        if o.policy != "layer_major":
-            if self.evict_free_wm is not None:
-                for part in range(self.parts):
-                    occ = self.part_live[part] / (self.part_segs * self.P)
-                    if self.free_count[part] < self.evict_free_wm or occ > o.evict_watermark + 1e-12:
-                        self._evict_idle(part, target_free=self.evict_free_wm, target_occ=o.evict_watermark)
-            need = [part for part in range(self.parts)
-                    if self.free_count[part] < self.compact_free_wm and self.reclaim_blocked[part] != self.part_ver[part]]
-            if need:
-                state = self._victim_state()
-                for part in need:
-                    if self.free_count[part] < self.compact_free_wm:
-                        if state is None:
-                            state = self._victim_state()
-                        if self._reclaim(part, state=state, target_free=self.compact_free_wm):
-                            state = None
+        if self.evict_free_wm is not None:
+            for part in range(self.parts):
+                occ = self.part_live[part] / (self.part_segs * self.P)
+                if self.free_count[part] < self.evict_free_wm or occ > o.evict_watermark + 1e-12:
+                    self._evict_idle(part, target_free=self.evict_free_wm, target_occ=o.evict_watermark)
+        need = [part for part in range(self.parts)
+                if self.free_count[part] < self.compact_free_wm and self.reclaim_blocked[part] != self.part_ver[part]]
+        if need:
+            state = self._victim_state()
+            for part in need:
+                if self.free_count[part] < self.compact_free_wm:
+                    if state is None:
+                        state = self._victim_state()
+                    if self._reclaim(part, state=state, target_free=self.compact_free_wm):
+                        state = None
 
     def _m5(self, step, steps):
         programs, erases = float(self.programs.sum()), self.m5_erases

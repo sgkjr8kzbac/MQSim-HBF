@@ -9,9 +9,6 @@ overlap and order errors, section 11.5.2). This module builds a *snapshot*: B re
 prompts and the tokens generated so far, each request admitted so that all of them end at the
 snapshot step, and places them by one of these allocation policies:
 
-* ``layer_major`` - phase A's emulation: one ``LAYOUTS[intra]`` region per (layer, request, head,
-  tensor), all requests reserved at the largest context. Its history writes each request's own
-  pages, not the layout's padding (phase A's ``--prefill`` writes the whole span in address order).
 * ``dedicated`` - each request takes whole segments (``partition``: superblocks = one block index
   on every bank, or channel blocks / die blocks) and writes its prompt span, then its generated
   pages, in its own segments.
@@ -55,7 +52,7 @@ from ..trace.tokens import Access
 from .layouts import LAYOUTS, Layout
 from .tensors import Shape, default_tensors
 
-ALLOCATIONS = ("layer_major", "dedicated", "packed", "vllm_pool")
+ALLOCATIONS = ("dedicated", "packed", "vllm_pool")
 PARTITIONS = ("none", "channel", "die")
 FLUSH_ORDERS = ("layer", "rotate")
 ALIGNS = ("stagger", "row")
@@ -139,13 +136,6 @@ class BatchSpec:
             from ...registry import REGISTRY
             REGISTRY.get_hook("placement_k7", required=True).validate_spec(self)
 
-    @property
-    def default(self):
-        """Phase A's ``--batch`` emulation: layer-major, all requests at one context, nothing generated."""
-        return (self.allocation == "layer_major" and len({r.context for r in self.requests}) == 1
-                and all(r.generated == 0 for r in self.requests)
-                and self.frontiers == "single" and self.prefix_tokens == 0
-                and self.kv_spec is None and self.stack_policy == "striped")
 
 
 def _hash_stack(key, stacks):
@@ -421,8 +411,6 @@ class PageTableLayout(Layout):
 
     def __init__(self, cfg, shape, spec, tensors=None):
         """``shape`` is one request's (layers, KV heads, head_dim); its context is ignored."""
-        if spec.default:
-            raise ValueError("Use the layout directly for phase A's layer-major batch")
         self.spec, self.heads = spec, shape.kv_heads
         self._per_request_shape = shape
         contexts = [r.context for r in spec.requests]
@@ -671,7 +659,7 @@ def _flush_keys(event, heads):
 
 def place_batch(cfg, shape, spec, tensors, tokens_per_page, *, meta=None):
     """Page table and write history of ``spec`` (one or N stacks)."""
-    if cfg.stacks > 1 and spec.allocation in ("layer_major", "vllm_pool"):
+    if cfg.stacks > 1 and spec.allocation == "vllm_pool":
         raise ValueError(
             f"Multi-stack snapshot placement (stacks={cfg.stacks}) does not support "
             f"allocation={spec.allocation!r}; use packed or dedicated"
@@ -718,7 +706,7 @@ def place_batch(cfg, shape, spec, tensors, tokens_per_page, *, meta=None):
     timeline += [(event[0], 2, event[1], event) for event in
                  death_events(spec, tokens_per_page, prompt_ranges, final_ranges, tensors, meta=meta)]
     timeline.sort(key=lambda item: item[:3])
-    placer = {"layer_major": LayerMajor, "vllm_pool": VllmPool}.get(spec.allocation, Segments)
+    placer = VllmPool if spec.allocation == "vllm_pool" else Segments
     placer(cfg, shape, spec, tensors, tokens_per_page, snapshot, prompt_ranges, final_ranges, meta).run(timeline)
     dead_lpas = snapshot.dead_lpas()
     if len(dead_lpas):
@@ -832,107 +820,6 @@ class Placer:
         read = np.asarray(m.read_layers, dtype=np.int64)
         if len(read) and len(heads):
             self.snapshot.table[r, np.ix_(read, heads)[0], np.ix_(read, heads)[1], t, block] = -1
-
-
-class LayerMajor(Placer):
-    """Phase A's regions: request r's head h is KV head r * H + h of one layout at the largest context."""
-
-    def run(self, timeline):
-        self._simple = (self.spec.kv_spec is None
-                        and not any(m.short_lived for m in self.meta))
-        if self._simple:
-            self.region = LAYOUTS[self.spec.intra](self.cfg, Shape(
-                self.shape.layers, self.shape.kv_heads * len(self.spec.requests), self.shape.head_dim,
-                max(r.context for r in self.spec.requests)), tensors=self.tensors)
-        else:
-            self._build_grouped_starts()
-        self._prefix_owner = {}
-        if self.spec.prefix_tokens > 0:
-            for g in range(self.spec.prefix_groups):
-                members = [idx for idx in range(len(self.spec.requests)) if idx % self.spec.prefix_groups == g]
-                if members:
-                    self._prefix_owner[g] = max(members, key=lambda idx: self.spec.requests[idx].prompt)
-        super().run(timeline)
-
-    def _build_grouped_starts(self):
-        count = len(self.spec.requests)
-        total_heads = self.shape.kv_heads * count
-        starts = np.full((self.shape.layers, len(self.tensors), total_heads), -1, dtype=np.int64)
-        min_lo = [min((self.prompt_ranges[r, t][0] for r in range(count)), default=0)
-                  for t in range(len(self.tensors))]
-        max_hi = [max((self.final_ranges[r, t][1] for r in range(count)), default=0)
-                  for t in range(len(self.tensors))]
-        counts = [max(0, hi - lo) for lo, hi in zip(min_lo, max_hi)]
-        cursor = 0
-        for layer in range(self.shape.layers):
-            entries = [(t, r * self.shape.kv_heads + h)
-                       for t, m in enumerate(self.meta) if layer in m.stored_layers and counts[t] > 0
-                       for r in range(count) for h in m.heads]
-            if not entries:
-                continue
-            striped = self.spec.intra == "striped_contiguous"
-            gap = _striped_gap(self.cfg.units, [counts[t] for t, _ in entries]) if striped else 0
-            if striped:
-                cursor += -cursor % self.cfg.units
-            for n, (t, head) in enumerate(entries):
-                start = cursor + (gap if n else 0)
-                starts[layer, t, head] = start
-                cursor = start + counts[t]
-        self._starts = starts
-        self._min_lo = np.asarray(min_lo, dtype=np.int64)
-
-    def lpas(self, r, layer, head, t, block):
-        if self._simple:
-            out = np.empty(len(layer), dtype=np.int64)
-            for value in np.unique(layer):
-                mask = layer == value
-                out[mask] = self.region.lpa_array(int(value), r * self.shape.kv_heads + head[mask], t[mask], block[mask])
-            return out
-        return self._starts[layer, t, r * self.shape.kv_heads + head] + (block - self._min_lo[t])
-
-    def _write_prefix(self, r, g):
-        if g in self.prefix_table or g not in self.group_prefix:
-            return
-        counts = self.group_prefix[g]
-        active = [t for t, n in enumerate(counts) if n > 0]
-        if not active:
-            self.prefix_table[g] = {}
-            return
-        starts = {t: 0 for t in active}
-        ends = {t: counts[t] for t in active}
-        owner_r = self._prefix_owner.get(g, r)
-        layer, head, t, block = self.prompt_keys(owner_r, tensors=active, block_starts=starts, block_ends=ends)
-        lpa = self.lpas(owner_r, layer, head, t, block)
-        pref = {tv: np.full((self.shape.layers, self.shape.kv_heads, counts[tv]), -1, dtype=np.int32) for tv in active}
-        for tv in active:
-            mask = t == tv
-            pref[tv][layer[mask], head[mask], block[mask]] = lpa[mask]
-        self.prefix_table[g] = pref
-        self.snapshot.prefix_pages += len(lpa)
-        self.snapshot.write(np.sort(lpa), "prefill")
-
-    def admit(self, r):
-        if self.spec.prefix_tokens > 0:
-            g = r % self.spec.prefix_groups
-            self._write_prefix(r, g)
-            self._alias_prefix_to_request(r, g)
-            starts = {t: max(self.prompt_ranges[r, t][0], int(self.snapshot.prefix_blocks[r, t]))
-                      for t in range(len(self.tensors))}
-            ends = {t: self.prompt_ranges[r, t][1] for t in range(len(self.tensors))}
-            layer, head, t, block = self.prompt_keys(r, block_starts=starts, block_ends=ends)
-        else:
-            layer, head, t, block = self.prompt_keys(r)
-        if not len(layer):
-            return
-        lpa = self.lpas(r, layer, head, t, block)
-        self.record(r, layer, head, t, block, lpa)
-        self.snapshot.write(np.sort(lpa), "prefill")
-
-    def flush(self, r, t, block, layer, head):
-        t_arr, b_arr = np.full(len(layer), t, dtype=np.int64), np.full(len(layer), block, dtype=np.int64)
-        lpa = self.lpas(r, layer, head, t_arr, b_arr)
-        self.record(r, layer, head, t_arr, b_arr, lpa)
-        self.snapshot.write(lpa, "decode")
 
 
 class _PartitionCfg:

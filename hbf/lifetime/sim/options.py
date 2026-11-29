@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from ..geometry import CAUSES
 from ..interference import MODES as M5_MODES, WRITE_MODELS
 
-SIM_POLICIES = ("packed", "dedicated", "hbm_decode", "layer_major", "vllm_pool")
+SIM_POLICIES = ("packed", "dedicated", "hbm_decode", "vllm_pool")
 WEAR = ("none", "dynamic", "ideal", "remap")
 REFRESH = ("auto", "relocate", "replay")
 VICTIMS = ("greedy", "cost_benefit")
@@ -46,7 +46,7 @@ class SimOptions:
     report_s: float = 60.0
     rd_slack: float = 0.01  # shortest quantum as a share of the fastest segment's threshold in steps
     wear: str = "dynamic"
-    refresh: str = "auto"  # auto: replay for layer_major, relocate otherwise
+    refresh: str = "auto"  # auto resolves to relocate
     refresh_idle: str = "relocate"  # or evict: idle entries in a refreshed segment are dropped
     reclaim: str = "evict"  # or compact: idle entries in a reclaim victim are copied too
     victim: str = "greedy"  # greedy (fewest pages to copy) or cost_benefit ((1 - u) * age / (1 + u))
@@ -65,7 +65,7 @@ class SimOptions:
     evict_watermark: float | None = None  # optional occupancy fraction in (0, 1) to start evicting idle entries (e.g. 0.90)
     compact_watermark: float | None = None  # optional occupancy fraction in (0, 1) to start active-page compaction (e.g. 0.95)
     align: str = "row"  # packed: a new entry starts on a row
-    slots: int | None = None  # running requests at most (layer_major: slots per wave)
+    slots: int | None = None  # running requests at most
     stagger: bool = True
     stacks: int = 1  # single-stack share count (stack_policy=None) or explicit N stacks simulated together
     stack_policy: str | None = None  # None (single-stack share) | per_request | striped
@@ -100,8 +100,6 @@ class SimOptions:
         if self.prefill_write_model == "arrival":
             if self.prefill == "disaggregated" and bw is None:
                 raise ValueError("disaggregated arrival prefill needs prefill_transfer_gb_s")
-            if self.policy == "layer_major":
-                raise ValueError("arrival prefill needs a request-based lifetime allocator")
         if self.prefix_reads not in ("per_request", "once", "coalesced") or self.align not in ("row", "none"):
             raise ValueError("prefix_reads is per_request or coalesced (once); align is row or none")
         if self.prefix_mode not in PREFIX_CACHE_MODES:
@@ -133,8 +131,6 @@ class SimOptions:
             raise ValueError("evict_watermark must be <= compact_watermark")
         if self.slots is not None and self.slots < 1:
             raise ValueError("slots must be positive")
-        if self.policy == "layer_major" and self.refresh == "relocate":
-            raise ValueError("layer_major regions are refreshed in place (replay, spec section 5.7)")
         if self.block_tokens is not None and self.block_tokens < 1:
             raise ValueError("block_tokens must be positive")
         if self.free_order != "fresh" and not self.free_order.startswith("shuffled:"):
@@ -164,7 +160,7 @@ class SimOptions:
             bounds = tuple(self.lifetime_bucket_bounds)
             if not bounds or any(type(b) is not int or b < 1 for b in bounds) or list(bounds) != sorted(set(bounds)):
                 raise ValueError("lifetime_bucket_bounds must be strictly increasing positive integers")
-        if self.stack_policy is not None and self.stacks > 1 and self.policy in ("layer_major", "vllm_pool"):
+        if self.stack_policy is not None and self.stacks > 1 and self.policy == "vllm_pool":
             raise ValueError(
                 f"Multi-stack simulation (stacks={self.stacks}, stack_policy={self.stack_policy!r}) "
                 f"does not support policy={self.policy!r}; use packed, dedicated, or hbm_decode"

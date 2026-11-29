@@ -85,14 +85,13 @@ class ReadTimeClock(StepClock):
 
     def __init__(self, geometry, layers, *, read_ns=4096, banks=1024, stacks=1,
                  layer_ns=F1["layer_ns"], round_ns=F1["round_ns"], balance=1.0,
-                 ratios=None, rounds_fn=None, compute_ns=0.0,
+                 ratios=None, compute_ns=0.0,
                  ucie_grade=None, host_channels=16, shared_link_gb_s=None):
         self.geometry = geometry
         self.layers = layers
         self.read_ns, self.banks, self.stacks = read_ns, banks, stacks
         self.layer_ns, self.round_ns, self.balance = layer_ns, round_ns, balance
         self.ratios = dict(ratios or {})
-        self.rounds_fn = rounds_fn
         self.compute_ns = float(compute_ns)
         self.ucie_grade = ucie_grade
         self.host_channels = int(host_channels)
@@ -159,12 +158,6 @@ class ReadTimeClock(StepClock):
             total_l = tuple(tot for _, _, tot in res)
             return layer_rounds, max_stack_l, total_l, float(sum(total_l) / len(total_l))
         per_req = geo.per_request_row_pages(hbf_ctx) * share
-        if (stack_policy is None and req_stacks is None and partitions is None
-                and self.rounds_fn is not None and len(set(ctx.tolist())) == 1
-                and len(ctx) == len(hbf_ctx) and np.array_equal(ctx, hbf_ctx)):
-            pages = float(per_req.sum())
-            rounds = self.rounds_fn(len(ctx), int(ctx[0]))
-            return (rounds,) * self.layers, (pages,) * self.layers, (pages,) * self.layers, pages
         rounds, max_stack, pages = self._per_stack_loads(per_req, partitions, partition_banks, req_stacks, stack_policy)
         return (rounds,) * self.layers, (max_stack,) * self.layers, (pages,) * self.layers, pages
 
@@ -239,35 +232,6 @@ class ConstantClock(StepClock):
         return StepTime(self.tpot_ns, self.tpot_ns, self.tpot_ns, h, (gap,) * self.layers, 0.0, 0, len(contexts))
 
 
-def layout_rounds(model, kv_format=None, layout="striped_contiguous", pages_per_block=256, topology="ocp"):
-    """rounds_fn for Clock: exact phase A rounds of b equal requests (layer-major, dense) from the layout."""
-    from ..device.config import load
-    from ..frontend.kv.formats import parse_format
-    from ..frontend.kv.layouts import LAYOUTS
-    from ..frontend.kv.tensors import Shape
-    from .geometry import GIB
-    base = load(topology)
-    blocks = max(1, math.ceil(512 * GIB / (base.units * base.page_bytes * pages_per_block)))
-    cfg = load(topology, pages_per_block=pages_per_block, blocks_per_plane=blocks)
-    tensors = parse_format(kv_format or "bf16", model.head_dim, model.q_heads // model.kv_heads).tensors
-    cache = {}
-
-    def rounds(b, ctx):
-        if (b, ctx) not in cache:
-            lay = LAYOUTS[layout](cfg, Shape(model.layers, model.kv_heads * b, model.head_dim, ctx), tensors=tensors)
-            layers = [0] if layout.startswith("striped") else range(model.layers)
-            worst = 0
-            for layer in layers:
-                lpas = [lay.lpa_array(layer, np.repeat(np.arange(lay.shape.kv_heads), lay.block_counts[t]),
-                                      np.full(lay.shape.kv_heads * lay.block_counts[t], t),
-                                      np.tile(np.arange(lay.block_counts[t]), lay.shape.kv_heads))
-                        for t in range(len(lay.tensors))]
-                worst = max(worst, int(np.bincount(np.concatenate(lpas) % cfg.units).max()))
-            cache[b, ctx] = worst
-        return cache[b, ctx]
-    return rounds
-
-
 # --------------------------------------------------------------------------------------------
 # Calibration directly against frontend + rounds backend (no CLI or CSV files)
 
@@ -314,7 +278,7 @@ def _parse_device_overrides(device):
 
 
 def phase_a(directory, model, gpu, kv_format, batch, context, *, mode="dense", generation=None, device=(),
-            alloc="layer_major", partition="none", kv_spec=None):
+            alloc=None, partition="none", kv_spec=None):
     """Run frontend trace generation + rounds backend directly in memory (no ``hbf.cli`` or CSVs)."""
     from ..backends.rounds.analysis import analyze_trace
     from ..device.config import load
@@ -353,7 +317,7 @@ def phase_a(directory, model, gpu, kv_format, batch, context, *, mode="dense", g
     if k5_hook is not None:
         k5_hook.enrich_generation(fmt, mode, gen)
 
-    if alloc != "layer_major" and kv_spec_obj is None:
+    if alloc is not None and kv_spec_obj is None:
         spec = BatchSpec(tuple(BatchRequest(context, 0) for _ in range(batch)),
                          alloc, partition, "striped_contiguous")
         per_request = Shape(model_spec.layers, model_spec.kv_heads, model_spec.head_dim, context)
@@ -484,9 +448,9 @@ def _fit_calibration(root, inputs, model, gpu, kv_format, mode, generation, cont
     b = snapshot_batch or max(batches)
     grouped = bool(kv_spec or load_model(model).layer_pattern)
     snap_policy = {"hbm_decode": "packed"}.get(policy, policy)
-    snap_policy = snap_policy if (not grouped and snap_policy in ("packed", "dedicated", "vllm_pool")) else "layer_major"
+    snap_policy = snap_policy if (not grouped and snap_policy in ("packed", "dedicated", "vllm_pool")) else None
     snap_part = partition if snap_policy in ("packed", "dedicated") else "none"
-    if mode == "dense" and snap_policy == "layer_major" and b in dense:
+    if mode == "dense" and snap_policy is None and b in dense:
         snapshot = dense[b]
     else:
         snapshot = phase_a(root, model, gpu, kv_format, b, context, mode=mode, generation=generation,

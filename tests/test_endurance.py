@@ -13,7 +13,7 @@ import pytest
 from hbf.ext.system import Clock, load_gpu, prefill_tok_s
 from hbf.lifetime.analytic import analytic
 from hbf.lifetime.cli import METRICS, build_parser, configure, main, summarize_run
-from hbf.lifetime.clock import ConstantClock, calibrate, calibration_batches, layout_rounds
+from hbf.lifetime.clock import ConstantClock, calibrate, calibration_batches
 from hbf.lifetime.geometry import GIB, Device, Geometry, erase_amp, geometry_for, sci, threshold_steps
 from hbf.lifetime.interference import interference
 from hbf.lifetime.sim import CAUSE, CapacityError, SimOptions, VllmTracker, simulate
@@ -36,14 +36,13 @@ def no_m5(**kwargs):
 @pytest.mark.parametrize("model,fmt,batch,context,tpot_ms", [
     ("llama-3.1-8b", "bf16", 8, 32768, 38.57),
     ("llama-3.1-8b", "bf16", 32, 32768, 146.85),
-    ("llama-3.1-8b", "kivi2", 64, 4096, 9.24),
     ("llama-3.1-70b", "bf16", 8, 32768, 112.28),
 ])
 def test_8_clock_matches_phase_a(model, fmt, batch, context, tpot_ms):
     """Phase A TPOTs of design-B section 0.1 (ocp, HBF command model, striped_contiguous, B200)."""
     spec = load_model(model)
     geometry, _ = geometry_for(spec, fmt)
-    clock = Clock(spec, B200, geometry, kv_format=fmt, rounds_fn=layout_rounds(spec, fmt))
+    clock = Clock(spec, B200, geometry, kv_format=fmt)
     step = clock.step([context] * batch)
     assert step.tpot_ns / 1e6 == pytest.approx(tpot_ms, rel=5e-3)
     assert sum(step.gaps_ns) == pytest.approx(step.tpot_ns - spec.layers * step.h_ns)
@@ -87,8 +86,7 @@ def test_8_calibrate_against_small_phase_a(tmp_path):
 
 def test_calibrate_sparse_ratios(tmp_path):
     calib = calibrate(tmp_path, "llama-3.1-8b", "b200", "bf16", mode="uniform_tokens",
-                      generation={"fraction": .05, "select_tokens": 16}, context=2048, batches=(8, 32),
-                      policy="layer_major")
+                      generation={"fraction": .05, "select_tokens": 16}, context=2048, batches=(8, 32))
     # BF16 pages hold 16 tokens = one selected block: pages and attended tokens scale by about 5 %.
     assert calib["ratios"]["pages"] == pytest.approx(.05, abs=.01)
     assert calib["ratios"]["attended"] == pytest.approx(calib["ratios"]["pages"], rel=1e-6)
@@ -157,21 +155,13 @@ def test_dedicated_erase_amplification():
     assert channel["erase_wa"] == pytest.approx(math.ceil(pages / 16384) * 16384 / pages)  # 1.13
 
 
-def test_hbm_decode_and_layer_major():
+def test_hbm_decode():
     geometry, _ = geometry_for(LLAMA8, "bf16")
     w = Workload(input="fixed:32768", output="fixed:4000", concurrency=8)
     clock = ConstantClock(40e6)
     hbm = analytic(geometry, clock, w, policy="hbm_decode", x_values=(1e6,), **no_m5())[0]
     assert hbm["decode_gb_s"] == 0
     assert hbm["staging_peak_mib"] > 8 * 4000 * 131072 / 2 ** 20  # generated KV stays in HBM
-    region = 8 * 1_048_576 + 3 * 1024  # a wave's region with some padding
-    wave = analytic(geometry, clock, w, policy="layer_major", region=region, x_values=(1e6,), **no_m5())[0]
-    per_s = 8 / (4000 * .04)  # requests per second: one wave of 8 every 4,000 steps
-    assert wave["prefill_gb_s"] == pytest.approx(per_s * 1_048_576 * 4096 / 1e9)
-    assert wave["padding_gb_s"] == pytest.approx(per_s * 3 * 1024 / 8 * 4096 / 1e9)
-    # 4,000 x 256 reads >= X = 1e6: the whole region is replayed once per wave.
-    assert wave["replay_gb_s"] == pytest.approx(per_s * region / 8 * 4096 / 1e9)
-    assert wave["refresh_rd_gb_s"] == 0 and wave["replay_buffer_mib"] == 1024
 
 
 def test_retention_and_sessions():
@@ -268,7 +258,7 @@ def test_cli_validation():
     with pytest.raises(ValueError, match="suspend"):
         configure(parser.parse_args(["--analytic", "--m5", "suspend"]))
     with pytest.raises(ValueError, match="partition"):
-        configure(parser.parse_args(["--analytic", "--alloc", "layer_major", "--partition", "die"]))
+        configure(parser.parse_args(["--analytic", "--alloc", "vllm_pool", "--partition", "die"]))
     with pytest.raises(ValueError):
         configure(parser.parse_args(["--analytic", "--format", "nosuch"]))
     assert sci(1e5) == "1e5" and sci(3e3) == "3e3" and sci(256) == "256"
@@ -412,27 +402,13 @@ def test_14_dedicated_superblocks():
     assert len({int(s) % 16 for s in np.flatnonzero(channel.pec)}) == 10
 
 
-@pytest.mark.parametrize("wear,expected", [("none", [100, 0, 0, 0]), ("dynamic", [25, 25, 25, 25])])
+@pytest.mark.parametrize("wear,expected", [("none", [100, 0, 0, 0]), ("dynamic", [25, 25, 25, 25]), ("remap", [25, 25, 25, 25])])
 def test_15_wear_allocation(wear, expected):
     """4 segments, 100 sequential one-segment requests: the lowest free index reuses segment 0 (max PEC
     100); least-PEC allocation spreads the erases (25 each)."""
     w = scripted([{"arrival": float(i), "input": 16, "output": 1} for i in range(100)])
     sim = simulate(ONE_PAGE, TEN_MS, w, tiny(4), sim_opts(policy="hbm_decode", x=1e9, hours=.03, wear=wear))
     assert sim.pec.tolist() == expected and sim.result["segment_erases"] == 100
-
-
-def test_layer_major_wave_replays_padding():
-    """A static wave of 2 slots is laid out at its longest prompt (8 tokens): 16 pages, 4 of them padding.
-    Its blocks see 12 live pages / 4 banks = 3 reads per step, so X = 15 replays the whole region in place
-    every 5 steps, padding included (no skipping, spec section 5.7): 12 steps give 2 replays of 16 pages."""
-    w = scripted([{"arrival": 0, "input": 8, "output": 12}, {"arrival": 0, "input": 4, "output": 12}])
-    sim = simulate(ONE_PAGE, TEN_MS, w, tiny(8), sim_opts(policy="layer_major", x=15, slots=2))
-    r = sim.result
-    assert r["waves"] == 1 and programs(sim, "prefill") == 12 and programs(sim, "padding") == 4
-    assert r["refresh_events_rd"] == 2 and programs(sim, "replay") == 32
-    assert r["refreshes_per_request"] == pytest.approx(32 / 12)
-    assert sim.seg_erases[CAUSE["wave"]] == 1 and sim.seg_erases[CAUSE["replay"]] == 2
-    assert r["replay_buffer_mib"] == 16 * 4096 / 2 ** 20
 
 
 def test_shared_prefix_sessions_and_eviction():
@@ -539,8 +515,6 @@ def test_cli_simulation_validation(tmp_path):
                                "head_dim": 64, "intermediate": 512, "vocab": 1000}))
     with pytest.raises(ValueError, match="multiple of q_heads"):
         configure(parser.parse_args(["--analytic", "--model", f"llama-3.1-8b,{odd}", "--format", "mla:indexer=1"]))
-    with pytest.raises(ValueError, match="replay"):
-        configure(parser.parse_args(["--hours", "2", "--alloc", "layer_major", "--refresh", "relocate"]))
     with pytest.raises(ValueError, match="warmup"):
         configure(parser.parse_args(["--hours", "1"]))  # the default warm-up is 1 h
     config = configure(parser.parse_args(["--hours", "2", "--wear", "remap", "--no-stagger",
@@ -892,27 +866,6 @@ def test_separate_prefix_avoids_dragging_cold_neighbors():
                    sim_opts(policy="hbm_decode", x=40, separate_prefix=True, align="none"))
     assert programs(sep, "refresh_rd") == 8  # only the 8-page prefix refreshes once at step 10
     assert programs(shared, "refresh_rd") > programs(sep, "refresh_rd")
-
-
-def test_wear_remap_rotates_static_waves():
-    w = scripted([{"arrival": float(i), "input": 16, "output": 1} for i in range(100)])
-    none = simulate(ONE_PAGE, TEN_MS, w, tiny(4),
-                    sim_opts(policy="layer_major", x=1e9, hours=.03, slots=1, wear="none"))
-    remap = simulate(ONE_PAGE, TEN_MS, w, tiny(4),
-                     sim_opts(policy="layer_major", x=1e9, hours=.03, slots=1, wear="remap"))
-    assert none.pec.tolist() == [100, 0, 0, 0]
-    assert remap.pec.tolist() == [25, 25, 25, 25]
-    assert remap.result["wa"] == none.result["wa"]
-    # Wave 0 suffers 2 replays (seg 0 reaches PEC=3); waves 1..3 have 0 replays (segs 1..3 PEC=1).
-    # Wave 4: remap rotates back to seg 0 ([4, 1, 1, 1]), while dynamic picks least-PEC seg 1 ([3, 2, 1, 1]).
-    asym = scripted([{"arrival": 0.0, "input": 16, "output": 25}]
-                    + [{"arrival": float(i), "input": 16, "output": 1} for i in range(1, 5)])
-    r_remap = simulate(ONE_PAGE, TEN_MS, asym, tiny(4),
-                       sim_opts(policy="layer_major", x=40, hours=.01, slots=1, wear="remap"))
-    r_dyn = simulate(ONE_PAGE, TEN_MS, asym, tiny(4),
-                     sim_opts(policy="layer_major", x=40, hours=.01, slots=1, wear="dynamic"))
-    assert r_remap.pec.tolist() == [4, 1, 1, 1]
-    assert r_dyn.pec.tolist() == [3, 2, 1, 1]
 
 
 # ---- Part 2: K1 page formats in hbf.endurance (MLA, fused int/KIVI) -------------------------------

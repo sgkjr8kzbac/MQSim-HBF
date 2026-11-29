@@ -4,7 +4,7 @@ import math
 
 import numpy as np
 
-from ..geometry import region_pages, resolve_prefill_tok_s
+from ..geometry import resolve_prefill_tok_s
 from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION, CapacityError
 
 
@@ -326,12 +326,6 @@ class _OpsMixin:
     def _admit_pending(self):
         self.queue.extend(self.stream.arrived(self.t))
         w = self.workload
-        if self.opt.policy == "layer_major":
-            if not self.n_running:
-                if self.region:
-                    self._end_wave()
-                self._start_wave()
-            return
         if w.arrival == "closed" and not w.sessions:
             while self.n_running + len(self.queue) < self.cap:
                 self.queue.append(self.stream.closed_new(self.t))
@@ -344,80 +338,6 @@ class _OpsMixin:
                 return
             self.queue.pop(0)
         self.blocked = None
-
-    # ---- layer-major waves -------------------------------------------------------------------
-    def _region_span(self, prompt):
-        """Pages a wave writes: phase A's striped layout of H x slots heads at the longest prompt."""
-        if prompt not in self.region_cache:
-            if hasattr(self.geo, "region_span"):
-                span = self.geo.region_span(self.cap, prompt, self.dev.pages_per_block, topology=self.dev.topology)
-            elif self.model is not None:
-                span = region_pages(self.model, self.geo.tensors, self.cap, prompt, self.dev.pages_per_block,
-                                    topology=self.dev.topology)
-            else:  # no model (tests): every per-head stream padded to whole pages
-                per = sum(int(-(-(hi - lo)[0] // tpp)) for spec, tpp in zip(self.geo.hbf, self.geo.tpp)
-                          for lo, hi in [self.geo.window(spec, np.array([prompt]))])
-                span = float(self.cap * self.geo.layers * self.geo.heads * per)
-            self.region_cache[prompt] = span
-        return self.region_cache[prompt]
-
-    def _start_wave(self):
-        w = self.workload
-        reqs = self.queue[:self.cap]
-        del self.queue[:len(reqs)]
-        while len(reqs) < self.cap and w.arrival == "closed" and not w.sessions:
-            reqs.append(self.stream.closed_new(self.t))
-        if not reqs:
-            return
-        prompts = [((r.prefix_tokens or w.prefix_tokens) if r.prefix >= 0 else 0) + r.history + r.input for r in reqs]
-        span = self._region_span(max(prompts))
-        need = math.ceil(span / self.P - 1e-9)
-        if self.free_count[0] < need:
-            self._reclaim(0, force=True, target=lambda: self.free_count[0] >= need)
-        if self.free_count[0] < need:
-            raise CapacityError(f"A wave region of {span:.0f} pages needs {need} segments, "
-                                f"{self.free_count[0]} are free")
-        self.region = [self._take(0) for _ in range(need)]
-        fills, left = [], span
-        for s in self.region:
-            self._erase(s, "wave")
-            self.state[s], self.owner[s] = FULL, -2
-            self.fill[s] = min(float(self.P), left)
-            fills.append(self.fill[s])
-            left -= self.fill[s]
-        real = 0.0
-        for req, prompt in zip(reqs, prompts):
-            pages = self.pages(prompt)
-            real += pages
-            e = self._new_entry(PRIVATE, 0, prompt)
-            for s, f in zip(self.region, fills):
-                k = pages * f / span
-                self.live[s] += k
-                self.part_live[0] += k
-                self.e_pages[e] += k
-                self._row(e, s, k)
-            self.e_readers[e] = 1.0
-            slot = self.free_slots.pop()
-            self.sl_on[slot], self.sl_req[slot], self.sl_entry[slot], self.sl_prefix[slot] = True, req, e, -1
-            self.sl_ctx[slot], self.sl_end[slot], self.sl_gen[slot] = prompt, prompt + req.output, 0
-            self.sl_part[slot], self.sl_staged[slot], self.sl_dead[slot] = 0, 0.0, 0.0
-            self.n_running += 1
-            self.n["admitted"] += 1
-            if self.opt.prefill == "colocated":
-                dt = self.opt.stacks * prompt / resolve_prefill_tok_s(
-                    self.model, self.gpu, prompt, prefill_rate=self.opt.prefill_rate)
-                self.prefill_dt += dt
-                self.acc["prefill_s"] += dt
-        self._program("prefill", real)
-        self._program("padding", span - real)
-        self.stack_programs[0] += span
-        self.n["waves"] += 1
-
-    def _end_wave(self):
-        for s in self.region:
-            self.owner[s] = -1
-            self._release(s)
-        self.region = []
 
     # ---- refresh and reclaim -----------------------------------------------------------------
     def _refresh(self, s, cause):

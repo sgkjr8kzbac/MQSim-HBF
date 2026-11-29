@@ -1064,16 +1064,3 @@ class KVGeometry:
         per_layer = self.layer_demand(ctx, hbm_tokens)
         keys = ("burst_bytes", "hbm_bytes", "attended_tokens", "attended_elements", "hbf_elements", "dequant_ops")
         return {k: sum(row[k] for row in per_layer) / self.layers for k in keys}
-
-    def region_span(self, slots, prompt, pages_per_block=256, topology="ocp"):
-        """Pages a ``layer_major`` wave writes under ``GroupedLayout`` (striped)."""
-        from ...device.config import load
-        from ...frontend.kv.tensors import Shape
-        from ...lifetime.geometry import GIB
-        base = load(topology)
-        blocks = max(1, math.ceil(512 * GIB / (base.units * base.page_bytes * pages_per_block)))
-        cfg = load(topology, pages_per_block=pages_per_block, blocks_per_plane=blocks)
-        head_dim = max((s.dims for s in self.tensors), default=128)
-        lay = GroupedLayout(cfg, Shape(self.layers, self.heads * slots, head_dim, int(prompt)),
-                            self.spec, self._default_tensors or (), requests=slots, intra="striped")
-        return float(lay.span)

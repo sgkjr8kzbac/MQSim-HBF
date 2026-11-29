@@ -17,7 +17,7 @@ from ..frontend.trace.requests import (
 )
 from ..util import write_table
 from .analytic import analytic
-from .clock import ConstantClock, ReadTimeClock, calibrate, layout_rounds
+from .clock import ConstantClock, ReadTimeClock, calibrate
 from .geometry import CAUSES, PARTITIONS, POLICIES, Device, geometry_for, sci
 from .interference import MODES as M5_MODES
 from .report import report_lines, sim_report_lines
@@ -69,7 +69,7 @@ def build_parser():
     parser.add_argument("--seed", type=int, default=1,
                         help="seed of the request stream (simulation) and of the calibration snapshot's selection")
     parser.add_argument("--alloc", choices=POLICIES, default="packed",
-                        help="allocation policy: packed (default), dedicated, layer_major (static waves), "
+                        help="allocation policy: packed (default), dedicated, "
                              "hbm_decode (generated KV stays in HBM), vllm_pool (not legal as specified)")
     parser.add_argument("--partition", choices=tuple(PARTITIONS), default="none",
                         help="segments per request group: none (1,024-bank superblocks), channel (64), die (16)")
@@ -166,9 +166,8 @@ def build_parser():
                           "ideal (as dynamic; max PEC reported as AVGPEC), remap (cyclic zone remap, "
                           "spec section 11.4.1)")
     sim.add_argument("--refresh", choices=REFRESH, default="auto",
-                     help="read-disturb and retention refresh: relocate live pages (auto for packed, dedicated, "
-                          "hbm_decode, vllm_pool) or replay the segment in place (spec section 5.7; auto for "
-                          "layer_major)")
+                     help="read-disturb and retention refresh: relocate live pages (auto) "
+                          "or replay the segment in place (spec section 5.7)")
     sim.add_argument("--refresh-idle", choices=("relocate", "evict"), default="relocate",
                      help="idle cached entries in a refreshed segment: relocate (default) or drop them")
     sim.add_argument("--reclaim", choices=("evict", "compact"), default="evict",
@@ -215,7 +214,7 @@ def build_parser():
                      help="shortest quantum as a share of the fastest segment's threshold in steps "
                           "(default 0.01: a refresh is at most 1%% of X late)")
     sim.add_argument("--slots", type=int,
-                     help="running requests at most (layer_major: slots per wave; default --concurrency or "
+                     help="running requests at most (default --concurrency or "
                           "--max-batch)")
     sim.add_argument("--align", choices=("row", "none"), default="row",
                      help="packed: start each new entry on a row (default)")
@@ -248,8 +247,6 @@ def configure(args):
             raise ValueError("--report-s and --quantum-s must be positive and --rd-slack in [0, 1)")
         if (args.low_watermark is not None and args.low_watermark < 1) or (args.slots is not None and args.slots < 1):
             raise ValueError("--low-watermark and --slots must be positive")
-        if args.alloc == "layer_major" and args.refresh == "relocate":
-            raise ValueError("layer_major regions are refreshed in place: use --refresh replay or auto")
         if args.block_tokens is not None and args.block_tokens < 1:
             raise ValueError("--block-tokens must be positive")
         if args.free_order != "fresh" and not args.free_order.startswith("shuffled:"):
@@ -302,7 +299,7 @@ def configure(args):
         raise ValueError("--read-share must be in (0, 1]")
     if args.partition != "none" and args.alloc not in ("packed", "dedicated", "hbm_decode"):
         raise ValueError("--partition applies to packed, dedicated and hbm_decode")
-    if args.stack_policy != "none" and args.stacks > 1 and args.alloc in ("layer_major", "vllm_pool"):
+    if args.stack_policy != "none" and args.stacks > 1 and args.alloc == "vllm_pool":
         raise ValueError(
             f"--stack-policy {args.stack_policy} with --stacks {args.stacks} does not support "
             f"--alloc {args.alloc}; use packed, dedicated, or hbm_decode"
@@ -413,15 +410,13 @@ def make_clock(config, model, kv_format, workload, directory):
     link_kw = dict(ucie_grade=config.get("ucie_grade"), host_channels=host_channels,
                    shared_link_gb_s=config.get("shared_link_gb_s"))
     if not config["calibrate"]:
-        rounds_fn = (layout_rounds(model, kv_format, topology=topology)
-                     if config["policy"] == "layer_major" and not hasattr(geometry, "spec") else None)
         if use_tpot:
             tpot_cls = REGISTRY.get_clock("tpot")
-            return tpot_cls(model, config["gpu"], geometry, rounds_fn=rounds_fn,
+            return tpot_cls(model, config["gpu"], geometry,
                             read_ns=config["read_ns"], banks=banks, stacks=config["stacks"], selection=selection,
                             kv_format=fmt.name, options=config["options"], **link_kw), geometry, None
         rt_cls = REGISTRY.get_clock("read_time")
-        return rt_cls(geometry, model.layers, rounds_fn=rounds_fn,
+        return rt_cls(geometry, model.layers,
                       read_ns=config["read_ns"], banks=banks, stacks=config["stacks"], **link_kw), geometry, None
     cache = config["calibration_dir"] or Path(directory) / "calibration"
     calib = calibrate(cache, model.name, config["gpu_name"], kv_format, mode=config["mode"],
