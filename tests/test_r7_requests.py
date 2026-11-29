@@ -268,3 +268,23 @@ def test_lifetime_cli_requests_csv_dense_sparse_and_toml(tmp_path):
     out_toml = tmp_path / "run_toml"
     lifetime_main([str(toml_path), "--output", str(out_toml)])
     assert (out_toml / "endurance_summary.csv").is_file()
+
+
+def test_mooncake_requests_without_hash_ids_do_not_hide_the_shared_root(tmp_path):
+    """F3: a request with no hash_ids must not stop the root block shared by every hashed request from
+    being recognised, which used to put all requests into one prefix group and one session."""
+    rows = [[1, 10, 11], [1, 10, 11, 12], [1, 20, 21], [1, 20]]
+
+    def groups(with_empty):
+        lines = [{"timestamp": 100 * i, "input_length": 512 * len(h), "output_length": 8, "hash_ids": h}
+                 for i, h in enumerate(rows)]
+        if with_empty:
+            lines.append({"timestamp": 500, "input_length": 300, "output_length": 8, "hash_ids": []})
+        path = tmp_path / f"mc-{with_empty}.jsonl"
+        path.write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
+        recs = import_mooncake_jsonl(path, prefix_mode="conversation")[:len(rows)]
+        return [r.prefix_id for r in recs], [r.session_id for r in recs]
+
+    assert groups(with_empty=True) == groups(with_empty=False)
+    prefix_ids, _ = groups(with_empty=False)
+    assert len(set(prefix_ids)) == 2

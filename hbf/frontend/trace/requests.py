@@ -619,12 +619,13 @@ def _mooncake_prefix_keys(hash_lists, prefix_mode, min_prefix_count):
     for hashes in hash_lists:
         for k in range(1, len(hashes) + 1):
             prefix_counts[hashes[:k]] += 1
+    hashed = sum(1 for hashes in hash_lists if hashes)  # requests without hash_ids take no part in grouping
     for i, hashes in enumerate(hash_lists):
         if not hashes:
             continue
-        # Separate conversation session ID from universal root system-prompt blocks shared by all n requests.
+        # Separate conversation session ID from universal root system-prompt blocks shared by all hashed requests.
         u = 0
-        while u < len(hashes) and n > 1 and prefix_counts[hashes[:u + 1]] == n:
+        while u < len(hashes) and hashed > 1 and prefix_counts[hashes[:u + 1]] == hashed:
             u += 1
         if u < len(hashes) and prefix_counts[hashes[:u + 1]] >= min_prefix_count:
             session_keys[i] = hashes[:u + 1]
@@ -638,7 +639,8 @@ def _mooncake_prefix_keys(hash_lists, prefix_mode, min_prefix_count):
                     break
         else:  # "conversation"
             k = 1
-            while k < len(hashes) and prefix_counts[hashes[:k]] == n and prefix_counts[hashes[:k + 1]] >= min_prefix_count:
+            while (k < len(hashes) and prefix_counts[hashes[:k]] == hashed
+                   and prefix_counts[hashes[:k + 1]] >= min_prefix_count):
                 k += 1
             base_c = prefix_counts[hashes[:k]]
             while k < len(hashes) and prefix_counts[hashes[:k + 1]] == base_c:

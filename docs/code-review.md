@@ -156,7 +156,7 @@
 
 ### F. 可能的问题（会改变输出）
 
-这两项在 `claude/code-cleanup` 上没有改，改在另一个分支 `claude/code-cleanup-fixes`（基于 `claude/code-cleanup`）上，每项先写一个能复现问题的测试，确认它在旧代码上失败，再修。这样 `claude/code-cleanup` 保持“不改输出”，可以直接合并；修 bug 的分支要不要合，由你决定。
+这几项在 `claude/code-cleanup` 上没有改，改在另一个分支 `claude/code-cleanup-fixes`（基于 `claude/code-cleanup`）上，每项先写一个能复现问题的测试，确认它在旧代码上失败，再修。这样 `claude/code-cleanup` 保持“不改输出”，可以直接合并；修 bug 的分支要不要合，由你决定。
 
 修 bug 分支的验证：两个新测试先在旧代码上确认失败；合并第三轮之后（`9acb32a`）的全量 pytest 是 689 passed、1 skipped、3 xfailed（比基线多的 2 项就是这两个新测试）；21 组运行和 576 组权重对照与清理分支相同（这些情况都不满足 F1、F2 的触发条件）。
 
@@ -164,7 +164,7 @@
 |---|---|---|---|
 | F1 | `evaluate()` 里 `link_bytes_l` | 权重在轨迹里（`weights_in_trace`）时，共享链路下限按 `burst_bytes × stacks` 计算，其中的 KV 部分乘的是 stacks；权重不在轨迹里时，KV 乘的是 `scale = B / ceil(B/N)`。B 能被 N 整除时两者相等；不能整除时，前者把 KV 多算了一点 | 只在同时满足“设了 `--shared-link-gb-s`、`--weights hbf/split`、B 不能被 stacks 整除”时出现，结果偏保守。**已在 `claude/code-cleanup-fixes` 改为 `kv_burst_l × scale + 该层权重总字节`**，与权重不在轨迹里时一致；B 能整除或 `all_stacks` 时结果不变。新测试 `test_shared_link_floor_with_weights_in_trace_scales_kv_by_batch_share`（B=30、N=4）在旧代码上差 5000 ns/层，修后通过 |
 | F2 | `lifetime/analytic.py` 的 `analytic` | 批大小用不动点迭代求（最多 40 轮）。若 40 轮内不收敛（例如在两个值之间来回跳），循环结束时 `b` 已更新为新值，而 `step`、`tpot` 仍是按上一轮的 `b` 算的，两者对不上 | 只在迭代不收敛时出现，没有遇到过。**已在 `claude/code-cleanup-fixes` 改为不收敛时按最后的 `b` 重算一次 `step`**，收敛的情况结果不变。新测试用一个批大小超过阈值时 TPOT 骤降的时钟，让 Poisson 负载的 `b` 在 1 和 10 之间来回跳，在旧代码上失败，修后通过 |
-| F3 | `frontend/trace/requests.py` 的 Mooncake 前缀分组（第四轮发现） | “所有请求共享的根块”（系统提示词）用全部请求数 `n` 判断。只要有请求没有 `hash_ids`，根块的计数就永远小于 `n`，根块认不出来，所有请求都被分进同一个前缀组和同一个会话：合成轨迹（3000 个请求，10% 没有 `hash_ids`）只分出 1 组，同一轨迹去掉这 10% 后分出 353 组 | 只在轨迹里有空 `hash_ids` 的请求时出现。改法：分母改用有 `hash_ids` 的请求数（没有 `hash_ids` 的请求本来就不参与前缀分组，与 docstring 的意图一致） |
+| F3 | `frontend/trace/requests.py` 的 Mooncake 前缀分组（第四轮发现） | “所有请求共享的根块”（系统提示词）用全部请求数 `n` 判断。只要有请求没有 `hash_ids`，根块的计数就永远小于 `n`，根块认不出来，所有请求都被分进同一个前缀组和同一个会话：合成轨迹（3000 个请求，10% 没有 `hash_ids`）只分出 1 组，同一轨迹去掉这 10% 后分出 353 组 | 只在轨迹里有空 `hash_ids` 的请求时出现。**已在 `claude/code-cleanup-fixes` 改为用有 `hash_ids` 的请求数作分母**（没有 `hash_ids` 的请求本来就不参与前缀分组，与 docstring 的意图一致）。新测试 `test_mooncake_requests_without_hash_ids_do_not_hide_the_shared_root` 在旧代码上失败，修后通过；没有空 `hash_ids` 的合成轨迹 21 种参数组合的结果不变，带空值的那份从 1 组变为 236 组 |
 
 ### D. 审查覆盖范围
 
