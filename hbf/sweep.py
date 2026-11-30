@@ -116,7 +116,7 @@ class Tool:
 
 TOOLS = {
     "analysis": Tool("hbf.cli", build_run_parser, configure, _analysis_check, _analysis_execute, lambda: METRICS,
-                     ("--analysis-only",), ("output", "help", "analysis_only")),
+                     ("--analysis-only",), ("output", "help", "analysis_only", "backend", "hbfsim_die_blocking")),
     "endurance": Tool("hbf.lifetime.cli", lambda: _endurance().build_parser(), lambda args: _endurance().configure(args),
                       _endurance_check, _endurance_execute, lambda: _endurance().METRICS, (), ("output", "help")),
 }

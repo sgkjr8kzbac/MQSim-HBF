@@ -29,7 +29,8 @@ RUN_KEY_MAP = {
     "trace.plane_groups": "plane_group",
     **_section_keys("kv", "model layers heads head_dim context format tensors layout density"),
     **_section_keys("placement", "batch stacks contexts generated check_writes"),
-    **_section_keys("backend", "analysis_only hbf_write write_order"),
+    **_section_keys("backend", "analysis_only hbf_write write_order hbfsim_die_blocking"),
+    "backend.name": "backend",
     **_section_keys("ext.system", "gpu selection"),
     **_section_keys("ext.kv_terms", "kv_spec select_static reuse query_groups full_tensors"),
     **config_keys(BatchSpec, "placement"),
@@ -172,10 +173,18 @@ def config_to_run_argv(config):
     key_map = _run_key_map()
     for dotted, value in flatten_config(config).items():
         if dotted == "backend.name":
-            if value == "rounds":
-                argv.append("--analysis-only")
-            elif value not in ("mqsim", None):
-                raise ValueError(f"Unknown backend.name {value!r}: choose 'rounds' or 'mqsim'")
+            if value in ("rounds", "mqsim", "hbfsim"):
+                argv += ["--backend", value]
+            elif value is not None:
+                raise ValueError(f"Unknown backend.name {value!r}: choose 'rounds', 'mqsim', or 'hbfsim'")
+            continue
+        if dotted == "backend.hbfsim_die_blocking":
+            if value is True:
+                argv.append("--hbfsim-die-blocking")
+            elif value is False:
+                argv.append("--no-hbfsim-die-blocking")
+            elif value is not None:
+                raise ValueError(f"backend.hbfsim_die_blocking must be a boolean, got {value!r}")
             continue
         if dotted.startswith("lifetime."):
             continue
@@ -256,7 +265,7 @@ def _resolved_system_ext(gpu_name, options, *, selection=None):
 
 def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, physical, tensors,
                         plane_groups, prefill_layout, protocol, system, kv_format, requests,
-                        check_writes, kv_spec, backend_name):
+                        check_writes, kv_spec, backend_name, *, hbfsim_die_blocking=None):
     """Build the structured resolved config dict written to ``config.json`` for every run."""
     from dataclasses import asdict
     from .device.config import topology_name
@@ -325,9 +334,11 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
             "flush_order": placement("flush_order", "rotate"),
             "check_writes": check_writes,
         },
-        "backend": {
-            "name": backend_name,
-        },
+        "backend": (
+            {"name": backend_name, "hbfsim_die_blocking": bool(hbfsim_die_blocking)}
+            if backend_name == "hbfsim" and hbfsim_die_blocking is not None
+            else {"name": backend_name}
+        ),
         "ext": {
             "system": None if system is None else _resolved_system_ext(
                 system["gpu"].name, system["options"], selection=system["selection"],
@@ -461,32 +472,42 @@ def default_run_dir(prefix=""):
 
 
 def summarize_check(directory):
-    """Compare rounds estimate (analysis_steps.csv) against MQSim (steps.csv) in ``directory``."""
+    """Compare rounds estimate (analysis_steps.csv) against event-level backend (steps.csv) in ``directory``."""
     directory = Path(directory)
     with (directory / "analysis_steps.csv").open(newline="") as stream:
         est_by_step = {
             int(row["step"]): row for row in csv.DictReader(stream) if row.get("group", "1") == "1"
         }
     with (directory / "steps.csv").open(newline="") as stream:
-        mq_rows = [row for row in csv.DictReader(stream) if int(row["step"]) >= 0]
+        reader = csv.DictReader(stream)
+        fieldnames = reader.fieldnames or ()
+        ev_rows = [row for row in reader if int(row["step"]) >= 0]
+    if "hbfsim_ns" in fieldnames and "mqsim_ns" not in fieldnames:
+        time_col = "hbfsim_ns"
+        backend = "hbfsim"
+    else:
+        time_col = "mqsim_ns"
+        backend = "mqsim"
     comparisons = []
-    for mq in mq_rows:
-        step = int(mq["step"])
-        mq_ns = float(mq["mqsim_ns"])
+    for ev in ev_rows:
+        step = int(ev["step"])
+        ev_ns = float(ev[time_col])
         est_row = est_by_step.get(step, {})
         est_batches = float(est_row["est_batches_ns"]) if est_row.get("est_batches_ns") not in (None, "") else None
         est_ns = float(est_row["est_ns"]) if est_row.get("est_ns") not in (None, "") else None
         bound_ns = float(est_row["bound_ns"]) if est_row.get("bound_ns") not in (None, "") else None
-        rel_err = (est_batches - mq_ns) / mq_ns if (est_batches is not None and mq_ns > 0) else None
+        rel_err = (est_batches - ev_ns) / ev_ns if (est_batches is not None and ev_ns > 0) else None
         comparisons.append({
             "step": step,
-            "read_pages": int(mq["read_pages"]),
-            "mqsim_ns": mq_ns,
+            "read_pages": int(ev["read_pages"]),
+            time_col: ev_ns,
             "est_batches_ns": est_batches,
             "est_ns": est_ns,
             "bound_ns": bound_ns,
             "rel_error": rel_err,
         })
     summary = {"directory": str(directory.resolve()), "steps": comparisons}
+    if backend != "mqsim":
+        summary["backend"] = backend
     (directory / "check.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary

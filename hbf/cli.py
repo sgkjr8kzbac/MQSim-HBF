@@ -171,14 +171,27 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
              input_csv=None, physical=False, tensors=None, plane_groups=(1,), prefill_layout=None,
              protocol=None, system=None, kv_format=None, requests=None, check_writes=False, kv_spec=None,
              skip_trace_files=False, hbf_write=False, write_order=None,
-             weights="hbm", weight_hbf_frac=None, weight_hbf_layers=None, model=None, stacks=1):
+             weights="hbm", weight_hbf_frac=None, weight_hbf_layers=None, model=None, stacks=1,
+             backend=None, hbfsim_die_blocking=True):
     """Schedule the accesses, write the mechanism analysis (with read-time estimates), and run
-    MQSim unless binary is None.
+    MQSim or HBFSim unless running rounds-only (``backend='rounds'`` or ``binary is None``).
 
     Single-request multi-plane MQSim runs without an imported trace auto-prefill the layout when
     ``prefill_layout`` is ``None`` (the default). ``requests`` is (requests per stack, KV heads per
     request) of a ``--batch`` emulation: an imported trace must use every request's heads.
     """
+    effective_backend = backend if backend is not None else ("rounds" if binary is None else "mqsim")
+    if effective_backend not in ("rounds", "mqsim", "hbfsim"):
+        raise ValueError(f"Unknown backend {effective_backend!r}: choose 'rounds', 'mqsim', or 'hbfsim'")
+    is_mqsim = effective_backend == "mqsim"
+    is_hbfsim = effective_backend == "hbfsim"
+    if is_hbfsim:
+        from .backends.hbfsim.run import validate_hbfsim_options
+        hbfsim_geom = validate_hbfsim_options(cfg, hbf_write=bool(hbf_write), physical=bool(physical))
+        if binary is None:
+            raise ValueError("backend='hbfsim' requires the compiled hbfsim binary")
+    else:
+        hbfsim_geom = None
     generation = {
         "steps": 1, "seed": 1, "fraction": .1, "count": 4, "unit": 0,
         "hot_fraction": .5, "hot_units": 1, "select_tokens": 16,
@@ -206,10 +219,10 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     if has_density and any(access.op == "W" for access in accesses):
         raise ValueError("Tensor density < 1 does not support write accesses")
     write_check = None
-    if placed and (check_writes or binary is not None):
+    if placed and (check_writes or is_mqsim):
         snapshot = layout.snapshot
         checked = check_write_order(cfg, snapshot) | {"kinds": snapshot.kinds}
-        if binary is not None:
+        if is_mqsim:
             if not checked["legal"]:
                 raise ValueError(f"Placement '{requests.allocation}' has an OCP section 5.4.1 illegal write history "
                                  "and cannot run on MQSim; use --alloc packed or --alloc dedicated")
@@ -245,12 +258,12 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             "overlap": so.overlap, "kv_consume": so.kv_consume} | system_option_extras(
             so, WeightOptions(weights, weight_hbf_frac, weight_hbf_layers), weights_in_trace=True)
     if prefill_layout is None:
-        prefill_layout = (binary is not None and cfg.planes > 1 and input_csv is None
+        prefill_layout = (is_mqsim and cfg.planes > 1 and input_csv is None
                           and not placed and mode != "write_then_read")
     if prefill_layout and any(access.op == "W" for access in accesses):
         raise ValueError("--prefill writes the whole layout; the accesses must not contain writes")
     # Step 1 (frontend): convert logical accesses to a validated address trace.
-    emit_placement_writes = bool(placed and binary is not None)
+    emit_placement_writes = bool(placed and is_mqsim)
     use_hbf_write = bool(hbf_write or write_order is not None or emit_placement_writes)
     expected_steps = range(generation["steps"]) if input_csv is None else ()
     trace_meta, chunk_stream = iter_trace(
@@ -258,9 +271,10 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         expected_steps=expected_steps, protocol=protocol, layout_name=layout_name,
         config_meta={"mode": mode, **generation} if input_csv is None else {"input_csv": str(input_csv)},
     )
-    prefill_weights = bool(has_weights and binary is not None and (prefill_layout or emit_placement_writes or cfg.planes > 1))
-    needs_schedule = (binary is not None or prefill_layout or emit_placement_writes
-                      or prefill_weights or any(access.op == "W" for access in accesses))
+    prefill_weights = bool(has_weights and is_mqsim and (prefill_layout or emit_placement_writes or cfg.planes > 1))
+    needs_schedule = (is_mqsim or (not is_hbfsim and (
+        prefill_layout or emit_placement_writes or prefill_weights or any(access.op == "W" for access in accesses)
+    )))
 
     weight_meta = None
     if has_weights:
@@ -280,7 +294,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             validator.feed(chunk)
             yield chunk
 
-    if skip_trace_files and not needs_schedule:  # stream: neither trace files nor a schedule need the chunks
+    chunks = None
+    if skip_trace_files and not needs_schedule and not is_hbfsim:  # stream: neither trace files nor an event backend need the chunks
         batches = []
         layer_rows, step_rows = analyze_trace(cfg, validated(chunk_stream), plane_groups, protocol, timing=True)
     else:
@@ -294,7 +309,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     dump(directory / "config.json", resolved_run_config(
         cfg, shape, layout_name, mode, generation, input_csv, physical, tensors, plane_groups,
         prefill_layout, protocol, system, kv_format, requests, check_writes, kv_spec,
-        "rounds" if binary is None else "mqsim",
+        effective_backend,
+        hbfsim_die_blocking=hbfsim_die_blocking if is_hbfsim else None,
     ))
     meta_doc = {
         "shape": asdict(shape), "layout": layout_name,
@@ -341,7 +357,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     report = ["# 本次运行", "", f"布局 `{layout_name}`，拓扑 `{topology_name(cfg)}`：{hierarchy}；"
               f"{'，'.join(switches)}。子批 {len(batches) if needs_schedule else subbatch_count(layer_rows, plane_groups)} 个。"
               "机制分析的页位置：static。", ""]
-    if unwritten and binary is not None:
+    if unwritten and is_mqsim:
         report += [f"有 {unwritten} 次读的页在本次运行中没有写过。OCP 规范对这种读返回错误 0x7（表 12）；"
                    "机制分析按静态位置计算时假定数据已在 HBF 中。需要 MQSim 按规范放置时请加 `--prefill`。", ""]
     if layer_rows:
@@ -366,7 +382,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     if kv_spec is not None:
         report += [f"KV 分组 `{kv_spec.name}` 的假设：", ""] + [f"- {note}" for note in kv_spec.notes] + [""]
     result = None
-    if binary is not None:
+    if is_mqsim:
         result = simulate(cfg, batches, directory, binary, physical=physical,
                           hbf_write=use_hbf_write, write_order=write_order)
         _, _, steps, stats = result
@@ -380,6 +396,37 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
                 continue
             report.append(f"| {row['step']} | {row['read_pages']} | {row['mqsim_ns']} | "
                           f"{'—' if row['mq_est_ns'] is None else row['mq_est_ns']} | {row['ideal_ns']:.0f} |")
+    elif is_hbfsim:
+        from .backends.hbfsim.convert import convert_trace
+        from .backends.hbfsim.run import simulate_batches
+        converted = convert_trace(
+            cfg, AddressTrace(meta=trace_meta, chunks=chunks), geom=hbfsim_geom, read_bytes="burst",
+        )
+        result = simulate_batches(
+            cfg, converted, directory, binary=binary,
+            die_blocking=bool(hbfsim_die_blocking),
+            match_core_bw=True,
+            initial_free_blocks_erased=True,
+            write_order=write_order,
+        )
+        _, _, h_steps, stats = result
+        est_by_step = {row["step"]: row for row in step_rows if row.get("group", 1) == 1}
+        report += ["## HBFSim", "",
+                   f"HBFSim 用时 {stats['wall_seconds']:.3f} s（die 阻塞：{'开' if hbfsim_die_blocking else '关'}）。", "",
+                   "| Step | 读页 | HBFSim ns | rounds 估算 ns | 理想 HBF ns |",
+                   "|---:|---:|---:|---:|---:|"]
+        for row in h_steps:
+            if row["step"] == -1:
+                report.append(f"| −1（prefill 写，不计入读） | 0 | {row['hbfsim_ns']:.1f} | — | — |")
+                continue
+            est_r = est_by_step.get(row["step"], {})
+            est_ns = est_r.get("est_batches_ns")
+            bound_ns = est_r.get("bound_ns")
+            report.append(
+                f"| {row['step']} | {row['read_pages']} | {row['hbfsim_ns']:.1f} | "
+                f"{'—' if est_ns is None else f'{est_ns:.0f}'} | "
+                f"{'—' if bound_ns is None else f'{bound_ns:.0f}'} |"
+            )
     (directory / "report.md").write_text("\n".join(report) + "\n")
     return result
 
@@ -474,8 +521,15 @@ def build_run_parser(prog="python -m hbf run"):
                              "whole senses the group's offset at the first command (an assumption)")
     parser.add_argument("--ucie-grade", type=int, choices=(1, 2, 3),
                         help="analysis: bound rounds by the host link (48/94/188 GB/s per channel)")
+    parser.add_argument("--backend", choices=("rounds", "mqsim", "hbfsim"), default=None,
+                        help="execution backend: rounds (analytic only), mqsim (default), or hbfsim "
+                             "(raw-physical C++ event simulator); config key [backend] name")
     parser.add_argument("--analysis-only", action="store_true",
-                        help="write the mechanism analysis without building or running MQSim")
+                        help="alias for --backend rounds: write the mechanism analysis without running "
+                             "an event-level simulator")
+    parser.add_argument("--hbfsim-die-blocking", action=argparse.BooleanOptionalAction, default=None,
+                        help="HBFSim only: enable/disable die-level program/erase blocking "
+                             "(0001-die-blocking patch; default on)")
     parser.add_argument("--output", type=Path)
     device = parser.add_argument_group("device parameters (defaults from hbf/configs/parameters.json; the OCP "
                                        "spec leaves them product specific)")
@@ -579,8 +633,24 @@ def _resolve_query_groups(args, model):
     return query_groups
 
 
+def resolve_backend(args, *, check_mode=False):
+    """Resolve effective backend ('rounds', 'mqsim', or 'hbfsim') and check flag consistency."""
+    explicit = getattr(args, "backend", None)
+    analysis_only = bool(getattr(args, "analysis_only", False))
+    if analysis_only and explicit not in (None, "rounds"):
+        raise ValueError(f"--analysis-only is an alias for --backend rounds and cannot be combined with --backend {explicit}")
+    backend = "rounds" if analysis_only else (explicit or "mqsim")
+    if check_mode and backend == "rounds":
+        raise ValueError("hbf check runs an event-level backend (mqsim or hbfsim) against rounds; "
+                         "do not pass --analysis-only or --backend rounds")
+    if getattr(args, "hbfsim_die_blocking", None) is not None and backend != "hbfsim":
+        raise ValueError("--hbfsim-die-blocking / --no-hbfsim-die-blocking applies only to --backend hbfsim")
+    return backend
+
+
 def configure(args):
     """Pipeline arguments from parsed command-line arguments (raises ValueError on bad input)."""
+    backend = resolve_backend(args)
     device_flags = {"aggregate_gb_s": args.aggregate_gb_s, "planes": args.planes, "plane_rule": args.plane_rule,
              "coalesce_ns": args.coalesce_ns, "read_plane_ns": args.read_plane_ns,
              "cache_read": args.cache_read or None, "read_ns": args.read_ns, "program_ns": args.program_ns,
@@ -589,6 +659,17 @@ def configure(args):
     # Only flags given on the command line override the topology's own settings (e.g. ocp).
     cfg = load(args.topology, batch_pages=args.batch_pages,
                **{key: value for key, value in device_flags.items() if value is not None})
+    if backend == "hbfsim":
+        from .backends.hbfsim.run import validate_hbfsim_options
+        validate_hbfsim_options(
+            cfg,
+            cache_read=bool(args.cache_read),
+            read_plane_ns=args.read_plane_ns,
+            coalesce_ns=args.coalesce_ns,
+            plane_rule=args.plane_rule,
+            hbf_write=bool(args.hbf_write),
+            physical=bool(args.physical),
+        )
     model = None
     if args.model is not None:
         from .models import load_model
@@ -684,7 +765,7 @@ def configure(args):
                       "stacks": args.stacks, "analysis_batch": per_stack, "selection": selection,
                       "kv_format": kv_format, "heads": heads}
     if tensors is not None and any(spec.density != 1 for spec in tensors):
-        if args.prefill or not args.analysis_only or args.mode == "write_then_read" or args.check_writes:
+        if args.prefill or backend != "rounds" or args.mode == "write_then_read" or args.check_writes:
             raise ValueError("Tensor density < 1 requires --analysis-only with no writes or --check-writes")
     requests = (per_stack, heads)
     not_placeable = (
@@ -719,6 +800,7 @@ def configure(args):
             raise ValueError("Request placement (--alloc, --contexts, --generated, --frontiers, --prefix-tokens, "
                              "--check-writes) uses generated accesses and cannot be combined with --access-csv or --prefill")
         requests = replace(spec, kv_spec=kv_spec) if kv_spec is not None else spec
+    die_blocking = getattr(args, "hbfsim_die_blocking", None)
     return {"cfg": cfg, "shape": shape, "layout_name": args.layout, "mode": args.mode, "generation": generation,
             "input_csv": args.access_csv, "physical": args.physical, "tensors": tensors,
             "plane_groups": tuple(args.plane_groups or (1,)), "prefill_layout": True if args.prefill else None,
@@ -726,7 +808,9 @@ def configure(args):
             "requests": requests, "check_writes": args.check_writes, "kv_spec": kv_spec,
             "hbf_write": args.hbf_write, "write_order": args.write_order,
             "weights": args.weights, "weight_hbf_frac": args.weight_hbf_frac,
-            "weight_hbf_layers": args.weight_hbf_layers, "model": model, "stacks": args.stacks}
+            "weight_hbf_layers": args.weight_hbf_layers, "model": model, "stacks": args.stacks,
+            "backend": backend,
+            "hbfsim_die_blocking": True if die_blocking is None else bool(die_blocking)}
 
 
 SUBCOMMANDS = ("run", "sweep", "lifetime", "check", "system", "interference")
@@ -739,10 +823,10 @@ def build_parser():
         description="HBF KV-cache page-level simulator, rounds model, and lifetime toolkit.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("run", help="run frontend + backend (rounds or MQSim) from a config file and/or flags")
+    sub.add_parser("run", help="run frontend + backend (rounds, MQSim, or HBFSim) from a config file and/or flags")
     sub.add_parser("sweep", help="run a Cartesian parameter sweep over a JSON grid")
     sub.add_parser("lifetime", help="run closed-form or event-simulated HBF endurance analysis")
-    sub.add_parser("check", help="spot-check the rounds estimate against MQSim on the same address trace")
+    sub.add_parser("check", help="spot-check the rounds estimate against MQSim or HBFSim on the same address trace")
     sub.add_parser("system", help="re-evaluate decode TPOT on an existing run directory")
     sub.add_parser("interference", help="re-time an existing run with write/erase interference")
     return parser
@@ -756,23 +840,30 @@ def _main_run(argv, *, force_mqsim=False):
         args = parse_config_and_flags(parser, argv, config_to_run_argv)
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    if force_mqsim and args.analysis_only:
-        parser.error("hbf check runs MQSim against the rounds backend; do not pass --analysis-only")
-    directory = args.output or default_run_dir("check-" if force_mqsim else "")
     try:
+        backend = resolve_backend(args, check_mode=force_mqsim)
         run = configure(args)
     except (OSError, TypeError, ValueError) as error:
         parser.error(str(error))
-    binary = None if (args.analysis_only and not force_mqsim) else build()
+    directory = args.output or default_run_dir("check-" if force_mqsim else "")
+    if backend == "rounds":
+        binary = None
+    elif backend == "hbfsim":
+        from .backends.hbfsim.build import build as build_hbfsim
+        binary = build_hbfsim(target="hbfsim")
+    else:
+        binary = build()
     try:
         pipeline(directory=directory, binary=binary, **run)
     except ValueError as error:
         parser.error(str(error))
     if force_mqsim:
         summary = summarize_check(directory)
+        time_col = "hbfsim_ns" if summary.get("backend") == "hbfsim" else "mqsim_ns"
+        label = "hbfsim" if time_col == "hbfsim_ns" else "mqsim"
         for row in summary["steps"]:
             err = "n/a" if row["rel_error"] is None else f"{row['rel_error'] * 100:+.2f}%"
-            print(f"step {row['step']}: mqsim={row['mqsim_ns']:.0f} ns  "
+            print(f"step {row['step']}: {label}={row[time_col]:.0f} ns  "
                   f"est_batches={row['est_batches_ns']} ns  err={err}")
     print(directory.resolve())
     return directory

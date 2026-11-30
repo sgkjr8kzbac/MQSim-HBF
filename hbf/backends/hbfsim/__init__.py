@@ -25,8 +25,10 @@ from .parse import (
 from .run import (
     HBFSIM_OCP_CFG,
     HbfSimSession,
+    reorder_read_first,
     simulate_batches,
     simulate_trace,
+    validate_hbfsim_options,
     write_config,
 )
 
@@ -53,9 +55,11 @@ __all__ = [
     "patch_series",
     "physical_coords",
     "physical_coords_array",
+    "reorder_read_first",
     "sha256",
     "simulate_batches",
     "simulate_trace",
+    "validate_hbfsim_options",
     "version",
     "write_config",
     "write_replay_trace",

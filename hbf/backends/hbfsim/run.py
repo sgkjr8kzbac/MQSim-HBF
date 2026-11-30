@@ -11,7 +11,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ...device.config import CONFIG_DIR
+from ...device.config import CONFIG_DIR, DEFAULT_READ_COMMAND_NS
 from ...util import dump, write_table
 from .build import build, sha256, version
 from .convert import (
@@ -362,6 +362,85 @@ def _write_block_counts_csv(
     return int(nz.size)
 
 
+def validate_hbfsim_options(
+    cfg,
+    *,
+    cache_read: bool = False,
+    read_plane_ns: int | None = None,
+    coalesce_ns: int | None = None,
+    plane_rule: str | None = None,
+    hbf_write: bool = False,
+    physical: bool = False,
+) -> HbfSimGeometry:
+    """Validate that ``cfg`` and CLI options are meaningful under the HBFSim backend.
+
+    Rejects MQSim-only flags (T-CACHE, T-CMD, T-PLANE, T-HBFW, T-ONFI, T-SUSP, I2) and
+    unmappable topologies with clear explanations rather than silently ignoring them.
+    """
+    rejected: list[str] = []
+    if cache_read:
+        rejected.append("--cache-read (MQSim T-CACHE patch; HBFSim natively models 2 page-buffer banks per plane)")
+    if read_plane_ns is not None:
+        rejected.append("--read-plane-ns (MQSim T-CMD ONFI multi-plane command step; not used by HBFSim)")
+    if coalesce_ns is not None:
+        rejected.append("--coalesce-ns (MQSim T-CMD batch coalescing window; HBFSim issues raw-physical transactions directly)")
+    if plane_rule is not None:
+        rejected.append("--plane-rule (MQSim T-PLANE grouping rule; HBFSim models independent planes natively)")
+    if hbf_write:
+        rejected.append("--hbf-write (MQSim T-HBFW1..T-HBFW4 switch; HBFSim supports raw-physical writes natively)")
+    if physical:
+        rejected.append("--physical (MQSim I2 physical.csv log; HBFSim runs raw-physical directly and writes block_counts.csv)")
+    if cfg.onfi is not None:
+        rejected.append("ONFI timing override cfg.onfi (MQSim T-ONFI; HBFSim does not model ONFI half-duplex buses)")
+    if cfg.dbsy_ns is not None:
+        rejected.append("ONFI t_DBSY override cfg.dbsy_ns (MQSim T-PLANE/ONFI; not used by HBFSim)")
+    if cfg.cmd_ns != DEFAULT_READ_COMMAND_NS:
+        rejected.append(f"ONFI read command latency cfg.cmd_ns={cfg.cmd_ns} (MQSim-only; not used by HBFSim)")
+    if cfg.rb_ns != 20:
+        rejected.append(f"ONFI R/B polling latency cfg.rb_ns={cfg.rb_ns} (MQSim-only; not used by HBFSim)")
+    if cfg.host_ns != 1:
+        rejected.append(f"MQSim host calibration cfg.host_ns={cfg.host_ns} (not used by HBFSim)")
+    if cfg.suspend != "NONE":
+        rejected.append(f"program suspension cfg.suspend={cfg.suspend!r} (MQSim T-SUSP; not modeled by HBFSim)")
+    if cfg.scheduler != "PRIORITY_OUT_OF_ORDER":
+        rejected.append(f"MQSim transaction scheduler cfg.scheduler={cfg.scheduler!r} (not used by HBFSim)")
+    if rejected:
+        raise ValueError(
+            "Options not applicable to --backend hbfsim: " + "; ".join(rejected)
+        )
+    return hbfsim_geometry(cfg)
+
+
+def reorder_read_first(ops: np.ndarray, addrs: np.ndarray) -> tuple[np.ndarray | None, bool]:
+    """Host-side stable read-first ordering within one sub-batch.
+
+    Returns ``(order, fell_back)``:
+    - If the sub-batch is all reads or all writes, returns ``(None, False)`` (unchanged).
+    - If any read hits an address written earlier in the same sub-batch (read-after-write hazard),
+      keeps original order and returns ``(None, True)``.
+    - Otherwise returns ``(order, False)`` with all reads stably before all writes.
+    """
+    is_write = ops == "W"
+    n_writes = int(is_write.sum())
+    if n_writes == 0 or n_writes == len(ops):
+        return None, False
+    w_idx = np.flatnonzero(is_write)
+    r_idx = np.flatnonzero(~is_write)
+    r_addrs = addrs[r_idx]
+    w_addrs = addrs[w_idx]
+    # Fast check: disjoint addresses cannot have a read-after-write hazard.
+    if np.any(np.isin(r_addrs, w_addrs)):
+        first_write: dict[int, int] = {}
+        for pos, addr in zip(w_idx.tolist(), w_addrs.tolist()):
+            if addr not in first_write:
+                first_write[addr] = pos
+        for pos, addr in zip(r_idx.tolist(), r_addrs.tolist()):
+            w_pos = first_write.get(addr)
+            if w_pos is not None and w_pos < pos:
+                return None, True
+    return np.concatenate((r_idx, w_idx)), False
+
+
 def simulate_batches(
     cfg,
     converted: ConvertedTrace,
@@ -377,12 +456,15 @@ def simulate_batches(
     heatmap_bins: int = 0,
     collect_completions: bool = False,
     write_replay: bool = False,
+    write_order: str | None = None,
     overrides: dict[str, object] | None = None,
 ) -> tuple[list[dict], list[dict], list[dict], dict]:
     """Run a ``ConvertedTrace`` through ``hbfsim`` in per-subbatch mode (matching MQSim sub-batches).
 
     Returns ``(batch_rows, layer_rows, step_rows, stats)``.
     """
+    if write_order not in (None, "fifo", "read_first"):
+        raise ValueError(f"write_order must be None, 'fifo', or 'read_first', got {write_order!r}")
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     binary = Path(binary or build(target="hbfsim")).resolve()
@@ -419,6 +501,7 @@ def simulate_batches(
     progs_by_block = np.zeros(geom.total_blocks, dtype=np.int64)
     block_stride_bytes = geom.page_bytes * geom.pages_per_block
     blocks_per_ch = geom.dies_per_channel * geom.planes_per_die * geom.blocks_per_plane
+    read_first_fallback_batches = 0
 
     with HbfSimSession(
         cfg_path,
@@ -479,12 +562,22 @@ def simulate_batches(
                 u_s = (u_cg // geom.channels_per_stack).tolist()
                 touched_zones = list(zip(u_s, u_ch, u_z))
 
+            send_op, send_addr, send_bytes = batch.op, batch.addr, batch.bytes
+            if write_order == "read_first" and write_pages and read_pages:
+                order, fell_back = reorder_read_first(batch.op, batch.addr)
+                if fell_back:
+                    read_first_fallback_batches += 1
+                elif order is not None:
+                    send_op = batch.op[order]
+                    send_addr = batch.addr[order]
+                    send_bytes = batch.bytes[order]
+
             receipt = session.run_physical_batch(
                 f"batch_{b_idx}",
                 f"b{b_idx}",
-                batch.op,
-                batch.addr,
-                batch.bytes,
+                send_op,
+                send_addr,
+                send_bytes,
                 completions=collect_completions,
             )
             if touched_zones:
@@ -537,6 +630,8 @@ def simulate_batches(
         "block_counts_erases": int(erases_by_block.sum()),
         "block_counts_blocks": bc_blocks,
     }
+    if write_order == "read_first":
+        stats["read_first_fallback_batches"] = read_first_fallback_batches
     if collect_completions:
         stats["completions"] = all_completions
 
@@ -544,7 +639,7 @@ def simulate_batches(
     if die_blocking:
         enabled_patches.insert(0, "0001-die-blocking.patch")
     ver = version(patches=enabled_patches)
-    dump(directory / "meta.json", {
+    hbfsim_meta = {
         "backend": "hbfsim",
         "hbfsim_commit": ver["hbfsim_commit"],
         "version": ver,
@@ -553,7 +648,14 @@ def simulate_batches(
         "die_blocking": die_blocking,
         "fine_v1": fine_v1,
         "cls_counts": stats["cls_counts"],
-    })
+    }
+    meta_path = directory / "meta.json"
+    if meta_path.is_file():
+        existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        existing_meta.update(hbfsim_meta)
+        dump(meta_path, existing_meta)
+    else:
+        dump(meta_path, hbfsim_meta)
     dump(directory / "statistics.json", {k: v for k, v in stats.items() if k != "completions"})
     write_table(directory / "batches.csv", batch_rows)
     write_table(directory / "layers.csv", layer_rows)

@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from ...device.address import device_lpa, place, split_stack
+from ...device.config import topology_name
 
 READ_BYTES_MODES = ("burst", "useful", "page")
 
@@ -210,15 +211,19 @@ def infer_speed_grade(cfg) -> int:
 
 
 def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
-    """Map ``hbf.device.config.Config`` onto a single-stack HBFSim physical geometry.
+    """Map ``hbf.device.config.Config`` onto an HBFSim physical geometry.
 
     With ``hbf/patches/hbfsim/0002-relax-geometry-limits.patch``, one OCP HBF stack
     (``ocp`` 16×4×16, ``ocp-16x64`` 16×1×64, ``ocp-16x32`` 16×1×32, ``ocp-8ch`` 8×4×16)
-    maps directly to ``stacks = 1`` with exact §4.6 coordinates.
+    maps directly to ``stacks = cfg.stacks`` with exact §4.6 coordinates.
     """
     grade = infer_speed_grade(cfg) if speed_grade is None else int(speed_grade)
     if grade not in SPEED_GRADES:
         raise ValueError(f"Unsupported HBF speed grade {grade}; expected 1, 2, or 3")
+    if cfg.page_bytes != 4096:
+        raise ValueError(
+            f"HBFSim requires 4096-byte pages; topology {topology_name(cfg)!r} has page_bytes={cfg.page_bytes}"
+        )
 
     if cfg.address_map == "ocp":
         total_ch = cfg.host_channels
@@ -233,7 +238,14 @@ def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
         dies_per_ch = cfg.chips * cfg.dies
         planes_per_die = cfg.planes
 
-    return HbfSimGeometry(
+    if total_ch != cfg.host_channels:
+        raise ValueError(
+            f"Topology {topology_name(cfg)!r} (address_map={cfg.address_map!r}, channels={cfg.channels}) "
+            f"cannot map cleanly to HBFSim: {total_ch} channels per stack != {cfg.host_channels} host channels "
+            "(use ocp, ocp-8ch, ocp-16x64, ocp-16x32, or a topology with <= 16 channels)"
+        )
+
+    geom = HbfSimGeometry(
         stacks=cfg.stacks,
         channels_per_stack=total_ch,
         dies_per_channel=dies_per_ch,
@@ -243,6 +255,12 @@ def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
         page_bytes=cfg.page_bytes,
         speed_grade=grade,
     )
+    if geom.total_planes != cfg.total_units:
+        raise ValueError(
+            f"Topology {topology_name(cfg)!r} cannot map losslessly to HBFSim "
+            f"({geom.total_planes} mapped planes != {cfg.total_units} config units)"
+        )
+    return geom
 
 
 def encode_physical_address(
