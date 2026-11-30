@@ -94,7 +94,7 @@
 |---|---|---|
 | `master` | **主线**，包含第 4、5 阶段全部内容及 11-30 代码审查精简与 F1–F7 修复（`d43a3ea`） | 最新主线 |
 | `refactor/modular` | **本地 agent 的开发分支**：第 4 阶段 R0–R9、第 5 阶段 R10–R14 及第 6 阶段 R15–R17 都在这里开发 | R15–R17 于 11-30 审查通过（云端全量 715 passed、1 skipped、3 xfailed），已合进 master |
-| `claude/code-cleanup`、`claude/code-cleanup-fixes` | 11-29/30 代码审查精简与 F1–F7 修复（见 [docs/code-review.md](code-review.md)） | **已于 2026-11-30 合进 master**，远端分支可以删除 |
+| `claude/code-cleanup`、`claude/code-cleanup-fixes` | 11-29/30 代码审查精简与 F1–F7 修复（见 [docs/code-review.md](code-review.md)） | **已于 2026-11-30 合进 master**，远端分支已由用户删除 |
 | `claude/hbf-kv-terms`、`claude/hbf-kv-study`、`research/hbf-literature`、第 1 阶段旧分支 | 历史审查/阶段/文献分支 | 已全部并入 master 并**已删除** |
 | `claude/gallant-maxwell-x9sgi0` | 11-30 起是云端会话的文档与审查分支：第 1 阶段旧分支删除后按同名从 master 重建，与旧内容无关 | 文档提交先推到这里，再合进 master |
 | tag `baseline-pre-refactor` | 重构前的冻结点，用于复现 REPORT 里的旧数字 | — |
@@ -695,7 +695,6 @@ README 和 PLAN 由云端更新，这一轮不用改。
 - **AIC 查表**只覆盖 vllm 0.24.0 和 B200/H100/H200。权重放 HBF 的线性层仍用 roofline，因为 AIC 的 GEMM 表假设权重在 HBM。
 - **REPORT 中重构前的数字**用旧默认配置，需要 tag 复现。
 - **FLINT 对照的口径差异**：我们 dense 70B 的刷新周期比 FLINT dense 短很多，原因未查（6.5 节）。
-- **`claude/code-cleanup`、`claude/code-cleanup-fixes` 待删除**（2.1 节）：已合进 master，远端还在；云端代理不允许删除远端分支，需要用户操作。三个旧分支已删除。
 - **TPOT 只用 rounds 的读时间**：`hbf run` 选 MQSim 或 HBFSim 时，事件级读时间只在报告里并排列出，不进入 TPOT（README 第 4 节有手动换算方法）。
 - **快照路径里 `--write-order` 不起作用**：子批全读或全写且依次执行，读优先只在写干扰脚本里起作用（README 第 4 节）。
 - **MQSim 写入运行不检查子批重叠**：开 `--hbf-write` 时，写子批超过 100 ms 的话，读可能越过同一页的写而不报错；目前的实验碰不到（phase6-plan 第三节）。
@@ -794,6 +793,7 @@ HBF_AIC_TABLES_DIR=<缓存目录>/tables python -m pytest -q tests/test_aic.py
 | [docs/research/literature.md](research/literature.md) | 9 篇论文调研：各论文的设计、模拟方法、参数、与我们的对照、五项实验建议条件 |
 | [docs/research/aiconfigurator.md](research/aiconfigurator.md) | AIConfigurator 调研和接入方案 |
 | [docs/research/params.md](research/params.md) | 器件参数假设和来源 |
+| [docs/research/multiple-description.md](research/multiple-description.md) | 11-30 多描述存储的初步探索：与分层的区别、各维度判断、用副本换 bank 均衡、读代价试算和实验建议（脚本 `scripts/mdc_io_compare.py`） |
 | [docs/traces.md](traces.md) | 请求级和 token 级轨迹格式、Mooncake 获取方式 |
 | [docs/cli-migration.md](cli-migration.md) | 旧命令行到新子命令的对照 |
 | [docs/local-runs.md](local-runs.md) | 本地批量运行清单（分支流程和测试预期已更新；各任务的扫描网格仍是第 2 阶段的） |
