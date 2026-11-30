@@ -2,7 +2,7 @@
 
 本项目研究把大语言模型推理的 KV cache 直接放在 **HBF（High Bandwidth Flash）** 上会怎样，器件行为以 **OCP HBF 规范 v0.7.0** 为准。它把推理时对 KV cache 的读写换算成对 HBF 的地址访问，再用闪存模型算出读要多久、写入和擦除让芯片磨损多快。
 
-> **当前状态**：第 4 阶段重构（R0–R9）已完成；第 5 阶段（[docs/design/phase5-plan.md](docs/design/phase5-plan.md)，R10–R14）计划内的功能已实现并通过审查（含 11-30 代码审查修复），实验方案定下来后按需补代码；第 6 阶段（[docs/design/phase6-plan.md](docs/design/phase6-plan.md)，R15–R17）后端分工调整、HBFSim 按列转换与 `--backend hbfsim` 接入、拐点汇总脚本已完成。实测与核对见 [REPORT.md](REPORT.md)，研究目标与进度见 [PLAN.md](PLAN.md)。重构前的旧默认行为可检出 tag `baseline-pre-refactor` 复现。
+> **当前状态**：第 4 阶段重构（R0–R9）已完成；第 5 阶段（[docs/design/phase5-plan.md](docs/design/phase5-plan.md)，R10–R14）计划内的功能已实现并通过审查（含 11-30 代码审查修复），实验方案定下来后按需补代码；第 6 阶段（[docs/design/phase6-plan.md](docs/design/phase6-plan.md)，R15–R17）后端分工调整、HBFSim 按列转换与 `--backend hbfsim` 接入、拐点汇总脚本已完成。按五项整理的当前结论见 [REPORT.md](REPORT.md)，各轮过程和完整表格见 [docs/report-history.md](docs/report-history.md)，研究目标与进度见 [PLAN.md](PLAN.md)。重构前的旧默认行为可检出 tag `baseline-pre-refactor` 复现。
 >
 > **装法假设说明**：早期报告中的系统级与寿命基线默认采用**“加装”（cascade）**装法（保留完整 HBM，HBF 外挂专存 KV cache）。第 5 阶段 R13.5 / R14 已支持**替换（`replace`）**与**全 HBF（`hbf_only`）**装法、HBM 容量检查以及权重放 HBF（`--weights hbm|hbf|split`）。
 
@@ -448,8 +448,9 @@ OCP HBF v0.7.0 把 tR、tPROG、tBERS、每块页数、P/E 上限和读干扰阈
 
 ```
 .
-├── README.md / REPORT.md / PLAN.md
+├── README.md / REPORT.md（当前结论） / PLAN.md
 ├── docs/
+│   ├── report-history.md      REPORT 拆分前的全文：各轮过程、完整表格和审查记录
 │   ├── traces.md              请求级、token 级轨迹格式
 │   ├── cli-migration.md       旧入口到子命令的对照
 │   ├── local-runs.md          本地批量实验清单

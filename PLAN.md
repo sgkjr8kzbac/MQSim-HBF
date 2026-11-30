@@ -1,6 +1,6 @@
 # 开发计划与分工
 
-本文件记录研究目标、阶段安排、各模块状态和后续可认领的任务，供人与 agent 协作时使用。实验结果写在 [REPORT.md](REPORT.md)，用法写在 [README.md](README.md)，设计讨论记录在 [docs/design/](docs/design/)，参数来源在 [docs/research/params.md](docs/research/params.md)。
+本文件记录研究目标、阶段安排、各模块状态和后续可认领的任务，供人与 agent 协作时使用。当前结论写在 [REPORT.md](REPORT.md)，各轮过程和完整表格在 [docs/report-history.md](docs/report-history.md)，用法写在 [README.md](README.md)，设计讨论记录在 [docs/design/](docs/design/)，参数来源在 [docs/research/params.md](docs/research/params.md)。
 
 > **接手请先读 [docs/handoff.md](docs/handoff.md)**：其中汇总了截至 2026-11-30 的全部讨论、决定、当前进度（第 5 阶段计划内的功能已实现并通过审查，实验方案定下来后按需补代码；第 6 阶段 R15–R17 已完成）和待办事项。
 
@@ -14,7 +14,7 @@
 
 | # | 要测的问题 | 对应阶段 | 状态 |
 |---|---|---|---|
-| 1 | HBF 带宽不足的表现 | 2A、R9 交叉核对 | ✅ 已有结果（REPORT"第 2 阶段 A"与 R9 三方对照） |
+| 1 | HBF 带宽不足的表现 | 2A、R9 交叉核对 | ✅ 已有结果（REPORT 第 1 项；SLO 拐点实验待定参数） |
 | 2 | KV cache 压缩后带宽能提高多少 | 2A、R9 交叉核对 | ✅ 已有结果 |
 | 3 | KV cache 直接存在 HBF 上的寿命 | 2B、R6、R7 | ✅ 已有解析、MQSim 缩小核对、全尺寸事件模拟与 Mooncake 真实轨迹结果 |
 | 4 | KV cache 压缩后的寿命收益 | 2B、R7 | ✅ 已有格式压缩与真实请求流 + 稀疏选页结果 |
@@ -82,6 +82,7 @@
 - 提交说明用英文，写清改了什么、为什么；每个提交要么是**纯搬移**（固定种子输出逐字节相同，注明 `move only`），要么是**有意改变行为**（写清原因，必要时用 `HBF_REGEN_GOLDEN=1` 更新黄金文件），两者不混在一个提交里。
 - 仓库文件里不要写 AI 模型的名称或版本号。
 - 不要提交临时文件、数据集本体或大型运行目录；实验结果只保存汇总 CSV 于 `evidence/` 下。
+- 实验结果的写法：过程、完整表格和审查记录追加到 `docs/report-history.md` 末尾；结论有变化时再更新 `REPORT.md` 对应的那一项和链接。`REPORT.md` 只放现行默认配置下的结论。
 
 **默认行为与多后端原则**
 - 规范行为（OCP HBF v0.7.0）一律是默认值，不再为旧默认加兼容开关；旧报告数字靠 tag `baseline-pre-refactor` 复现。
@@ -122,7 +123,7 @@
 ## 六、新贡献者 / agent 的上手顺序
 
 1. 读 [README.md](README.md) 了解安装、快速开始、地址轨迹格式、三后端分工与扩展机制。
-2. 读 [REPORT.md](REPORT.md) 的「结论」、第 2 阶段 A/B 以及 R5–R9 章节，掌握现有结论与基线差异。
+2. 读 [REPORT.md](REPORT.md) 掌握按五项整理的现有结论；需要过程和完整表格时查 [docs/report-history.md](docs/report-history.md) 的对应章节。
 3. 读本文件第三节认领任务，并查阅 `docs/design/` 中对应的设计文档与 [docs/traces.md](docs/traces.md)。
 4. 跑一次冒烟测试 `python3 -m pytest -q tests/test_golden.py tests/test_engine.py tests/test_quickstart.py` 确认环境正常（约 40 秒）。
 5. 按第四节协作规则开发、测试、提交，并更新本文件状态。

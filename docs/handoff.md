@@ -15,7 +15,7 @@
 - **第 5 阶段计划内的功能已实现并通过审查；实验方案定下来后按需补代码**（R10–R14 最后一轮修正任务原文和审查结果见 [8.1 节](#81-最后一轮修正已完成)）。master 已快进到包含全部内容的最新提交，以后以 master 为主线（2.1 节）。
 - **11-30 更新**：代码审查（60 项精简加 F1–F7 修复，记录在 [code-review.md](code-review.md)）已合进 master；与用户讨论后调整了后端分工（rounds 为主力、HBFSim 为首选事件级核对、MQSim 为保守端对照），第 6 阶段 R15–R17（[design/phase6-plan.md](design/phase6-plan.md)：按列存储转换器与每块计数、`--backend hbfsim` 接入、文档更新与 `scripts/knee_summary.py`）已在 `refactor/modular` 完成。
 - 代码阶段之后有两件事：
-  1. 整理文档：README、PLAN 已于 11-30 更新，`docs/local-runs.md` 已在代码审查里改正；**REPORT 拆分还没做**（8.3 节第 3 条）；
+  1. 整理文档：README、PLAN 已于 11-30 更新，`docs/local-runs.md` 已在代码审查里改正；REPORT 已于 11-30 拆分（8.3 节第 3 条）；
   2. **与用户讨论五项实验怎么跑**（讨论清单见 [8.4 节](#84-实验方案讨论清单代码完成后与用户讨论)）。用户明确要求：代码完成前不写实验方案、不跑大实验。
 
 **接手后先做的三件事**：
@@ -24,7 +24,7 @@
 2. 本文已由三个子代理分别核对过规范、仓库事实、结果与历史，发现的问题都已改正（[8.7 节](#87-本交接文档的核对记录)）。读到和仓库对不上的地方，以仓库和 REPORT 为准，并顺手改正本文。
 3. 按 [8.3 节](#83-代码阶段结束后的文档整理) 整理文档，再和用户讨论实验（[8.4 节](#84-实验方案讨论清单代码完成后与用户讨论)）。
 
-**阅读顺序**：本文 → [README.md](../README.md)（架构、机制来源、用法） → [docs/design/phase6-plan.md](design/phase6-plan.md)（11-30 的后端分工和以后的迭代） → [docs/design/phase5-plan.md](design/phase5-plan.md)（第 5 阶段计划与协作规则） → [REPORT.md](../REPORT.md)（全部结果，按需看对应章节） → [docs/research/literature.md](research/literature.md)（文献调研）。
+**阅读顺序**：本文 → [README.md](../README.md)（架构、机制来源、用法） → [docs/design/phase6-plan.md](design/phase6-plan.md)（11-30 的后端分工和以后的迭代） → [docs/design/phase5-plan.md](design/phase5-plan.md)（第 5 阶段计划与协作规则） → [REPORT.md](../REPORT.md)（按五项整理的当前结论） → [report-history.md](report-history.md)（各轮过程和完整表格，按需查） → [docs/research/literature.md](research/literature.md)（文献调研）。
 
 ---
 
@@ -646,7 +646,7 @@ README 和 PLAN 由云端更新，这一轮不用改。
    - 更新 PLAN 里的测试数（现在还写着 579）。
    - ~~CLI 帮助里引用了已经不存在的路径：`hbf/formats.py`、`hbf/kvspec.py`（`hbf/cli.py`、`hbf/lifetime/cli.py`），以及 `hbf/configs/gpus.json`（实际在 `hbf/ext/system/gpus.json`）。~~ 已在 `claude/code-cleanup` 分支改正（[code-review.md](code-review.md) 的 H 批，连同其他旧模块名一起），合进 master 后这一条就完成了。
 2. ~~**PLAN.md**：更新“最后更新”行、第 5 阶段状态和任务表。~~ 11-30 已完成（第 6 阶段时一并更新）。
-3. **REPORT 拆分**：拆成“当前结论”（按五项组织，只放现行默认配置下的结论）和“历史记录”（各阶段过程、旧默认值下的数字、审查记录）。用户和云端讨论过这件事，还没做。
+3. ~~**REPORT 拆分**：拆成“当前结论”（按五项组织，只放现行默认配置下的结论）和“历史记录”（各阶段过程、旧默认值下的数字、审查记录）。~~ 11-30 已完成：`REPORT.md` 是当前结论，原文移到 [report-history.md](report-history.md)，章节名不变。
 4. ~~**`docs/local-runs.md`** 已过时：还写着 `claude/hbf-kv-study` 分支。改为 master 加 `refactor/modular` 的流程，以及现在的命令。~~ 分支流程和测试预期已在 `claude/code-cleanup` 改正（code-review.md 的 J1）；各任务的扫描网格还是第 2 阶段的，以后按需要更新。
 5. **系统复查 R4–R9 的结果**：之前只做过抽查，没有完整审查。这是可选项，要不要做由用户决定。
 
@@ -779,7 +779,8 @@ HBF_AIC_TABLES_DIR=<缓存目录>/tables python -m pytest -q tests/test_aic.py
 |---|---|
 | [README.md](../README.md) | 研究问题、架构图、各机制及来源、已知简化、安装、快速开始、配置、地址轨迹格式、后端对比、数据集 |
 | [PLAN.md](../PLAN.md) | 研究目标、阶段、模块状态、可认领任务、协作规则、主要接口 |
-| [REPORT.md](../REPORT.md) | 全部验证和实验结果（第 0 阶段到 R16），待拆分 |
+| [REPORT.md](../REPORT.md) | 按五项整理的当前结论、后端误差带、主要假设 |
+| [docs/report-history.md](report-history.md) | 拆分前的 REPORT 全文：第 0 阶段到 R16 的过程、完整表格、旧默认值下的数字和审查记录（文中“REPORT 的 R9 节”等说法都指这里） |
 | [docs/design/phase5-plan.md](design/phase5-plan.md) | 第 5 阶段 R10–R14 计划、实验讨论参考、以后再做、协作规则和停止规则 |
 | [docs/design/phase6-plan.md](design/phase6-plan.md) | 第 6 阶段 R15–R17：11-30 的后端分工、HBFSim 后端接入，以及以后各版本的迭代方向 |
 | [docs/code-review.md](code-review.md) | 11-29/30 代码审查：60 项精简、F1–F7 修复和验证记录 |
