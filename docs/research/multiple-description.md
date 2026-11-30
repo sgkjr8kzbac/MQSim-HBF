@@ -129,6 +129,7 @@ Llama-3.1-8B，128K，一个 stack，rounds 后端（`balance_loss` = 实际轮�
 | B | 稀疏 BF16，理想选择（不读任何选择元数据） | 1.000 | 0.050 | 481 | 2.15 | 2.13 | 4.47 |
 | B2 | Quest：页摘要每步全读 + 稀疏 | 1.062 | 0.113 | 744 | 1.55 | 3.28 | 5.63 |
 | C | Loki rank 32：32 维 K 全读 + 其余稀疏；与“读旋转后 4 组中的 1 组”读代价相同 | 1.000 | 0.192 | 1,110 | 1.39 | 4.89 | 7.24 |
+| C′ | 同 C，但 32 维 K 放 HBM（ShadowKV 式；每 128K 请求占 HBM 2 GiB）；用 `--tensors` 把 K_lo 设为 `"tier": "hbm"` | 1.000 | 0.067 | — | — | 2.64 | 4.99 |
 | D | 4-bit 全维 K 标签全读 + 另存一份完整 BF16 K/V 稀疏读（Double Sparsity 式） | 1.125 | 0.175 | 1,000 | 1.36 | 4.41 | 6.76 |
 | E | int8 拆成两个 4-bit 位平面：高位全读，低位稀疏读（ReadKV 式分层） | 0.500 | 0.296 | 1,472 | 1.21 | 6.49 | 8.84 |
 | F | int4 稠密（存多少读多少） | 0.250 | 0.250 | 1,024 | 1.00 | 4.64 | 6.99 |
@@ -202,6 +203,11 @@ E3 回答“按通道拆的多描述在质量上比分层差多少”，E2 回�
 
 ## 8. 参考
 
+**已有工作用在哪一级存储上（11-30 快速检索，不是系统检索）**：
+- 调研的 9 篇 HBF 论文都没有用 K 的 PCA 前缀或位平面。SPLASH 用到了 PCA，但对象是“历史上哪些 token 常被一起选中”的位图，用来决定哪些 token 打包进同一页；它的打分用质心摘要。其余几篇大多不做额外的 KV 压缩。
+- PCA 或低秩 K 打分：Loki 在 GPU 显存内；InfiniGen、ShadowKV 把完整 KV 放 CPU 内存，低秩 K 留在 GPU；KVSwap 把这类做法用到端侧设备的磁盘上，是离闪存最近的一篇。
+- 位平面：Any-Precision LLM（权重，GPU 显存）、TRACE（CXL 内存设备，权重和 KV）、ReadKV（KV，渐进编码）。没有找到用在 NAND 闪存上的。
+
 - Goyal，*Multiple description coding: compression meets the network*，IEEE Signal Processing Magazine，2001。
 - Equitz、Cover，*Successive refinement of information*，IEEE Trans. IT，1991。
 - [ReadKV: Read What Matters: Query-Adaptive Quantization for KV Caches](https://arxiv.org/abs/2610.11245)（2026-10）。
@@ -210,3 +216,9 @@ E3 回答“按通道拆的多描述在质量上比分层差多少”，E2 回�
 - Loki（低秩 K 做稀疏注意力打分）、SparQ、Quest、DuoAttention：见 [phase3-kv-terms.md](../design/phase3-kv-terms.md)；对应的 `--format loki`、`sparq`、`quest` 已实现。
 - SPLASH：见 [literature.md](literature.md) 第 2 节（质心摘要、每 plane 限额、共选打包、寿命）。
 - EC-Cache（OSDI'16）、ttFlash（FAST'17）：存储系统里用冗余换负载均衡或绕开忙的芯片。
+- [Loki](https://arxiv.org/abs/2406.02542)（NeurIPS 2024）：PCA 后只用前 25%–50% 维算近似分数，再选 top-k token。
+- [ShadowKV](https://arxiv.org/abs/2410.21465)：低秩 K 留 GPU，V 放 CPU 内存，按块取选中的 V。
+- [KVSwap](https://arxiv.org/abs/2511.11907)：端侧设备上把 KV 放到磁盘的低秩预测加按组读取。
+- [SALS](https://arxiv.org/abs/2510.24273)：在 RoPE 之前的低秩空间里选 token。
+- [Any-Precision LLM](https://arxiv.org/abs/2402.10517)：权重按位平面存，读高位得到低精度模型。
+- [TRACE（CXL 近数据处理）](https://arxiv.org/abs/2509.03377)：CXL 内存设备对外提供多精度地址空间，用于权重和 KV。
