@@ -2,7 +2,7 @@
 
 > 2026-11-30，云端会话。评估对象是用户上传的一份 28 页调研与研究计划（11-15 版，含 26 周计划、8 个实验、第 9 节的数学推导）。本文先给评估，再报告两组补充实验：rounds 后端的读代价，以及在真实模型张量上的选择质量。最后给出建议的深入方向和一份文献检索提示词。
 >
-> **本文和配套的探索材料只放在研究分支上，不合进 master**（用户 11-30 的要求）。配套材料：[multiple-description.md](multiple-description.md)、[literature-search-1130.md](literature-search-1130.md)、`scripts/kv_*.py`、`scripts/mdc_io_compare.py`、`evidence/kv-real/`。第 7 节是讨论中的概念说明。
+> **本文和配套的探索材料只放在研究分支 `research/hbf-kv` 上，不合进 master**（用户 11-30 的要求）。配套材料：[multiple-description.md](multiple-description.md)、[literature-search-1130.md](literature-search-1130.md)、`scripts/kv_*.py`、`scripts/mdc_io_compare.py`、`evidence/kv-real/`。第 7 节是讨论中的概念说明。
 
 ## 0. 结论
 

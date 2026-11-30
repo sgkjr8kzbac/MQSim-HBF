@@ -97,6 +97,7 @@
 | `claude/code-cleanup`、`claude/code-cleanup-fixes` | 11-29/30 代码审查精简与 F1–F7 修复（见 [docs/code-review.md](code-review.md)） | **已于 2026-11-30 合进 master**，远端分支已由用户删除 |
 | `claude/hbf-kv-terms`、`claude/hbf-kv-study`、`research/hbf-literature`、第 1 阶段旧分支 | 历史审查/阶段/文献分支 | 已全部并入 master 并**已删除** |
 | `claude/gallant-maxwell-x9sgi0` | 11-30 起是云端会话的文档与审查分支：第 1 阶段旧分支删除后按同名从 master 重建，与旧内容无关 | 文档提交先推到这里，再合进 master |
+| `research/hbf-kv` | 11-30 KV 压缩与选读的探索：对用户调研计划的评估、真实张量实验、检索结果整理（`docs/research/hbf-kv-survey-review.md` 等） | **只在该分支，不合进 master**（用户 11-30 的要求） |
 | tag `baseline-pre-refactor` | 重构前的冻结点，用于复现 REPORT 里的旧数字 | — |
 
 ### 2.2 角色分工

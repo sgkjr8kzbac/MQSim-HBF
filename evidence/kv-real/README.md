@@ -1,6 +1,6 @@
 # KV 压缩与选读探索的原始输出（11-30）
 
-对应 [docs/research/hbf-kv-survey-review.md](../../docs/research/hbf-kv-survey-review.md) 和 [docs/research/multiple-description.md](../../docs/research/multiple-description.md)。只放在研究分支上，不合进 master。
+对应 [docs/research/hbf-kv-survey-review.md](../../docs/research/hbf-kv-survey-review.md) 和 [docs/research/multiple-description.md](../../docs/research/multiple-description.md)。只放在研究分支 `research/hbf-kv` 上，不合进 master。
 
 ## rounds 后端（Llama-3.1-8B，一个请求）
 
