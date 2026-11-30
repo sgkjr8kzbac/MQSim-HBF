@@ -12,7 +12,7 @@
 
 | 研究问题 | 主要用到的部分 | 常用入口 |
 |---|---|---|
-| 1. HBF 读带宽够不够（与 HBM 的差距） | 快照路径：前端 → MQSim / rounds 读时延 → 可选 `ext/system` 换算成 TPOT | `hbf run`、`hbf check`、`hbf system` |
+| 1. HBF 读带宽够不够（与 HBM 的差距） | 快照路径：前端 → rounds 读时延（HBFSim / MQSim 抽查）→ `ext/system` 换算成 TPOT；可选装法（`--attach`）、多 stack（`--stacks`）和权重位置（`--weights`） | `hbf run`、`hbf sweep` 加 `scripts/knee_summary.py`（拐点与利用率）、`hbf check` |
 | 2. 压缩能把带宽提升多少 | 同上，换 KV 格式（`kv.format`）或 `ext/kv_terms` 的方法 | `hbf sweep` |
 | 3. KV 直接存在 HBF 上的寿命 | 时间线路径：请求流 → 调度 → 放置 → 寿命模型 | `hbf lifetime` |
 | 4. 压缩带来的寿命提升 | 同上，换格式后对比 | `hbf lifetime --format bf16,kivi2` |
@@ -53,7 +53,8 @@ flowchart LR
     AT --> MQ & RD & HS
     MQ & RD & HS --> OUT
     SCH -.->|"同一套规则，按段聚合"| LT
-    MQ & RD -.->|"校准每步耗时"| LT
+    RD -.->|"校准每步耗时"| LT
+    MQ -.->|"核对每块计数（R6）"| LT
     LT --> OUT
 ```
 
@@ -74,7 +75,7 @@ flowchart TB
     subgraph S["快照路径：读带宽（问题 1、2）"]
         S1["合成模式 / access.csv<br/>固定批大小与上下文"] --> S2["placement.py 生成某一步的快照<br/>B 个请求的页在哪"]
         S2 --> S3["pages.py：要读的 token → 去重后的页"]
-        S3 --> S4["地址轨迹"] --> S5["MQSim / rounds：每层读时延"]
+        S3 --> S4["地址轨迹"] --> S5["rounds：每层读时延<br/>HBFSim / MQSim 抽查"]
         S5 --> S6["ext/system：TPOT（可选）"]
     end
 
@@ -117,8 +118,8 @@ flowchart TB
 | 到达 | 闭环（固定并发）、泊松分布或脚本（来自请求级轨迹） | 【本项目】 |
 | 准入 | 固定槽位数，先来先服务；空间不够就排队，不抢占在跑的请求 | 【本项目】简化，与 vLLM 的差别见 [sched-compare.md](docs/design/sched-compare.md) |
 | prefill | 默认分离式：KV 在别的节点算好，decode 开始前整体写入。可选同置式：整段串行计算，期间 decode 暂停，速率按 roofline 估算 | 【借鉴】PD 分离架构（Splitwise、DistServe、Mooncake）；roofline 见 params.md §6 |
-| decode | 每个在跑请求每步生成 1 个 token；每步耗时由时钟给出：MQSim/rounds 校准的读时延，或 `ext/system` 的 TPOT | 【本项目】 |
-| 前缀共享 | 开头相同的请求归为一个前缀组，共享前缀只写一次、多请求引用；无人读后保留 TTL 秒，空间紧张时先被驱逐，再用时重算 | 【借鉴】前缀缓存（vLLM APC、SGLang RadixAttention）；按整组管理是【本项目】简化 |
+| decode | 每个在跑请求每步生成 1 个 token；每步耗时由时钟给出：用 rounds 校准的读时延，或 `ext/system` 的 TPOT | 【本项目】 |
+| 前缀共享 | 共享前缀只写一次、多请求引用；无人读后保留 TTL 秒，空间紧张时先被驱逐，再用时重算。默认按整组管理（`--prefix-mode group`）；`--prefix-mode block` 按块管理（块大小 `--prefix-block-tokens`，16–512 token）；请求完成后保留哪些 KV 由 `--retain-kv none\|prompt\|all` 决定 | 【借鉴】前缀缓存（vLLM APC 的块哈希链、SGLang RadixAttention）；按整组管理是【本项目】简化 |
 | 多轮会话 | 会话历史可以保留，下一轮直接复用 | 【本项目】 |
 
 ### 3.3 地址安排：四层映射
@@ -146,7 +147,8 @@ LPA（主机地址）
 | ① 格式 | `bf16`、`fp8`、`int4`/`int2`、`kivi4`/`kivi2`、`think`、`quest`；扩展里还有 `mla`、`loki`、`sparq` | 【借鉴】KIVI（ICML 2024）、ThinK（ICLR 2025）、Quest（ICML 2024）、DeepSeek-V2 MLA 等 | `frontend/kv/formats.py`、`tensors.py` |
 | ② 布局 | `layer_contiguous`（按层、张量、头分区连续存放）、`vllm_interleaved`（vLLM 式块表）、`striped_contiguous`（分区间留间隔，起点错开 bank）、`striped_staggered`（间隔取奇数，错开 host 通道） | 【借鉴】条带化来自 SPLASH，块表来自 vLLM；其余【本项目】 | `frontend/kv/layouts.py` |
 | ③ 放置 | `packed`（默认，单一写入前沿，所有写入顺序追加）、`dedicated`（每个请求独占整段）、`hbm_decode`（decode 生成的 KV 留在 HBM）、`vllm_pool`（vLLM 式固定块池） | 只能顺序追加写来自【规范】§5.4.1；日志式追加写【借鉴】SSD 和日志结构文件系统；`vllm_pool`【借鉴】vLLM PagedAttention，按规范它不合法，用于研究问题 5 | `frontend/kv/placement.py`、`verify/timeline.py` |
-| ③ 细节 | decode 新 token 先暂存在 HBM，凑满一页再写；共享前缀只写一次；可按寿命长短分开写入前沿（`--separate-prefix`、`frontiers="class"`） | 【本项目】，暂存是因为闪存一页只能编程一次 | 同上 |
+| ③ 细节 | decode 新 token 先暂存在 HBM，凑满一页再写；共享前缀只写一次；可按寿命长短分开写入前沿（`--separate-prefix`、`frontiers="class"`；寿命模拟还可按开始时间或输出长度分组，`--lifetime-bucket start_time\|output_len`） | 【本项目】，暂存是因为闪存一页只能编程一次；按寿命分组【借鉴】HBFlex §5.4 | 同上 |
+| ③ 多 stack | 寿命模拟：`--stack-policy striped`（每个请求跨 stack 条带）或 `per_request`（每个请求放一个 stack，`--stack-assign least_loaded\|hash`）；共享前缀每 stack 一份或全局一份（`--prefix-scope stack\|global`）。快照路径（`hbf run --stacks N`）按均衡条带计算，只模拟一个代表性的 stack | 【本项目】 | `frontend/kv/policy.py`、`placement.py` |
 | ④ 静态映射 | 连续的 LPA 依次轮转到 host 通道、bank、die，高位决定块内偏移。规范 §11.4 规定器件不做垃圾回收、不搬移有效数据；磨损均衡只能重映射地址，可以由 base die 自己做（厂商自定），也可以由主机按 zone 做（zone 内数据须已失效），两种都只改变后续写入的物理位置。本项目不模拟这两种重映射，磨损均衡由主机选段（`wear=dynamic`）承担 | 【规范】§4.6、图 4、§11.4 | `device/address.py` |
 
 布局为什么重要：由于第 ④ 层的轮转规则，一次 decode 要读的页在逻辑上越连续、越错开，越能分散到 1,024 个 bank 上并行读；挤在同一个 plane 上就要排好几轮。
@@ -199,17 +201,17 @@ python3 -m hbf check --backend hbfsim --layers 2 --context 131072
 |---|---|---|
 | 段 | 擦除的物理单位是每个 bank 里的一个 block（256 页 × 4 KiB = 1 MiB）。由于 ④ 的轮转规则，各 bank 上同块号的 block 会被一起写满，所以寿命模型把它们当作一个段统一管理：默认 1,024 bank，即 1 GiB；`--partition channel` 为 64 bank（64 MiB）、`die` 为 16 bank（16 MiB）。段越小回收越细，但单个请求的读并行度越低 | 【借鉴】SSD 的 superblock；按通道划分对应【规范】§13.2.2 专用通道模型 |
 | 擦除计数 | 打开一个段等于写它每个 block 的 page 0，每个 block 的 P/E 加 1 | 【规范】§5.4.1 |
-| 回收 | 空闲段低于水位（默认 2 + 一个最大请求所需的段数）时回收：选有效页最少的段（`greedy`）或用 cost-benefit 公式；空闲前缀直接丢弃（`evict`），其余有效页搬到写入前沿。这是主机侧回收（主机读出再写回）：规范 §11.4 只规定器件不做回收，没有禁止主机做，代价是占用读写带宽和 P/E | 【借鉴】日志结构文件系统与 SSD 垃圾回收（LFS 的 cost-benefit） |
+| 回收 | 空闲段低于水位（默认 2 + 一个最大请求所需的段数）时回收：选有效页最少的段（`greedy`）或用 cost-benefit 公式；空闲前缀直接丢弃（`evict`），其余有效页搬到写入前沿。可加准入水位（`--admission-cap`）和驱逐、压缩水位（`--evict-watermark`、`--compact-watermark`）。这是主机侧回收（主机读出再写回）：规范 §11.4 只规定器件不做回收，没有禁止主机做，代价是占用读写带宽和 P/E | 【借鉴】日志结构文件系统与 SSD 垃圾回收（LFS 的 cost-benefit） |
 | 读干扰刷新 | 一个块被读满 X 次就把它的有效页搬走；X 由产品决定，默认扫描 1e5、1e6、1e7 | 计数与刷新责任来自【规范】§4.4、§11.5；X 是【假设】 |
 | 保持期刷新 | 数据存放超过保持时间（默认 24 h）就重写 | 【规范】§9 表 33 保证上电保存 24 h（85 °C），§11.5 说一般每 24–48 h 刷新；实际产品可能更长，可扫描或关闭，见 params.md |
-| 写读干扰 | 解析模型：主机把编程和擦除放进读的空闲间隙（`gaps`，默认），另有 `fifo`、`suspend` 等对照模式；**同时报告按 die 阻塞（保守端，§11.5）与按 bank/plane 阻塞（乐观端）的均值及单步最大尾延迟 `max_step_extra_ns`**；MQSim（`ocp` vs chip 当 plane）与 HBFSim（补丁开/关）均实测对照 【规范】§11.5 只要求刷新命令和读命令不同时发到同一个 die；把按 die 阻塞推广到所有编程和擦除，是【本项目】的保守推断（§11.2.2 要求同 die 各 bank 同页号写，写入本来就以 die 为单位）。按 plane 阻塞对齐论文；规范没有编程/擦除挂起，`suspend` 是产品特性 |
+| 写读干扰 | 解析模型：主机把编程和擦除放进读的空闲间隙（`gaps`，默认），另有 `fifo`、`suspend` 等对照模式；**同时报告按 die 阻塞（保守端，§11.5）与按 bank/plane 阻塞（乐观端）的均值及单步最大尾延迟 `max_step_extra_ns`**；MQSim（`ocp` vs chip 当 plane）与 HBFSim（补丁开/关）均实测对照 | 【规范】§11.5 只要求刷新命令和读命令不同时发到同一个 die；把按 die 阻塞推广到所有编程和擦除，是【本项目】的保守推断（§11.2.2 要求同 die 各 bank 同页号写，写入本来就以 die 为单位）。按 plane 阻塞对齐论文；规范没有编程/擦除挂起，`suspend` 是产品特性 |
 | 校准与外推 | R6：时间线逐页展开 → 缩小规模的 MQSim 核对（每块计数逐块一致，P/E 误差 ≤ 4.04%）→ Python 全规模外推 | 【本项目】 |
 
 ### 3.7 扩展（默认关闭）
 
 | 扩展 | 作用 | 来源 |
 |---|---|---|
-| `ext/system` | GPU roofline：prefill 速率、decode TPOT、TPOT 时钟；GPU 参数见 `gpus.json` | 厂商数据表；MFU 取值见 params.md §6 |
+| `ext/system` | GPU 计时：roofline（默认）或查 AIConfigurator 实测算子表（`--timing aic`，B200/H100/H200）；prefill 速率、decode TPOT、TPOT 时钟。HBM 按 stack 建模，三种装法（`--attach cascade\|replace\|hbf_only`、`--hbm-stacks`）并检查 HBM 容量；权重放置 `--weights hbm\|hbf\|split`。GPU 参数见 `ext/system/gpus.json` | 厂商数据表；MFU 取值见 params.md §6；AIConfigurator（NVIDIA，Apache-2.0） |
 | `ext/kv_terms` | 第 3 阶段方法：MLA、Loki、SparQ 等格式，层和头的分组，选择真实性，按通道选择，分组放置与前缀别名 | 各方法原论文，见 [phase3-kv-terms.md](docs/design/phase3-kv-terms.md) |
 
 扩展与核心通过同一个注册表（`hbf/registry.py`）接入，核心代码不直接导入 `hbf.ext`。删除 `hbf/ext/` 或设置 `HBF_NO_EXT=1` 后，MQSim 模拟、rounds 分析和核心寿命外推照常工作，由 `tests/test_core_without_ext.py` 守卫。
@@ -221,15 +223,18 @@ python3 -m hbf check --backend hbfsim --layers 2 --context 131072
 | 项 | 现状 | 影响 | 状态 |
 |---|---|---|---|
 | 调度 | 没有分块 prefill、token 预算和抢占 | 拐点以下（≤ 0.75× 负载）且容量充足时与 ServeLoop 一致；近饱和或紧容量时失真 | 已定案：保持现有简化调度，见 [sched-compare.md](docs/design/sched-compare.md) |
-| prefill 写入时间 | 时间线把整段 prompt 在一步内写完（偏突发）；解析干扰模型按平均速率摊开（偏平滑） | 写读干扰（问题 5） | R12 改进：按 KV 实际到达过程建模 |
-| 前缀粒度 | 按整组命中和驱逐；vLLM 按 16 token 块 | 前缀命中率、读干扰集中程度 | R12 改进：改为按块管理（16–512 token） |
-| 段大小 | 默认 1 GiB；紧容量下回收写放大高 | 紧容量寿命 | R12 改进：准入水位、寿命分组前沿与 `dedicated` 对照 |
-| 多 stack | R11 已加 stack 维度：`--stack-policy per_request | striped`，每个 stack 单独计时、取最慢的 stack，可选每 stack UCIe 档位与共享链路上限；N = 1 时输出不变 | `per_request` 下共享前缀在每个 stack 各存一份（寿命路径）；快照路径与分区组合有待修正（见 REPORT R11） | R11 审查后修正 |
+| prefill 写入时间 | 时间线把整段 prompt 在一步内写完（偏突发）；写读干扰模型默认按平均速率摊开（偏平滑），`--prefill-write-model arrival` 按 KV 实际到达过程 | 写读干扰（问题 5） | R12 已加 `arrival`；默认用哪种待讨论（handoff 8.4 第 8 条） |
+| 前缀粒度 | 默认按整组命中和驱逐；`--prefix-mode block` 按块（16–512 token），vLLM 按 16 token 块 | 前缀命中率、读干扰集中程度 | R12 已做 |
+| 段大小 | 默认 1 GiB；紧容量下回收写放大高 | 紧容量寿命 | R12 已加准入水位、寿命分组前沿与 `dedicated` 对照 |
+| 多 stack | R11 已加 stack 维度：`--stack-policy per_request \| striped`，每个 stack 单独计时、取最慢的 stack，可选每 stack UCIe 档位与共享链路上限；N = 1 时输出不变 | `per_request` 下共享前缀默认每个 stack 各存一份（`--prefix-scope global` 改为全局一份）；快照路径只按均衡条带计算 | R11 已做，审查修正已合入 |
 | 规范解读 | §5.4.1 第 4 条“通道分配的地址范围内不能跳写”按“每个 NAND 块内顺序写”理解（[phase2b-decisions.md](docs/design/phase2b-decisions.md) 第 1 条） | 若按字面理解为整个通道范围顺序写，每个通道只能有一个写入前沿，`dedicated` 和分前沿都不合法 | 报告中两种读法都列出 |
 | token 级真实轨迹 | 需 GPU 采集 | 基于打分的稀疏方法（Quest、H2O 等） | 等 GPU 环境 |
 | 器件参数 | tR、tPROG、tBERS、每块页数、P/E 上限、X 由产品决定 | 所有绝对数值 | 结论按参数扫描范围给出 |
+| HBFSim 后端 | 写调度只有 FIFO，加子批内的主机侧读优先；`hbf run --backend hbfsim` 不发请求放置的写入，数据视为已驻留 | 写读干扰和写入时序的事件级核对仍用 MQSim | 以后：`gaps` 写调度、刷新流量注入、读优先补丁（phase6-plan 第三节） |
+| 全 HBM 基线 | 快照路径每个点都给出同条件下全 HBM 的 TPOT 和 HBM 是否装得下；没有按 HBM 容量限制准入的开环模拟 | 全 HBM 的拐点只能用闭环口径 | 以后（PLAN 任务 T-HBM0） |
+| 拐点 | 手动扫批大小，`scripts/knee_summary.py` 取 SLO 内的最大批，不外推 | B* 的精度取决于网格密度 | 需要时再做自动加密（T-KNEE） |
 
-这些问题的处理计划见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md)（R10–R14）。
+第 5 阶段（[phase5-plan.md](docs/design/phase5-plan.md)，R10–R14）已处理前几项；以后的迭代见 [phase6-plan.md](docs/design/phase6-plan.md) 第三节和 PLAN 任务表。
 
 ---
 
@@ -337,7 +342,7 @@ batch = 8
 alloc = "packed"
 
 [backend]
-name = "rounds"               # "mqsim" 或 "rounds"
+name = "rounds"               # "rounds"、"mqsim" 或 "hbfsim"
 
 [ext.system]
 gpu = "b200"
@@ -347,11 +352,13 @@ overlap = "serial"
 | 子命令 | 用途 | 示例 |
 |---|---|---|
 | `hbf run` | 一次完整模拟或 rounds 分析 | `python3 -m hbf run run.toml --set kv.format=fp8` |
-| `hbf check` | 同一份地址轨迹同时跑 rounds 和 MQSim，输出 `check.json` | `python3 -m hbf check --layers 2 --context 4096` |
+| `hbf check` | 同一份地址轨迹同时跑 rounds 和事件级后端（默认 MQSim，`--backend hbfsim` 换成 HBFSim），输出 `check.json` | `python3 -m hbf check --backend hbfsim --layers 2 --context 4096` |
 | `hbf sweep` | 按 JSON 网格扫描配置，汇总 `summary.csv` | `python3 -m hbf sweep evidence/grids/item2-compression.json` |
 | `hbf lifetime` | 解析稳态（`--analytic`）或事件模拟（`--hours N`）寿命评估 | `python3 -m hbf lifetime --hours 24 --workload long32k` |
 | `hbf system` | 对已有运行目录重算不同 GPU、重叠策略下的 TPOT（需要 `ext/system`） | `python3 -m hbf system RUN_DIR --overlap prefetch:1` |
 | `hbf interference` | 对已有运行目录计算写入与刷新干扰的解析近似 | `python3 -m hbf interference RUN_DIR --write-gb-s 2.5` |
+
+第 1、2 项的拐点汇总：`python3 scripts/knee_summary.py SWEEP_DIR --slo 50`。它读 `hbf sweep` 的输出，按除批大小以外的参数分组，给出每组的拐点批大小 B*、TPOT、吞吐、KV 占用、容量利用率和 HBF 带宽利用率。
 
 寿命模拟的常用选项：
 
@@ -364,7 +371,12 @@ overlap = "serial"
 | `--rd-threshold`、`--retention-h` | 读干扰阈值 X、保持期 |
 | `--requests-csv`、`--requests-retain-s` | 请求级轨迹、前缀保留时间 |
 | `--separate-prefix` | 共享前缀使用独立写入前沿 |
-| `--stacks` | 请求分摊到几个 stack |
+| `--stacks`、`--stack-policy`、`--stack-assign`、`--prefix-scope` | stack 数与多 stack 放置（`--stack-policy` 默认 `none`：按 stack 平分负载、只模拟一个 stack） |
+| `--prefix-mode`、`--prefix-block-tokens`、`--retain-kv` | 前缀按整组或按块管理、块大小、完成后保留哪些 KV |
+| `--prefill-write-model` | 写读干扰里 prefill 写入按平均速率（`average`，默认）或按到达过程（`arrival`） |
+| `--lifetime-bucket`、`--admission-cap`、`--low-watermark`、`--evict-watermark`、`--compact-watermark` | 按寿命分组的写入前沿、准入与回收水位 |
+| `--m5`、`--block-unit` | 写读干扰模型（默认 `gaps`）与阻塞单位（`die` 或 `bank`） |
+| `--gpu`、`--timing`、`--attach`、`--hbm-stacks`、`--weights` | TPOT 时钟的 GPU、计时方式、装法和权重位置（需要 `ext/system`） |
 
 ---
 
@@ -395,12 +407,12 @@ overlap = "serial"
 
 | 维度 | MQSim-HBF | rounds | HBFSim（`8ab183c` + 补丁） |
 |---|---|---|---|
-| 定位 | 单 stack 读、写、刷新与寿命的主验证 | 大范围扫描、主机协议约束、寿命时钟校准 | 交叉验证；多 stack、HBM4 实验（见第 4 节的待解决问题） |
+| 定位 | 保守端对照（ONFI 半双工）；设备实际执行的每块计数与设备内读优先；寿命计数的缩小规模核对（R6） | 主力：全部参数扫描、主机协议约束、寿命时钟校准 | 首选事件级计时核对（单 stack 与多 stack）；HBM4 详细模拟以后再接 |
 | 速度与内存（读 1 GiB） | 约 5–15 s，约 4.2 GB | 约 0.7 s，轻量 | 约 1.0 s，约 0.4 GB |
-| 读时序对照 | 1.321 ms（含 ONFI 命令与总线争用） | 1.259 ms（估算），1.049 ms（下界） | 1.058–1.198 ms；15 个点为 MQSim 的 0.90–0.97 倍 |
-| 写规则与阻塞 | `T-HBFW1`–`T-HBFW4`，`read_first` / `fifo`；按 die 阻塞 | 配合 `interference.py` 近似 | 原生原始物理模式，只有 FIFO；可选按 plane 或按 die 阻塞 |
-| 每块计数与读干扰 | 导出每块读、写、擦除计数，与前端逐块一致 | 前端统计每块最大读次数 | 无器件内读计数，无读干扰和刷新 |
-| 多 stack、HBM4、热模型 | 不支持 | 按比例分摊单 stack | 原生支持；每 stack 最多 16 个 die |
+| 读时序对照 | 1.321 ms（含 ONFI 命令与总线争用） | 1.259 ms（估算），1.049 ms（下界） | 1.199 ms；15 个点为 MQSim 的 0.90–1.01 倍（中位数 0.943） |
+| 写规则与阻塞 | `T-HBFW1`–`T-HBFW4`，`read_first` / `fifo`；按 die 阻塞 | 配合 `interference.py` 近似 | 原生原始物理模式，FIFO；`--write-order read_first` 为子批内的主机侧读优先；`hbf run` 默认按 die 阻塞（`--no-hbfsim-die-blocking` 改按 plane） |
+| 每块计数与读干扰 | 导出每块读、写、擦除计数，与前端逐块一致 | 前端统计每块最大读次数 | `block_counts.csv`：读和编程次数由轨迹统计，擦除取自器件；没有器件内读计数和刷新逻辑（规范里刷新由主机决定） |
+| 多 stack、HBM4、热模型 | 不支持（核对时按 stack 拆开逐个跑） | 每 stack 独立计时取最慢，可选每 stack 链路与共享链路上限 | 原生支持；单 stack 几何上限已用补丁放宽 |
 
 ---
 
@@ -441,7 +453,7 @@ OCP HBF v0.7.0 把 tR、tPROG、tBERS、每块页数、P/E 上限和读干扰阈
 │   ├── traces.md              请求级、token 级轨迹格式
 │   ├── cli-migration.md       旧入口到子命令的对照
 │   ├── local-runs.md          本地批量实验清单
-│   ├── design/                各阶段设计与决策（phase2b-design.md、restructure.md、sched-compare.md 等）
+│   ├── design/                各阶段设计与决策（phase2b-design.md、restructure.md、phase5-plan.md、phase6-plan.md、sched-compare.md 等）
 │   └── research/              参数出处（params.md）
 ├── hbf/
 │   ├── __main__.py、cli.py    统一入口与子命令
@@ -466,7 +478,7 @@ OCP HBF v0.7.0 把 tR、tPROG、tBERS、每块页数、P/E 上限和读干扰阈
 │   ├── patches/               MQSim 补丁（14 个，见 series）、hbfsim/ 补丁
 │   ├── mqsim/                 固定版本的 MQSim 源码
 │   └── hbfsim.commit          锁定的 HBFSim 提交
-├── scripts/                   下载与实验复现脚本
+├── scripts/                   下载、实验复现与拐点汇总（knee_summary.py）脚本
 ├── tests/                     测试（含纯 Python 对照、无扩展核心测试）
 └── evidence/                  实测 CSV、配置网格、测试日志
 ```

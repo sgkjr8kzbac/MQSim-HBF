@@ -33,7 +33,7 @@
 | 3 | 按 KV 大小公式逐项压缩（MLA、kvspec 分组、K4–K7、Loki/SparQ）；已在 R4 抽离为可选扩展 `hbf/ext/kv_terms/` | ✅ 代码完成并迁入 `hbf/ext/kv_terms/`（独立实验与报告待按需跑） |
 | 4 | 整理与重构（R0–R9）：基线冻结（`baseline-pre-refactor`）、R1 正确性修复与 `T-PERF`、R2 规范行为作默认、R3 分包与地址轨迹唯一接口、R4 微内核与扩展分离、R5 MQSim HBF 写补丁（`T-HBFW1`–`T-HBFW4`）、R6 寿命 MQSim 核对与全尺寸外推、R7 Mooncake 请求级轨迹接入、R9 HBFSim 第二独立后端评估、R8 文档重写 | ✅ **全部完成**（`579 passed, 3 xfailed`） |
 | 5 | R10 基础（prefill 计时修正、两种阻塞口径、几何可配置、HBFSim 补丁）；R11 多 stack（每请求一个 stack 与跨 stack 条带）；R12 放置与回收（`dedicated`、寿命分组、准入水位、前缀按块、prefill 写入到达过程）；R13 GPU 实测算子表计时与 HBM/HBF 封装配置；R14 权重放 HBF。见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md) | ✅ 第 5 阶段计划内的功能已实现并通过审查；11-30 代码审查的精简与 F1–F7 修复已合并（`696 passed, 1 skipped, 3 xfailed`，见 [docs/code-review.md](docs/code-review.md)）；实验方案定下来后按需补代码（handoff 8.4 节） |
-| 6 | 后端分工调整与 HBFSim 后端（R15–R17）：HBFSim 转换器按列存储与每块计数，`hbf run` / `hbf check` 的 `--backend hbfsim` 与主机侧读优先，文档与拐点汇总脚本。rounds 为主力，HBFSim 为首选事件级核对，MQSim 为保守端对照。见 [docs/design/phase6-plan.md](docs/design/phase6-plan.md) | ✅ 完成（R15–R17） |
+| 6 | 后端分工调整与 HBFSim 后端（R15–R17）：HBFSim 转换器按列存储与每块计数，`hbf run` / `hbf check` 的 `--backend hbfsim` 与主机侧读优先，文档与拐点汇总脚本。rounds 为主力，HBFSim 为首选事件级核对，MQSim 为保守端对照。见 [docs/design/phase6-plan.md](docs/design/phase6-plan.md) | ✅ 完成（R15–R17；本地 `716 passed, 3 xfailed`，云端 `715 passed, 1 skipped, 3 xfailed`） |
 | 2C / 后续 | GPU 真实模型 `access.csv` 导出（`hbf/frontend/trace/capture/`）与计时校准；HBM–HBF 动态分层；HBFSim 链路与 HBM 详细模拟 | ⏳ 以后需要时 |
 
 ### 重构后核心模块状态
