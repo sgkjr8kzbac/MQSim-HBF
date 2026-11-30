@@ -10,10 +10,10 @@
 
 **项目一句话**：用模拟器研究“把 LLM 推理的 KV cache 放到 HBF（High Bandwidth Flash，依据 OCP HBF 规范 v0.7.0）上”时，读带宽是否够用、寿命有多长、压缩能带来多少收益，以及现有 KV cache 方案直接搬上来会遇到哪些冲突。模拟器以打过补丁的 MQSim（MQSim-HBF）为核心，Python 写的中间层负责生成地址轨迹，另有一个快速的轮数模型和一个段级寿命模型。
 
-**当前进度（2026-11-29 晚）**：
+**当前进度（2026-11-30）**：
 
-- **第 5 阶段 R10–R14 的代码已全部完成**。最后一轮修正（任务原文和审查结果见 [8.1 节](#81-最后一轮修正已完成)）已审查通过。master 已快进到包含全部内容的最新提交，以后以 master 为主线（2.1 节）。
-- **11-30 更新**：代码审查（60 项精简加 F1–F7 修复，记录在 [code-review.md](code-review.md)）已合进 master；与用户讨论后调整了后端分工（rounds 为主力、HBFSim 为首选事件级核对、MQSim 为保守端对照），第 6 阶段 R15–R17 的计划和以后的迭代方向见 [design/phase6-plan.md](design/phase6-plan.md)。
+- **第 5 阶段计划内的功能已实现并通过审查；实验方案定下来后按需补代码**（R10–R14 最后一轮修正任务原文和审查结果见 [8.1 节](#81-最后一轮修正已完成)）。master 已快进到包含全部内容的最新提交，以后以 master 为主线（2.1 节）。
+- **11-30 更新**：代码审查（60 项精简加 F1–F7 修复，记录在 [code-review.md](code-review.md)）已合进 master；与用户讨论后调整了后端分工（rounds 为主力、HBFSim 为首选事件级核对、MQSim 为保守端对照），第 6 阶段 R15–R17（[design/phase6-plan.md](design/phase6-plan.md)：按列存储转换器与每块计数、`--backend hbfsim` 接入、文档更新与 `scripts/knee_summary.py`）已在 `refactor/modular` 完成。
 - 代码阶段之后有两件事：
   1. 整理文档（README、PLAN、REPORT 拆分、`docs/local-runs.md`）；
   2. **与用户讨论五项实验怎么跑**（讨论清单见 [8.4 节](#84-实验方案讨论清单代码完成后与用户讨论)）。用户明确要求：代码完成前不写实验方案、不跑大实验。
@@ -92,11 +92,10 @@
 
 | 分支 / 标签 | 内容 | 状态 |
 |---|---|---|
-| `master` | **主线**，包含以下所有分支的内容 | 最新 |
-| `refactor/modular` | **本地 agent 的开发分支**：第 4 阶段重构 R0–R9 和第 5 阶段 R10–R14 都在这里开发 | `d2ccc34`，已包含在 master 中，只比 master 少几个文档提交 |
-| `claude/hbf-kv-terms` | 上一个云端会话的审查与文档分支 | 和 master 相同。交接文档收尾后可以删除 |
-| `claude/gallant-maxwell-x9sgi0`（第 1 阶段）、`claude/hbf-kv-study`（第 2 阶段）、`research/hbf-literature`（文献调研） | 旧分支 | 已完全包含在 master 中，**待删除**。云端环境的代理不允许删除远端分支（返回 403），需要用户在 GitHub 网页或本地删除 |
-| `claude/code-cleanup` | 11-29 晚云端做的代码审查与精简（从 master `5429fc3` 切出），记录在 [docs/code-review.md](code-review.md)。除 lifetime `report.md` 里两个文件路径外不改任何输出；有两项会改变输出的问题（F1、F2）只记录未改，需要用户决定 | **未合进 master**，等用户审阅后再合 |
+| `master` | **主线**，包含第 4、5 阶段全部内容及 11-30 代码审查精简与 F1–F7 修复（`d43a3ea`） | 最新主线 |
+| `refactor/modular` | **本地 agent 的开发分支**：第 4 阶段 R0–R9、第 5 阶段 R10–R14 及第 6 阶段 R15–R17 都在这里开发 | R15–R17 已推送，待审查并合进 master |
+| `claude/code-cleanup`、`claude/code-cleanup-fixes` | 11-29/30 代码审查精简与 F1–F7 修复（见 [docs/code-review.md](code-review.md)） | **已于 2026-11-30 合进 master** |
+| `claude/hbf-kv-terms`、`claude/hbf-kv-study`、`research/hbf-literature`、第 1 阶段旧分支 | 历史审查/阶段/文献分支 | 已全部并入 master 并**已删除** |
 | tag `baseline-pre-refactor` | 重构前的冻结点，用于复现 REPORT 里的旧数字 | — |
 
 ### 2.2 角色分工
@@ -329,9 +328,9 @@ README 第 2 节有 mermaid 架构图，第 3 节逐项标注了机制来源：�
 
 | 后端 | 位置 | 用途 |
 |---|---|---|
-| MQSim-HBF | Python 驱动在 `hbf/backends/mqsim/`；上游源码在 `hbf/mqsim/`，固定提交 `51f0f2d` 记在 `hbf/mqsim.commit`（另有 `hbf/mqsim.sha256`）；补丁见 `hbf/patches/series` | 单 stack 页级主验证（读干扰、刷新、寿命计数）。1,024 plane 每进程约 4.2 GB |
-| 轮数模型 | `hbf/backends/rounds/` | 快速路径：读轮数、利用率、MOCS/64 B/UCIe 协议约束、读时间估计（`est_ns` 与 MQSim 差 4.7% 以内） |
-| HBFSim | `hbf/backends/hbfsim/`，固定提交 `8ab183c`，补丁 `0001-die-blocking`、`0002-relax-geometry-limits` | 独立交叉核对；单 stack 1,024 bank 配置 |
+| 轮数模型 | `hbf/backends/rounds/` | **主力快速路径**：全部参数扫描、读轮数、利用率、MOCS/64 B/UCIe 协议约束、读时间估计（位于 HBFSim 与 MQSim 之间） |
+| HBFSim | `hbf/backends/hbfsim/`，固定提交 `8ab183c`，补丁 `0001-die-blocking`、`0002-relax-geometry-limits` | **首选事件级计时核对**（单 stack 与多 stack，内存约 0.4 GB，比 MQSim 快 5–15 倍）；支持 R15 按列转换与每块 `(R, W, E)` 计数、R16 `--backend hbfsim` 与主机侧 `read_first` |
+| MQSim-HBF | Python 驱动在 `hbf/backends/mqsim/`；上游源码在 `hbf/mqsim/`，固定提交 `51f0f2d` 记在 `hbf/mqsim.commit`（另有 `hbf/mqsim.sha256`）；补丁见 `hbf/patches/series` | **保守端对照**（ONFI 半双工），继续承担设备实际每块 `(R, W, E)` 计数（`T-HBFW4`）与设备内读优先调度（`write_order=read_first`）。1,024 plane 每进程约 4.2 GB |
 
 **MQSim 补丁**：
 
@@ -370,7 +369,7 @@ README 第 2 节有 mermaid 架构图，第 3 节逐项标注了机制来源：�
 
 | 工具 | 是什么 | 在本项目中的角色 |
 |---|---|---|
-| HBFSim（FlashLabAE，MIT） | C++ 事件驱动模拟器：HBM4、多 stack、链路、热、主机页级 FTL | **交叉核对后端**。它没有读干扰和保持期刷新，跑几天的寿命模拟也太慢，所以不承担寿命。用户早先放弃它，是因为它不支持通道压缩、序列压缩等；页和 token 的对应仍由我们的前端完成 |
+| HBFSim（FlashLabAE，MIT） | C++ 事件驱动模拟器：HBM4、多 stack、base die TSV/SRAM、ECC、64 B 突发、热、主机页级 FTL | **首选事件级计时核对后端**（单 stack 与多 stack，第 6 阶段 R15–R16 已改为按列存储并接入 `hbf run`/`hbf check --backend hbfsim`，默认开按 die 阻塞、支持主机侧 `read_first` 与 `block_counts.csv`）。内存约 0.4 GB，比 MQSim 快 5–15 倍；偏乐观端，与偏保守端 MQSim（ONFI 半双工）和中间的 rounds 共同构成误差带。刷新决策属于主机侧（§11.5），多天寿命模拟仍由段级寿命模拟器承担；页和 token 的对应仍由我们的前端完成 |
 | ServeLoop（FlashLabAE，MIT，`7d5d7a4`） | vLLM 0.26 规则的调度器（连续批、分块 prefill、16 token 分页、抢占、前缀缓存）加放置策略 | 调度对比（sched-compare）；R13.5、R14 时序交叉核对。它的放置预设只有 all-hbm、weights-hbf-kv-hbm、weights-hbf-kv-hbf-cold，**没有热 KV 放 HBF 的预设**，所以 R13.5 用了自写驱动 |
 | HBF-EventLab（上海交大） | OCP 离散事件模拟器 | 只借鉴了协议机制（MOCS、burst、触发顺序），并用它核对过协议模型（波数一致）。**不接入** |
 | AIConfigurator（NVIDIA，Apache-2.0） | GPU 实测算子表（GEMM、context/generation attention、comm） | R13 查表计时。固定提交 `6cd6f96`，用 `scripts/aic_fetch.sh` 抽取成 npz，运行时只依赖 numpy |

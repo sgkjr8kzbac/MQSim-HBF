@@ -2,9 +2,9 @@
 
 本项目研究把大语言模型推理的 KV cache 直接放在 **HBF（High Bandwidth Flash）** 上会怎样，器件行为以 **OCP HBF 规范 v0.7.0** 为准。它把推理时对 KV cache 的读写换算成对 HBF 的地址访问，再用闪存模型算出读要多久、写入和擦除让芯片磨损多快。
 
-> **当前状态**：第 4 阶段整理与重构（R0–R9）已完成，正在推进第 5 阶段（[docs/design/phase5-plan.md](docs/design/phase5-plan.md)，R10 基础已完成）。实测与核对见 [REPORT.md](REPORT.md)，研究目标与进度见 [PLAN.md](PLAN.md)，重构方案见 [docs/design/restructure.md](docs/design/restructure.md)。重构前的旧默认行为可检出 tag `baseline-pre-refactor` 复现。
+> **当前状态**：第 4 阶段重构（R0–R9）已完成；第 5 阶段（[docs/design/phase5-plan.md](docs/design/phase5-plan.md)，R10–R14）计划内的功能已实现并通过审查（含 11-30 代码审查修复），实验方案定下来后按需补代码；第 6 阶段（[docs/design/phase6-plan.md](docs/design/phase6-plan.md)，R15–R17）后端分工调整、HBFSim 按列转换与 `--backend hbfsim` 接入、拐点汇总脚本已完成。实测与核对见 [REPORT.md](REPORT.md)，研究目标与进度见 [PLAN.md](PLAN.md)。重构前的旧默认行为可检出 tag `baseline-pre-refactor` 复现。
 >
-> **装法假设说明**：当前报告中的全部系统级与寿命结果隐含的是**“加装”（cascade）**装法——GPU 的 HBM 保持 B200 完整的 8 个 stack（约 180 GB、8 TB/s），模型权重留在 HBM，HBF 另外挂上专存 KV cache。拿一部分 HBM 位置换为 HBF 的“替换”装法与“全 HBF”装法（含权重放 HBF）将在第 5 阶段 R13.5 / R14 中支持。
+> **装法假设说明**：早期报告中的系统级与寿命基线默认采用**“加装”（cascade）**装法（保留完整 HBM，HBF 外挂专存 KV cache）。第 5 阶段 R13.5 / R14 已支持**替换（`replace`）**与**全 HBF（`hbf_only`）**装法、HBM 容量检查以及权重放 HBF（`--weights hbm|hbf|split`）。
 
 ---
 
@@ -38,9 +38,9 @@ flowchart LR
     AT[("地址轨迹<br/>前后端唯一接口")]
 
     subgraph BE["后端：只算时间"]
-        MQ["MQSim-HBF<br/>逐命令事件模拟，主验证"]
-        RD["rounds<br/>解析模型，快速扫描"]
-        HS["HBFSim<br/>交叉验证"]
+        RD["rounds<br/>主力解析模型，参数扫描"]
+        HS["HBFSim<br/>首选事件级核对（单/多 stack）"]
+        MQ["MQSim-HBF<br/>保守端对照，每块计数与设备内读优先"]
     end
 
     LT["寿命模型<br/>段级事件模拟"]
@@ -163,16 +163,33 @@ LPA（主机地址）
 
 ### 3.5 后端
 
+三个后端消费同一份地址轨迹，按用途与建模位置分工（详见 [docs/design/phase6-plan.md](docs/design/phase6-plan.md)）：
+
+- **`rounds`（主力）**：所有参数扫描（`hbf sweep`）都用它；计算轮数、利用率、MOCS/64 B/UCIe 主机协议约束和读时间估计，读时延位于 HBFSim 与 MQSim 之间。
+- **`hbfsim`（首选事件级计时核对，单 stack 与多 stack）**：原生建模 base die 的 TSV/SRAM、ECC、64 B 突发和多 stack，内存约 0.4 GB，比 MQSim 快约 5–15 倍。按列存储转换器支持千万页级轨迹并导出 `block_counts.csv`（每块读/编程/擦除次数）；通过 `--backend hbfsim` 接入 `hbf run` / `hbf check`（默认打开按 die 阻塞补丁，可用 `--no-hbfsim-die-blocking` 关闭；`--write-order read_first` 在每个子批内做主机侧稳定读优先重排并在先写后读冲突时回退）。
+- **`mqsim`（保守端对照）**：按 ONFI 半双工总线建模（命令、地址、数据共用窄总线轮流传输），继续承担它独有的两项能力——设备实际执行的每块 `(R, W, E)` 计数（`T-HBFW4`）与设备内读优先调度（`write_order=read_first`）。1,024 plane 每进程约 4.2 GB。
+
+**三者差异**：OCP HBF v0.7.0 规定主机到 base die 为全双工 UCIe 总线（§4、§4.3），而 base die 到 core die 只说明经 TSV 由 base die 控制器调度（§4.3–§4.4），未规定半双工还是全双工。MQSim（ONFI 半双工）偏保守，HBFSim（命令与数据独立流水）偏乐观，rounds 在两者之间（例如稠密 128K：MQSim 1.32 ms、rounds 1.26 ms、HBFSim 1.20 ms）；实验报告把三者的差距作为误差带给出。
+
+**选择后端与编译 HBFSim**：
+- `hbf run` 和 `hbf check` 用 `--backend {rounds,mqsim,hbfsim}` 选择后端（配置键 `[backend] name`）；`--analysis-only` 保留为 `--backend rounds` 的别名；省略 `--backend` 时默认保持 MQSim。
+- HBFSim 需先编译一次：`bash scripts/hbfsim_build.sh`（拉取锁定提交 `hbf/hbfsim.commit`、打入 `hbf/patches/hbfsim/` 补丁并编译到 `.build/hbfsim/`，约 30 s）。只对 MQSim 有意义的选项（如 `--cache-read`、`--read-plane-ns`、`--coalesce-ns`、`--plane-rule`、`--hbf-write`、ONFI 覆盖）在 `--backend hbfsim` 下会显式报错拒绝。
+
+```bash
+bash scripts/hbfsim_build.sh
+python3 -m hbf check --backend hbfsim --layers 2 --context 131072
+```
+
 | 后端与机制 | 做法 | 来源 |
 |---|---|---|
-| **MQSim-HBF** | CMU SAFARI 的 SSD 模拟器，逐命令事件模拟；共 14 个补丁，见 `hbf/patches/series` | 【借鉴】MQSim（FAST 2018） |
+| **rounds** | 同一个 plane 上的读要排队，按需要几轮才读完来估算时间；包含主机协议约束（MOCS、64 B 读突发、UCIe 档位、发射顺序） | 【本项目】方法；协议约束来自【规范】§5.1.2.1 等 |
+| **HBFSim** | 外部 C++ 事件模拟器，`raw-physical` 按列转换与逐子批发送；原生建模 base die TSV/SRAM、ECC、64 B 突发与多 stack；导出 `block_counts.csv`；含 `0001-die-blocking`（默认开）与 `0002-relax-geometry-limits` 两个补丁及主机侧 `read_first` | 【借鉴】FlashLabAE/HBFSim（MIT） |
+| **MQSim-HBF** | CMU SAFARI 的 SSD 模拟器，ONFI 半双工逐命令事件模拟；共 14 个补丁，见 `hbf/patches/series` | 【借鉴】MQSim（FAST 2018） |
 | `T-PLANE` | 扩展到每 die 64 个 plane；Python 侧的多 plane 读规则为 `independent`（任意块和页）；写和擦除始终要求同块号、同页号 | 写和擦除的同页约束来自【规范】§11.2.2；历史对照的 `lockstep` 仍保留在 C++ 补丁中 |
 | `T-CMD` | 多 plane 读命令的开销为单 plane 命令加 (n−1)·δ，而不是按 ONFI 逐页累加；同一时间窗内到达的读合并成一条命令 | 【本项目】；δ 没有公开数据，是【假设】，按敏感性参数扫描 |
 | `T-CACHE` | 读的感测和传输可以重叠（双缓冲） | 【规范】§5.3.1 |
-| `T-HBFW1`–`T-HBFW4` | 静态地址映射（不再由 MQSim 的 FTL 重新映射）；page 0 自动擦除；写入调度 `read_first` 或 `fifo`；关闭 MQSim 自带的垃圾回收；导出每块读、写、擦除计数 | 【规范】§4.6、§5.4.1、§11.5 |
+| `T-HBFW1`–`T-HBFW4` | 静态地址映射（不再由 MQSim 的 FTL 重新映射）；page 0 自动擦除；设备内写入调度 `read_first` 或 `fifo`；关闭 MQSim 自带的垃圾回收；导出每块读、写、擦除计数 | 【规范】§4.6、§5.4.1、§11.5 |
 | `T-PERF` | 修掉完成队列的 O(n²) 查找，结果逐位不变，速度约提升 3 倍 | 【本项目】 |
-| **rounds** | 同一个 plane 上的读要排队，按需要几轮才读完来估算时间；包含主机协议约束（MOCS、64 B 读突发、UCIe 档位、发射顺序） | 【本项目】方法；协议约束来自【规范】§5.1.2.1 等 |
-| **HBFSim** | 外部 C++ 事件模拟器，原始物理地址模式；支持多 stack、HBM4、热模型、`fine-v1` 前端；含按 die 阻塞与放宽单 stack 几何上限两个补丁，作交叉核对后端 | 【借鉴】FlashLabAE/HBFSim（MIT） |
 
 ### 3.6 寿命模型
 
@@ -253,10 +270,10 @@ rounds 估算加 MQSim 抽查，输出 `check.json`：
 python3 -m hbf check --layers 1 --heads 2 --context 512 --blocks-per-plane 32 --mode uniform_pages --fraction 0.25
 ```
 
-只跑 rounds（不编译 MQSim），比较独立 plane 和 16 plane 联动：
+只跑 rounds（不编译 MQSim 或 HBFSim），比较独立 plane 和 16 plane 联动：
 
 ```bash
-python3 -m hbf run --analysis-only --layers 4 --context 8192 --mode uniform_pages --fraction 0.05 --plane-group 1 --plane-group 16
+python3 -m hbf run --backend rounds --layers 4 --context 8192 --mode uniform_pages --fraction 0.05 --plane-group 1 --plane-group 16
 ```
 
 用 `--set section.key=value` 覆盖配置：

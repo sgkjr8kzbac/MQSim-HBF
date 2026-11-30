@@ -2,9 +2,9 @@
 
 本文件记录研究目标、阶段安排、各模块状态和后续可认领的任务，供人与 agent 协作时使用。实验结果写在 [REPORT.md](REPORT.md)，用法写在 [README.md](README.md)，设计讨论记录在 [docs/design/](docs/design/)，参数来源在 [docs/research/params.md](docs/research/params.md)。
 
-> **接手请先读 [docs/handoff.md](docs/handoff.md)**：其中汇总了截至 2026-11-29 的全部讨论、决定、当前进度（R10–R14 代码已完成，最后一轮修正已审查通过）和待办事项。本文件第 5 阶段的状态以交接文档为准，待代码阶段结束后统一更新。
+> **接手请先读 [docs/handoff.md](docs/handoff.md)**：其中汇总了截至 2026-11-30 的全部讨论、决定、当前进度（第 5 阶段计划内的功能已实现并通过审查，实验方案定下来后按需补代码；第 6 阶段 R15–R17 已完成）和待办事项。
 
-最后更新：第 4 阶段整理与重构（[docs/design/restructure.md](docs/design/restructure.md) 的 **R0–R9**）已在 `refactor/modular` 分支全部完成（含 R7 Mooncake 公共请求级轨迹、R9 HBFSim 第二后端评估与 R8 文档收尾）。后端分工：MQSim-HBF 是单 stack 读干扰、刷新与寿命的主验证后端；轮数模型负责 MOCS、协议约束与参数扫描；HBFSim 是独立的交叉核对后端，第 5 阶段打补丁放宽其单 stack 几何限制后，用来核对多 stack。多 stack 的主力是轮数模型与寿命模型。下一阶段（R10–R14）见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md)。本地批量运行方法见 [docs/local-runs.md](docs/local-runs.md)。
+最后更新：第 4 阶段整理与重构（[docs/design/restructure.md](docs/design/restructure.md) 的 **R0–R9**）、第 5 阶段计划内功能（[docs/design/phase5-plan.md](docs/design/phase5-plan.md) 的 **R10–R14** 与 11-30 代码审查修复）及第 6 阶段（[docs/design/phase6-plan.md](docs/design/phase6-plan.md) 的 **R15–R17**）均已在 `refactor/modular` 完成。后端分工：**rounds 是主力**（所有参数扫描）；**HBFSim 是首选的事件级计时核对**（单 stack 与多 stack，内存约 0.4 GB，比 MQSim 快 5–15 倍）；**MQSim 保留为保守端对照**，继续承担设备实际每块 `(R, W, E)` 计数（`T-HBFW4`）与设备内读优先调度（`write_order=read_first`）。三者差距作为误差带报告。本地批量运行方法见 [docs/local-runs.md](docs/local-runs.md)。
 
 ---
 
@@ -32,8 +32,8 @@
 | 2B | 写路径与寿命：请求放置与写序检查（M2）、写入干扰（M5）、寿命解析与事件模拟（M4）、R5 MQSim 写补丁核对、R6 时间线与全尺寸外推 | ✅ 核心完成（vLLM 空闲链表事件模拟与部分扫描实验待按需补全） |
 | 3 | 按 KV 大小公式逐项压缩（MLA、kvspec 分组、K4–K7、Loki/SparQ）；已在 R4 抽离为可选扩展 `hbf/ext/kv_terms/` | ✅ 代码完成并迁入 `hbf/ext/kv_terms/`（独立实验与报告待按需跑） |
 | 4 | 整理与重构（R0–R9）：基线冻结（`baseline-pre-refactor`）、R1 正确性修复与 `T-PERF`、R2 规范行为作默认、R3 分包与地址轨迹唯一接口、R4 微内核与扩展分离、R5 MQSim HBF 写补丁（`T-HBFW1`–`T-HBFW4`）、R6 寿命 MQSim 核对与全尺寸外推、R7 Mooncake 请求级轨迹接入、R9 HBFSim 第二独立后端评估、R8 文档重写 | ✅ **全部完成**（`579 passed, 3 xfailed`） |
-| 5 | R10 基础（prefill 计时修正、两种阻塞口径、几何可配置、HBFSim 补丁）；R11 多 stack（每请求一个 stack 与跨 stack 条带）；R12 放置与回收（`dedicated`、寿命分组、准入水位、前缀按块、prefill 写入到达过程）；R13 GPU 实测算子表计时与 HBM/HBF 封装配置；R14 权重放 HBF；代码完成后再与用户讨论实验方案。见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md) | ✅ 代码完成（`687 passed, 1 skipped, 3 xfailed`）；11-30 代码审查的精简与 F1–F7 修复已合并（`696 passed, 1 skipped, 3 xfailed`，见 [docs/code-review.md](docs/code-review.md)）；实验方案待与用户讨论（handoff 8.4 节） |
-| 6 | 后端分工调整与 HBFSim 后端（R15–R17）：HBFSim 转换器按列存储与每块计数，`hbf run` / `hbf check` 的 `--backend hbfsim` 与主机侧读优先，文档与拐点汇总脚本。rounds 为主力，HBFSim 为首选事件级核对，MQSim 为保守端对照。见 [docs/design/phase6-plan.md](docs/design/phase6-plan.md) | ⏳ 计划已写，待本地 agent 执行 |
+| 5 | R10 基础（prefill 计时修正、两种阻塞口径、几何可配置、HBFSim 补丁）；R11 多 stack（每请求一个 stack 与跨 stack 条带）；R12 放置与回收（`dedicated`、寿命分组、准入水位、前缀按块、prefill 写入到达过程）；R13 GPU 实测算子表计时与 HBM/HBF 封装配置；R14 权重放 HBF。见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md) | ✅ 第 5 阶段计划内的功能已实现并通过审查；11-30 代码审查的精简与 F1–F7 修复已合并（`696 passed, 1 skipped, 3 xfailed`，见 [docs/code-review.md](docs/code-review.md)）；实验方案定下来后按需补代码（handoff 8.4 节） |
+| 6 | 后端分工调整与 HBFSim 后端（R15–R17）：HBFSim 转换器按列存储与每块计数，`hbf run` / `hbf check` 的 `--backend hbfsim` 与主机侧读优先，文档与拐点汇总脚本。rounds 为主力，HBFSim 为首选事件级核对，MQSim 为保守端对照。见 [docs/design/phase6-plan.md](docs/design/phase6-plan.md) | ✅ 完成（R15–R17） |
 | 2C / 后续 | GPU 真实模型 `access.csv` 导出（`hbf/frontend/trace/capture/`）与计时校准；HBM–HBF 动态分层；HBFSim 链路与 HBM 详细模拟 | ⏳ 以后需要时 |
 
 ### 重构后核心模块状态
@@ -44,9 +44,9 @@
 | 前端轨迹输入 | `hbf/frontend/trace/{tokens,synthetic,requests}.py` | ✅ | `access.csv`、合成生成（含分组挂接）、请求流与 Mooncake FAST'25 导入器（`docs/traces.md`） |
 | KV 格式、布局与放置 | `hbf/frontend/kv/{tensors,formats,layouts,placement}.py` | ✅ | 核心压缩格式、4 种布局、多请求快照与写序检查（多请求默认 `packed`） |
 | 地址轨迹与时间线 | `hbf/frontend/{pages,refresh,timeline,addrtrace}.py` | ✅ | 前后端唯一接口（`addr.npz`/`layers.npz`/`addr.json`）、刷新插入、请求流时间线展开、§5.4.1/§5.4.3 校验 |
-| MQSim 后端 | `hbf/backends/mqsim/{build,schedule,run,parse}.py` | ✅ | 14 个补丁（含 `T-PERF` 与 `T-HBFW1`–`T-HBFW4`），单 stack 主验证本体 |
-| 轮数后端 | `hbf/backends/rounds/{analysis,timing}.py` | ✅ | numpy 机制分析、读时间估算与 MOCS/UCIe 协议约束 |
-| HBFSim 后端 | `hbf/backends/hbfsim/{build,convert,run,parse}.py` | ✅ | 锁定 `8ab183cc`、`raw-physical` 转换器、`hbfsim-ocp.cfg`、`0001-die-blocking.patch` |
+| MQSim 后端 | `hbf/backends/mqsim/{build,schedule,run,parse}.py` | ✅ | 14 个补丁（含 `T-PERF` 与 `T-HBFW1`–`T-HBFW4`），保守端对照，承担设备实际每块 `(R, W, E)` 计数与设备内读优先调度（`write_order=read_first`） |
+| 轮数后端 | `hbf/backends/rounds/{analysis,timing}.py` | ✅ | 主力快速后端：numpy 机制分析、读时间估算与 MOCS/UCIe 协议约束，用于全部参数扫描 |
+| HBFSim 后端 | `hbf/backends/hbfsim/{build,convert,run,parse}.py` | ✅ | 首选事件级计时核对（单/多 stack）：锁定 `8ab183cc`、按列存储转换器、每块 `(R, W, E)` 计数、`0001-die-blocking` 与 `0002-relax-geometry-limits`、主机侧 `read_first`、`--backend hbfsim` |
 | 寿命模型 | `hbf/lifetime/{geometry,clock,counts,analytic,interference,report,cli}.py`、`sim/` | ✅ | 核心 `ReadTimeClock`、MQSim 计数换算、解析模型、段级事件模拟与 M5 干扰 |
 | 统一入口与注册表 | `hbf/{registry,run,cli,sweep,models}.py` | ✅ | 统一插件注册表、TOML/JSON 配置与 `--set`、统一子命令 `python3 -m hbf` |
 | 可选扩展 | `hbf/ext/{system,kv_terms}/` | ✅ | 可整目录删除不影响核心运行（`tests/test_core_without_ext.py` 守卫） |
@@ -85,7 +85,7 @@
 
 **默认行为与多后端原则**
 - 规范行为（OCP HBF v0.7.0）一律是默认值，不再为旧默认加兼容开关；旧报告数字靠 tag `baseline-pre-refactor` 复现。
-- 单 stack 读干扰/刷新/寿命以 **MQSim-HBF** 为主验证本体，轮数模型公式改动须附 MQSim 对照；多 stack 以 **轮数模型与寿命模型** 为主力，**HBFSim**（R10.4 打补丁放宽单 stack 几何限制后）作为独立的交叉核对后端，MQSim 做小规模核对，且不得破坏 MQSim 后端结果。HBFSim + ServeLoop 还用于核对 R13.5（HBM/HBF 封装）和 R14（权重放 HBF）的时序；它们没有读干扰和保持期刷新，也不适合连续几天的模拟，所以不承担寿命模拟。
+- **三后端分工**：**rounds 是主力**，所有参数扫描都用它；**HBFSim 是首选的事件级计时核对**（单 stack 与多 stack，内存约 0.4 GB，比 MQSim 快 5–15 倍，原生建模 base die 的 TSV/SRAM、ECC、64 B 突发与多 stack，并支持 R15 按列转换/每块计数与 R16 `--backend hbfsim`）；**MQSim 保留为保守端对照**，继续承担设备实际执行的每块 `(R, W, E)` 计数（`T-HBFW4`）与设备内读优先调度（`write_order=read_first`），且不得破坏 MQSim 后端结果。ONFI 半双工（MQSim 偏保守）与命令/数据独立流水（HBFSim 偏乐观）均为规范留白处的建模假设，rounds 在两者之间，三者差距作为误差带报告。HBFSim + ServeLoop 还用于核对 R13.5（HBM/HBF 封装）和 R14（权重放 HBF）的时序；多天寿命模拟仍由段级寿命模拟器承担。
 - 前后端唯一接口为地址轨迹（`addr.npz`/`layers.npz`/`addr.json`）；如确需新增字段，须同步更新 MQSim、轮数与 HBFSim 三个后端。
 
 **测试与资源约束**

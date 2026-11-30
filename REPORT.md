@@ -1281,6 +1281,73 @@ R13 在 `hbf/ext/system/` 接入 NVIDIA AIConfigurator 实测算子表（固定�
 
 全部 6 组工况的 HBM 容量校验均通过，步时最大绝对误差 **1.68%**、HBF 带宽最大绝对误差 **1.66%**（均远低于 15% 目标）。
 
+## R15–R16 HBFSim 后端
+
+第 6 阶段（[docs/design/phase6-plan.md](docs/design/phase6-plan.md)）将三后端分工调整为：**rounds 作主力**（全部参数扫描）、**HBFSim 作首选事件级计时核对**（单 stack 与多 stack）、**MQSim 保留为保守端对照**（ONFI 半双工、设备实际每块计数与设备内读优先）。R15 消除 HBFSim 转换器的逐页对象内存瓶颈并补齐每块计数；R16 将 HBFSim 正式接入 `hbf run` / `hbf check`。
+
+### R15 按列存储转换器、流式发送与每块计数
+
+- **按列存储与兼容接口（[hbf/backends/hbfsim/convert.py](hbf/backends/hbfsim/convert.py)、[run.py](hbf/backends/hbfsim/run.py)）**：`ConvertedBatch` 改为保存 NumPy 列（`lpa`、`op`、`addr`、`bytes`、`cls`、`useful_bytes`、`burst_bytes`、`burst_runs`），不再为每页构造 `ConvertedRequest`；保留 `.requests` 按需物化属性、旧 5 参数构造及 `write_replay_trace` 格式。`simulate_batches` 改为逐个子批经 `run_physical_batch` 从列拼装 TX 文本，发完即丢，同时将 `has_writes`、zone 重置检查与每子批读写页数改为整列计算。
+- **每块计数（`block_counts.csv`）**：在 raw-physical 模式下由转换后的物理地址列用 `np.bincount` 统计每块 `reads` 和 `programs`；从 HBFSim 源码（`HbfController::block_erase_counts()`，`src/host/hbf_controller.cpp:3098-3111`；`HbfController::block_index()`，`5373-5382, 6263-6273`；`reserve_static_physical_block_extent(0, static_blocks)`，`simulation_session.cpp:310-318`）确认 `WEAR_SNAPSHOT` 的 `block_erase_counts` 严格按 `(stack, channel, die, plane, block)` 行主序排列并跳过每 plane 前 `static_blocks` 个只读静态块（其擦除数恒为 0）。据此在运行目录写出非零块的 `block_counts.csv`（列：`stack, channel, die, plane, block, reads, programs, erases`），并将汇总写入 `statistics.json`。
+- **等价性与每块计数验收**：
+  - 改前/改后在全部 **62 组测试范围、651 批发送报文**（覆盖 [tests/test_hbfsim.py](tests/test_hbfsim.py)、[tests/test_multistack.py](tests/test_multistack.py)、R9 15 点 `matched` / `fullpage`、R5 10 点 `plane` / `die` / `simulate_batches`）上，逐批 SHA-256 文本摘要 **100% 相同**；40 组运行目录的 `batches.csv`、`layers.csv`、`steps.csv` 与 `statistics.json`（除 `wall_seconds` 和新增计数字段）**逐字节相同**。
+  - 在含读写混合与 page-0 自动擦除的小轨迹上同时运行 MQSim（`--hbf-write`，导出 `T-HBFW4` `block_counts.csv`）与 HBFSim，两边均经 [hbf/device/address.py](hbf/device/address.py) 从 LPA 对齐物理坐标，每块 `(reads, programs, erases)` 逐块完全一致（含 `static_blocks > 0` 偏移回归，见 [tests/test_hbfsim.py](tests/test_hbfsim.py)）。
+- **大轨迹峰值内存与耗时对照**（1 stack OCP `16×4×16`，子批 8,192 页，只读轨迹，单进程实测）：
+
+| 规模 | 版本 | 转换耗时 (s) | 发送+模拟耗时 (s) | 总耗时 (s) | Python `tracemalloc` 峰值 (MiB) | 进程峰值 RSS (MiB) | HBFSim 步时 (ns) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 3,145,728 页（24 层 × 131,072 页，384 子批） | R15 改前 | 31.426 | 34.077 | 65.503 | 956.10 | 3,269.57 | 14,387,935.86 |
+| 3,145,728 页（24 层 × 131,072 页，384 子批） | R15 改后 | **0.338**（93.0×） | **16.350**（2.08×） | **16.688**（3.93×） | **61.54**（15.5×） | **143.70**（22.8×） | 14,387,935.86 |
+| 12,582,912 页（32 层 × 393,216 页，1,536 子批） | R15 改后 | 1.501 | 65.605 | 67.106 | 190.70 | 394.66 | 57,551,743.42 |
+
+全量单进程测试：`700 passed, 3 xfailed`（[evidence/pytest/r15.log](evidence/pytest/r15.log)）。
+
+### R16 `hbf run` / `hbf check` 接入 HBFSim
+
+- **命令与默认设置（[hbf/cli.py](hbf/cli.py)、[hbf/run.py](hbf/run.py)）**：新增 `--backend {rounds,mqsim,hbfsim}`（配置键 `[backend] name`），`--analysis-only` 保留为 `--backend rounds` 别名，省略时保持现有默认行为不变。选 `hbfsim` 时跳过 `batches_from_trace` 直接送入 R15 按列转换器，在 `report.md` 输出 `## HBFSim` 节，`summarize_check` 按后端读取 `hbfsim_ns` 或 `mqsim_ns`（MQSim 的 `check.json` 键名不变）。默认打开按 die 阻塞（`0001-die-blocking`，可用 `--no-hbfsim-die-blocking` 关闭），沿用 `match_core_bw=True` 与 `burst` 读字节口径。显式拒绝仅适用于 MQSim 的选项（`--cache-read`、`--read-plane-ns`、`--coalesce-ns`、`--plane-rule`、`--hbf-write`、`--physical`、ONFI/挂起/调度覆盖）及无法映射到 HBFSim 的拓扑（如 `64x16`、非 4,096 B 页）。
+- **主机侧读优先（`--write-order read_first`）**：经 HBFSim 源码（`SimulationSession::run_batch`，`src/physical/simulation_session.cpp:1360-1376, 1520-1560`）确认，同批内 `issue_ns` 相同且目标同为 `HBF_PHYSICAL` 的事务严格按输入行序从优先队列弹出并入队。`--write-order read_first` 在每个子批内将读稳定排在写前；若同一子批存在先写后读同页（RAW）依赖，则保持原序并在 `statistics.json` 累加 `read_first_fallback_batches`（无二进制单测与模拟器集成测试见 [tests/test_hbfsim_cli.py](tests/test_hbfsim_cli.py)）。
+- **验收 1：R9 15 点 `hbf check --backend hbfsim` 对照**（全部 15 点与 [evidence/r9-phase2a-3way.csv](evidence/r9-phase2a-3way.csv) 的 `hbfsim_matched_ns` 一致，最大舍入差 `0.0046 ns`）：
+
+| 工况 | `hbf check --backend hbfsim` (ns) | R9 `hbfsim_matched_ns` (ns) | 差值 (ns) | `rounds est_batches_ns` (ns) | `rounds` 相对误差 |
+|---|---:|---:|---:|---:|---:|
+| `dense-128k-1024` | 1,198,994.65 | 1,198,994.65 | 0.0046 | 1,259,072 | +5.01% |
+| `dense-128k-384` | 2,948,058.56 | 2,948,058.56 | 0.0042 | 2,991,296 | +1.47% |
+| `dense-128k-3072` | 1,152,652.05 | 1,152,652.05 | 0.0028 | 1,171,008 | +1.59% |
+| `dense-32k-b8` | 1,198,994.65 | 1,198,994.65 | 0.0046 | 1,259,072 | +5.01% |
+| `tokens1-128k-striped` | 47,296.33 | 47,296.33 | 0.0038 | 49,238 | +4.11% |
+| `tokens5-128k-striped` | 130,878.33 | 130,878.33 | 0.0038 | 137,102 | +4.76% |
+| `tokens5-128k-layer` | 167,204.33 | 167,204.33 | 0.0038 | 176,500 | +5.56% |
+| `kivi2-dense-32k` | 58,419.91 | 58,419.91 | 0.0004 | 61,068 | +4.53% |
+| `kivi2-tokens1-16` | 70,980.33 | 70,980.33 | 0.0038 | 75,162 | +5.89% |
+| `kivi2-tokens1-128` | 26,353.67 | 26,353.67 | 0.0029 | 26,824 | +1.78% |
+| `int4-dense-32k` | 88,434.33 | 88,434.33 | 0.0018 | 91,604 | +3.58% |
+| `quest-tokens5-32k` | 91,944.33 | 91,944.33 | 0.0038 | 97,192 | +5.71% |
+| `tr2048-dense-8k` | 70,841.17 | 70,841.17 | 0.0041 | 74,316 | +4.91% |
+| `tr8192-tokens5-32k` | 149,288.33 | 149,288.33 | 0.0038 | 153,296 | +2.68% |
+| `staggered-sink` | 24,012.61 | 24,012.61 | 0.0012 | 23,260 | -3.13% |
+
+- **验收 2：多 stack 端到端**：`hbf check --backend hbfsim --model llama-3.1-8b --gpu b200 --stacks 4 --batch 4 --context 8192` 跑通，step 0 读 262,144 页，HBFSim `1,198,994.65 ns`、rounds `est_batches_ns = 1,259,072 ns`（`+5.01%`）、`tpot_hbf_est = 3.604 ms`（`1,109.8 tok/s`），且保留完整 `meta.json` 供 `hbf system` 复用。
+- **验收 3：10 点写入干扰并列对照**（按 die 阻塞均开启；额外读时延增量，单位 ns）：
+
+| 工况 | MQSim `fifo` (ns) | MQSim `read_first` (ns) | HBFSim 时间线 `fifo` (ns) | HBFSim 时间线 `read_first` (ns) | HBFSim 同子批 `fifo` (ns) | HBFSim 同子批 `read_first` (ns) |
+|---|---:|---:|---:|---:|---:|---:|
+| `P1_prog_fits_gap` | 0 | 0 | 0.0 | 0.0 | 100,547.6 | 0.0 |
+| `P2_prog_overflows_gap` | 86,483 | 86,483 | 61,912.9 | 61,912.9 | 100,547.6 | 0.0 |
+| `P3_prog_burst_tight` | 230,364 | 102,602 | 191,912.9 | 191,912.9 | 200,547.6 | 0.0 |
+| `P4_prog_350us_spread` | 552,966 | 552,966 | 503,825.8 | 503,825.8 | 701,095.2 | 0.0 |
+| `P5_erase_fits_gap` | 0 | 0 | 0.0 | 0.0 | 1,101,170.6 | 0.0 |
+| `P6_erase_overflows_gap` | 737,203 | 629,008 | 701,170.6 | 701,170.6 | 1,101,170.6 | 0.0 |
+| `P7_partial_1die_wave` | 102,601 | 102,601 | 87,816.9 | 87,816.9 | 97,816.9 | 0.0 |
+| `P8_full_ocp_64die` | 152,966 | 152,966 | 106,510.9 | 106,510.9 | 206,510.9 | 0.0 |
+| `P9_p2_coalesce_1ns` | 172,162 | 77,848 | 61,912.9 | 61,912.9 | 100,547.6 | 0.0 |
+| `P10_partial_1plane_wave` | 60,442 | 60,442 | 60,632.9 | 60,632.9 | 100,632.9 | 0.0 |
+
+**差别解释**：
+1. **主机侧读优先 vs 设备内读优先**：在 R9 的 10 点时间线中，写波次比读早 `gap_ns`（10–1,200 µs）到达。HBFSim 的 `--write-order read_first` 仅在**同一子批（同 `issue_ns`）内**把读排到写前，无法越过早先已入队的写事务，因此在 R9 时间线上 `HBFSim read_first == HBFSim fifo`；而 MQSim（`T-HBFW2`）是**设备内 TSU 读优先**，在 `P3`（第二波写尚在队列中时读到达，读跳过第二波写使阻塞从 230 µs 降至 103 µs）、`P6`（擦除期间读跳过排队写）和 `P9`（`coalesce_ns=1` 拆开多 plane 写命令时读插队）上显著低于 `fifo`。当读写位于**同一子批**时（右两列，对应 `hbf run --backend hbfsim --write-order read_first` 的按子批发送），主机侧读优先把读稳定排到写前，全部 10 点读增量均降为 `0.0 ns`（`read_first_fallback_batches = 0`）。
+2. **ONFI 半双工总线开销**：在 `P2`、`P4`、`P7`、`P8` 上 MQSim 比 HBFSim 高约 15–50 µs，原因是 MQSim 按 ONFI 半双工在窄核心通道上串行传输多 plane 编程页数据及命令，而 HBFSim 将命令与数据按独立流水建模；`P9` 另因 HBFSim 不使用 MQSim 的 `coalesce_ns=1` 窗口而与 `P2` 一致。这也印证了第 6 阶段保留 MQSim 用于设备内读优先核对和保守端对照的必要性。
+
+全量单进程测试：`714 passed, 3 xfailed`（[evidence/pytest/r16.log](evidence/pytest/r16.log)）。
+
 ## 规范一致性审查（OCP HBF v0.7.0）
 
 第 1 阶段之后，由两个子代理先后对照 OCP HBF 规范 v0.7.0 审查并互相核实，关键数字另行复算。页码取自规范 PDF 页脚。结论：独立 plane 的结果都有效；页在 plane 内的偏移不符合规范，影响所有 lockstep 和条带布局的结论；另有两项配置能力缺失和若干文档措辞问题。
