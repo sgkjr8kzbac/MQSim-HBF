@@ -20,7 +20,7 @@ git merge --ff-only origin/master
 python3 -m pip install numpy pytest
 ```
 
-MQSim 相关任务（`tests`、`mqsim`）另外需要 g++、make、git 和 GNU time（`/usr/bin/time`），首次运行会自动编译。
+MQSim 相关任务（`tests`、`mqsim`）另外需要 g++、make、git 和 GNU time（`/usr/bin/time`），首次运行会自动编译。`tests` 里的 HBFSim 测试还需要支持 C++20 的 g++（如 GCC 13+）、cmake 和网络：首次运行会按 `hbf/hbfsim.commit` 拉取并编译到 `.build/hbfsim/`，也可以先手动跑 `bash scripts/hbfsim_build.sh`（约 30 s）。
 
 ## 一键运行
 

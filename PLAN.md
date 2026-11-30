@@ -113,7 +113,7 @@
 | `build_timeline`、`insert_refreshes` | `hbf/verify/timeline.py`、`refresh.py` | 请求流按时间展开为 LPA 级读写/释放/刷新地址轨迹 |
 | `simulate`、`batches_from_trace`、`block_counts` | `hbf/backends/mqsim/` | MQSim 后端执行、地址轨迹转批与 `T-HBFW4` 每块计数解析 |
 | `analyze_trace`、`estimate_ns` | `hbf/backends/rounds/` | 轮数与机制分析、读时间估算与主机协议约束 |
-| `build`、`convert_trace`、`simulate_trace`、`HbfSimSession` | `hbf/backends/hbfsim/` | HBFSim 第二独立后端构建、地址转换与 `raw-physical` 执行 |
+| `build`、`convert_trace`、`simulate_batches`、`simulate_trace`、`HbfSimSession` | `hbf/backends/hbfsim/` | HBFSim 构建、按列存储的地址转换、`raw-physical` 执行与每块计数；命令行入口为 `hbf run` / `hbf check --backend hbfsim` |
 | `StepClock`、`ReadTimeClock`、`counts_from_trace`、`simulate`、`analytic` | `hbf/lifetime/` | 核心寿命时钟接口、MQSim 计数换算、解析模型与段级事件模拟 |
 | `python3 -m hbf sweep GRID.json` | `hbf/sweep.py` | 配置键笛卡儿积批量运行与汇总 |
 

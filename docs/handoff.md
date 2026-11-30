@@ -24,7 +24,7 @@
 2. 本文已由三个子代理分别核对过规范、仓库事实、结果与历史，发现的问题都已改正（[8.7 节](#87-本交接文档的核对记录)）。读到和仓库对不上的地方，以仓库和 REPORT 为准，并顺手改正本文。
 3. 按 [8.3 节](#83-代码阶段结束后的文档整理) 整理文档，再和用户讨论实验（[8.4 节](#84-实验方案讨论清单代码完成后与用户讨论)）。
 
-**阅读顺序**：本文 → [README.md](../README.md)（架构、机制来源、用法） → [docs/design/phase5-plan.md](design/phase5-plan.md)（当前阶段计划与协作规则） → [REPORT.md](../REPORT.md)（全部结果，按需看对应章节） → [docs/research/literature.md](research/literature.md)（文献调研）。
+**阅读顺序**：本文 → [README.md](../README.md)（架构、机制来源、用法） → [docs/design/phase6-plan.md](design/phase6-plan.md)（11-30 的后端分工和以后的迭代） → [docs/design/phase5-plan.md](design/phase5-plan.md)（第 5 阶段计划与协作规则） → [REPORT.md](../REPORT.md)（全部结果，按需看对应章节） → [docs/research/literature.md](research/literature.md)（文献调研）。
 
 ---
 
@@ -52,13 +52,13 @@
 下面大部分是 11-28 用户回答问题时确认的，后来一直有效。更早的方向性决定是 11-24 用户说的“咱们还是优先贴着规范走吧”。
 
 - **产出**：“两者都要，结论优先”。先出结论，同时留下一个可复用的模拟器。
-- **核心**：MQSim-HBF 是模拟器本体。Python 轮数模型保留，作为快速路径。
+- **核心**：MQSim-HBF 是模拟器本体。Python 轮数模型保留，作为快速路径。**11-30 调整**：rounds 为主力，HBFSim 为首选的事件级计时核对，MQSim 为保守端对照（[phase6-plan.md](design/phase6-plan.md) 第一节）。
 - **接口**：前端生成 MQSim 的输入；前后端之间唯一的接口是**地址轨迹**。
 - **扩展**：GPU、TPOT 计时和第 3 阶段的各种压缩方法都做成内置扩展（`hbf/ext/`），默认关闭。README 写明删掉它们不影响模拟器。
 - **兼容**：旧结果用 tag `baseline-pre-refactor` 冻结，不再兼容旧默认值；规范行为一律作为默认值。
 - **MQSim 改动**：短期内只用少量补丁补齐 HBF 规则；完整的 HBF FTL 内置进 MQSim 是长期目标。
 - **HBF-EventLab**：不接入，只借鉴机制（11-25 定）。
-- **HBFSim + ServeLoop**：作为交叉核对后端，见 5.9 节；11-29 用户同意在 R13.5、R14 加它们的交叉核对。
+- **HBFSim + ServeLoop**：作为交叉核对后端，见 5.9 节；11-29 用户同意在 R13.5、R14 加它们的交叉核对。11-30 起 HBFSim 是首选的事件级计时核对，并已接入 `hbf run` / `hbf check --backend hbfsim`（R15–R16）。
 - **精度不评测**：不评测压缩和稀疏对模型精度的影响，引用原论文（KIVI、Quest 等）的结论（phase5-plan 第一节）。
 - **几何和 tR 作扫描**：不加 256 bank 预设；扫描每 stack 512/1,024 个 plane、每 die 16/64 个 bank 和 tR，第 1 项结论要在几何 × tR 的范围内给出（phase5-plan 第一节）。
 
@@ -269,9 +269,9 @@
 
 ```
 输入（三选一）              调度 / 时间线              中间层：地址安排                     后端（可选三种）
-合成生成 ──┐          ┌─ 快照（单步，读带宽）─┐     格式 → 布局 → 放置 → 静态映射(§4.6)    ┌─ MQSim-HBF（单 stack 主验证）
-access.csv ├─→ 前端 ──┤                       ├──→  ──────────────────────────────── ──→  ├─ 轮数模型（快速路径，含协议约束）
-请求级轨迹 ┘          └─ 时间线（多步，寿命）─┘     地址轨迹 addr.npz/layers.npz/addr.json └─ HBFSim（交叉核对）
+合成生成 ──┐          ┌─ 快照（单步，读带宽）─┐     格式 → 布局 → 放置 → 静态映射(§4.6)    ┌─ MQSim-HBF（保守端对照，每块计数）
+access.csv ├─→ 前端 ──┤                       ├──→  ──────────────────────────────── ──→  ├─ 轮数模型（主力，含协议约束）
+请求级轨迹 ┘          └─ 时间线（多步，寿命）─┘     地址轨迹 addr.npz/layers.npz/addr.json └─ HBFSim（首选事件级核对）
                                                                 │
                               寿命模型（段级事件模拟，调用轮数时钟）←┘
                               扩展 ext/system：GPU 计时（roofline / AIC 查表）、装法、权重放 HBF
@@ -677,7 +677,8 @@ README 和 PLAN 由云端更新，这一轮不用改。
 
 - HBM–HBF 动态分层：HBM 当 HBF 的缓存，包括迁移流量对寿命的影响。
 - 方案 B：ServeLoop 调度导入器，把 `HbfWearReplayer` 正式化；方案 A：在核心里加分块 prefill 和抢占。
-- 用 HBFSim 详细模拟链路和 HBM。
+- 用 HBFSim 详细模拟链路和 HBM（做法见 [phase6-plan.md](design/phase6-plan.md) 第三节）。
+- 第 6 阶段之后的迭代：HBFSim 的 `gaps` 写调度、刷新流量注入和读优先补丁，全 HBM 基线的开环模拟，拐点自动扫描，容量构成统计（phase6-plan 第三节；PLAN 任务 T-HS1–T-HS3、T-HBM0、T-KNEE、T-CAP）。
 - 比 zone 更细的块级重映射（对应 SPLASH 的 RBT）对照模式，量化规范映射的代价。规范本身已有主机控制的 zone 级重映射（§11.4.1），项目目前也没有模拟。
 - 有 GPU 之后：token 级轨迹采集（T-C1）、KIVI 和 StreamingLLM 的确定性适配器（T-C2）、计时校准。
 - 张量并行的单卡份额；MoE 的专家路由。
@@ -777,9 +778,11 @@ HBF_AIC_TABLES_DIR=<缓存目录>/tables python -m pytest -q tests/test_aic.py
 | 文档 | 内容 |
 |---|---|
 | [README.md](../README.md) | 研究问题、架构图、各机制及来源、已知简化、安装、快速开始、配置、地址轨迹格式、后端对比、数据集 |
-| [PLAN.md](../PLAN.md) | 研究目标、阶段、模块状态、可认领任务、协作规则、主要接口（第 5 阶段的状态待 8.3 节更新） |
-| [REPORT.md](../REPORT.md) | 全部验证和实验结果（第 0 阶段到 R14），待拆分 |
+| [PLAN.md](../PLAN.md) | 研究目标、阶段、模块状态、可认领任务、协作规则、主要接口 |
+| [REPORT.md](../REPORT.md) | 全部验证和实验结果（第 0 阶段到 R16），待拆分 |
 | [docs/design/phase5-plan.md](design/phase5-plan.md) | 第 5 阶段 R10–R14 计划、实验讨论参考、以后再做、协作规则和停止规则 |
+| [docs/design/phase6-plan.md](design/phase6-plan.md) | 第 6 阶段 R15–R17：11-30 的后端分工、HBFSim 后端接入，以及以后各版本的迭代方向 |
+| [docs/code-review.md](code-review.md) | 11-29/30 代码审查：60 项精简、F1–F7 修复和验证记录 |
 | [docs/design/restructure.md](design/restructure.md) | 第 4 阶段重构计划 R0–R9（已完成），含地址轨迹规范、扩展机制、T-PERF |
 | [docs/design/sched-compare.md](design/sched-compare.md) | 我们的简化调度和 ServeLoop 的对比 |
 | [docs/design/phase2a-decisions.md](design/phase2a-decisions.md)、[phase2b-design.md](design/phase2b-design.md)、[phase2b-decisions.md](design/phase2b-decisions.md)、[phase2b-sim-plan.md](design/phase2b-sim-plan.md) | 第 2 阶段的设计和决定 |
@@ -789,5 +792,5 @@ HBF_AIC_TABLES_DIR=<缓存目录>/tables python -m pytest -q tests/test_aic.py
 | [docs/research/params.md](research/params.md) | 器件参数假设和来源 |
 | [docs/traces.md](traces.md) | 请求级和 token 级轨迹格式、Mooncake 获取方式 |
 | [docs/cli-migration.md](cli-migration.md) | 旧命令行到新子命令的对照 |
-| [docs/local-runs.md](local-runs.md) | 本地运行清单（已过时，待更新） |
+| [docs/local-runs.md](local-runs.md) | 本地批量运行清单（分支流程和测试预期已更新；各任务的扫描网格仍是第 2 阶段的） |
 | [docs/code-review.md](code-review.md) | 代码审查与精简记录（分支 `claude/code-cleanup`）：每项发现、改法、验证方法和结果，以及会改变输出、待决定的问题 |
