@@ -1,0 +1,15 @@
+On the Portraits of English Authors on Gardening by Samuel Felton, context 32768: 1024-token write windows, history = prefill queries in the 512 tokens after each window; 10% budget
+  16 tokens per page                 oracle  centroid
+    position                     0.665   0.589
+    key                          0.696   0.644
+    query-weighted key           0.705   0.652
+    co-selection bitmap          0.677   0.607
+    co-selection weights         0.684   0.617
+    key + co-selection           0.701   0.645
+  64 tokens per page                 oracle  centroid
+    position                     0.576   0.512
+    key                          0.623   0.572
+    query-weighted key           0.629   0.573
+    co-selection bitmap          0.605   0.546
+    co-selection weights         0.610   0.550
+    key + co-selection           0.627   0.573

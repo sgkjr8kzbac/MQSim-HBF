@@ -1,0 +1,19 @@
+Reminiscences of Pioneer Days in St. Paul by Frank Moore, context 8192: hot-zone share of attention mass 0.698; 16-token pages, 10% of cold pages
+  centroid position                                 0.490
+  centroid position                                 0.551  (budget + summary scan of 1 more copy)
+  centroid position                                 0.607  (budget + summary scan of 2 more copy)
+  centroid key-packed                               0.527
+  centroid key-packed                               0.589  (budget + summary scan of 1 more copy)
+  centroid key-packed                               0.643  (budget + summary scan of 2 more copy)
+  centroid position + position+8                    0.492
+  centroid position + key-packed                    0.528
+  centroid position + position+8 + key-packed       0.529
+  oracle   position                                 0.566
+  oracle   position                                 0.623  (budget + summary scan of 1 more copy)
+  oracle   position                                 0.673  (budget + summary scan of 2 more copy)
+  oracle   key-packed                               0.592
+  oracle   key-packed                               0.650  (budget + summary scan of 1 more copy)
+  oracle   key-packed                               0.699  (budget + summary scan of 2 more copy)
+  oracle   position + position+8                    0.578
+  oracle   position + key-packed                    0.603
+  oracle   position + position+8 + key-packed       0.609

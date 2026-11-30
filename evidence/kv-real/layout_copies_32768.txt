@@ -1,0 +1,19 @@
+On the Portraits of English Authors on Gardening by Samuel Felton, context 32768: hot-zone share of attention mass 0.554; 16-token pages, 10% of cold pages
+  centroid position                                 0.589
+  centroid position                                 0.651  (budget + summary scan of 1 more copy)
+  centroid position                                 0.701  (budget + summary scan of 2 more copy)
+  centroid key-packed                               0.644
+  centroid key-packed                               0.704  (budget + summary scan of 1 more copy)
+  centroid key-packed                               0.751  (budget + summary scan of 2 more copy)
+  centroid position + position+8                    0.593
+  centroid position + key-packed                    0.632
+  centroid position + position+8 + key-packed       0.629
+  oracle   position                                 0.665
+  oracle   position                                 0.721  (budget + summary scan of 1 more copy)
+  oracle   position                                 0.765  (budget + summary scan of 2 more copy)
+  oracle   key-packed                               0.696
+  oracle   key-packed                               0.750  (budget + summary scan of 1 more copy)
+  oracle   key-packed                               0.792  (budget + summary scan of 2 more copy)
+  oracle   position + position+8                    0.677
+  oracle   position + key-packed                    0.702
+  oracle   position + position+8 + key-packed       0.705

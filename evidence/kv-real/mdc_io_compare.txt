@@ -1,0 +1,9 @@
+model=llama-3.1-8b context=131072 fraction=0.05 batch=1
+case | scheme | stored/bf16 | pages | pages/dense | rounds | balance_loss | imbalance_ms | read_ms | tpot_ms
+A | dense bf16 | 1.000 | 4194304 | 1.000 | 4096 | 1.00 | 0.00 | 18.18 | 20.52
+B | sparse bf16, ideal selector | 1.000 | 209920 | 0.050 | 481 | 2.15 | 1.05 | 2.13 | 4.47
+B2 | quest summaries + sparse | 1.062 | 472064 | 0.113 | 744 | 1.55 | 1.08 | 3.28 | 5.63
+C | loki r32 (= 1 of 4 rotated groups) | 1.000 | 803310 | 0.192 | 1110 | 1.39 | 1.27 | 4.89 | 7.24
+D | 4-bit K label + full bf16 K/V | 1.125 | 734208 | 0.175 | 1000 | 1.36 | 1.08 | 4.41 | 6.76
+E | int8 as 2 bit-planes, high all | 0.500 | 1243026 | 0.296 | 1472 | 1.21 | 1.04 | 6.49 | 8.84
+F | int4 dense | 0.250 | 1048576 | 0.250 | 1024 | 1.00 | 0.00 | 4.64 | 6.99

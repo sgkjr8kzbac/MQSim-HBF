@@ -1,0 +1,69 @@
+On the Portraits of English Authors on Gardening by Samuel Felton: 28 layers, 2 KV heads x 6 query heads, d 128, context 32768, 16 decode queries, cold tokens [256, 32256)
+
+A. Cold-mass recall: tokens per page x summary x budget
+  tok/page  budget  oracle  centroid  quest
+        16      5%  0.523  0.444  0.366
+        16     10%  0.665  0.589  0.520
+        16     20%  0.807  0.750  0.700
+        16     40%  0.927  0.898  0.876
+        64      5%  0.432  0.371  0.302
+        64     10%  0.576  0.512  0.440
+        64     20%  0.735  0.677  0.616
+        64     40%  0.888  0.850  0.817
+       256      5%  0.350  0.312  0.220
+       256     10%  0.485  0.439  0.350
+       256     20%  0.658  0.609  0.533
+       256     40%  0.836  0.799  0.751
+
+B. Scoring sketches (bytes per token), 16-token pages, 10% budget: recall (min over layer-heads)
+  page centroid (16 B)                         0.589  (0.392)
+  Quest min/max (32 B)                         0.520  (0.365)
+  PCA prefix r=8 (16 B)                        0.436  (0.263)
+  query-weighted PCA r=8 (16 B)                0.501  (0.269)
+  raw channels r=8 (16 B)                      0.424  (0.203)
+  rotated 1 of 16 groups, scaled (16 B)        0.184  (0.076)
+  rotated 1 of 16 groups, unscaled (16 B)      0.198  (0.065)
+  PCA prefix r=32 (64 B)                       0.578  (0.412)
+  query-weighted PCA r=32 (64 B)               0.614  (0.378)
+  raw channels r=32 (64 B)                     0.591  (0.340)
+  rotated 1 of 4 groups, scaled (64 B)         0.285  (0.122)
+  rotated 1 of 4 groups, unscaled (64 B)       0.295  (0.090)
+  1-bit signs + norm (18 B)                    0.541  (0.397)
+  4-bit K per channel (64 B)                   0.649  (0.468)
+  exact page mass                              0.665  (0.474)
+
+B. Scoring sketches (bytes per token), 64-token pages, 10% budget: recall (min over layer-heads)
+  page centroid (4 B)                          0.512  (0.294)
+  Quest min/max (8 B)                          0.440  (0.225)
+  centroids of 16-token blocks (16 B)          0.523  (0.306)
+  PCA prefix r=8 (16 B)                        0.398  (0.253)
+  query-weighted PCA r=8 (16 B)                0.447  (0.263)
+  raw channels r=8 (16 B)                      0.395  (0.208)
+  rotated 1 of 16 groups, scaled (16 B)        0.177  (0.060)
+  rotated 1 of 16 groups, unscaled (16 B)      0.193  (0.057)
+  PCA prefix r=32 (64 B)                       0.504  (0.331)
+  query-weighted PCA r=32 (64 B)               0.535  (0.339)
+  raw channels r=32 (64 B)                     0.517  (0.314)
+  rotated 1 of 4 groups, scaled (64 B)         0.254  (0.110)
+  rotated 1 of 4 groups, unscaled (64 B)       0.268  (0.082)
+  1-bit signs + norm (18 B)                    0.479  (0.311)
+  4-bit K per channel (64 B)                   0.561  (0.373)
+  exact page mass                              0.576  (0.379)
+
+C. Bank load per layer (max / mean); K and V regions striped with SPLASH offsets
+   16 banks, mean load  50.0: real one copy 1.14, real two copies 1.03, random one copy 1.24, random two copies 1.05
+   64 banks, mean load  12.5: real one copy 1.45, real two copies 1.21, random one copy 1.67, random two copies 1.25
+
+C'. Per-bank cap on the centroid selector: recall lost (mean, p95)
+   16 banks, cap 50 pages/bank (1.0x mean): 0.0010, 0.0062
+   16 banks, cap 75 pages/bank (1.5x mean): 0.0000, 0.0000
+   16 banks, cap 100 pages/bank (2.0x mean): 0.0000, 0.0000
+   64 banks, cap 13 pages/bank (1.0x mean): 0.0026, 0.0108
+   64 banks, cap 19 pages/bank (1.5x mean): -0.0000, 0.0002
+   64 banks, cap 25 pages/bank (2.0x mean): 0.0000, 0.0000
+
+D. Pages packed by key within 1024-token write windows, 10% budget
+   16 tok/page  position    oracle 0.665  centroid 0.589
+   16 tok/page  key-packed  oracle 0.696  centroid 0.644
+   64 tok/page  position    oracle 0.576  centroid 0.512
+   64 tok/page  key-packed  oracle 0.623  centroid 0.572

@@ -1,0 +1,28 @@
+
+llama-3.1-8b, context 32768, one request
+case | scheme | pages | summary share | rounds | read ms | TPOT ms
+S0 | bf16 dense | 1048576 | 0.0% | 1024 | 4.64 | 6.99
+S1 | int4 dense | 262144 | 0.0% | 256 | 1.26 | 3.60
+S2 | bf16, 16-token unit, centroid 16 B | 137728 | 23.8% | 353 | 1.56 | 3.90
+S3 | int4, 64-token unit, centroid 4 B | 34816 | 23.5% | 157 | 0.70 | 3.04
+S4 | int4, 16-token unit, centroid 16 B | 123198 | 26.6% | 275 | 1.22 | 3.56
+S5 | int4, 64-token unit, centroid 16 B | 59392 | 55.2% | 182 | 0.81 | 3.15
+S6 | bf16, 16-token unit, no summary | 104960 | 0.0% | 294 | 1.30 | 3.65
+S7 | int4, 64-token unit, no summary | 26624 | 0.0% | 135 | 0.60 | 2.95
+E1 | equal senses: bf16, 16-token pages, 10% | 137728 | 23.8% | 353 | 1.56 | 3.90
+E2 | equal senses: int4, 64-token pages, 40% | 113152 | 7.2% | 264 | 1.17 | 3.51
+E3 | int4, 64-token pages, 10% | 34816 | 23.5% | 157 | 0.70 | 3.04
+
+llama-3.1-8b, context 131072, one request
+case | scheme | pages | summary share | rounds | read ms | TPOT ms
+S0 | bf16 dense | 4194304 | 0.0% | 4096 | 18.18 | 20.52
+S1 | int4 dense | 1048576 | 0.0% | 1024 | 4.64 | 6.99
+S2 | bf16, 16-token unit, centroid 16 B | 550912 | 23.8% | 935 | 4.12 | 6.47
+S3 | int4, 64-token unit, centroid 4 B | 137728 | 23.8% | 353 | 1.56 | 3.90
+S4 | int4, 16-token unit, centroid 16 B | 491578 | 26.7% | 759 | 3.35 | 5.69
+S5 | int4, 64-token unit, centroid 16 B | 236032 | 55.5% | 448 | 1.98 | 4.32
+S6 | bf16, 16-token unit, no summary | 419840 | 0.0% | 782 | 3.45 | 5.80
+S7 | int4, 64-token unit, no summary | 104960 | 0.0% | 294 | 1.30 | 3.65
+E1 | equal senses: bf16, 16-token pages, 10% | 550912 | 23.8% | 935 | 4.12 | 6.47
+E2 | equal senses: int4, 64-token pages, 40% | 452608 | 7.2% | 738 | 3.26 | 5.60
+E3 | int4, 64-token pages, 10% | 137728 | 23.8% | 353 | 1.56 | 3.90

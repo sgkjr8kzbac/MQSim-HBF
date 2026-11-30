@@ -1,0 +1,57 @@
+On the Portraits of English Authors on Gardening by Samuel Felton, context 32768: 10% of cold pages; recall (min over layer-heads)
+  16-token pages
+      16.0 B  centroid                           0.589  (0.392)
+      25.0 B  LOCKS r=1, 8-bit basis             0.610  (0.428)
+      32.0 B  Quest min/max                      0.520  (0.365)
+      32.0 B  centroid + shared basis r=8        0.600  (0.422)
+      32.0 B  sub-centroids of 8 tokens          0.605  (0.414)
+      34.0 B  LOCKS r=1, 16-bit                  0.610  (0.429)
+      34.0 B  LOCKS r=2, 8-bit basis             0.621  (0.446)
+      52.0 B  LOCKS r=2, 16-bit                  0.621  (0.447)
+      52.0 B  LOCKS r=4, 8-bit basis             0.636  (0.465)
+      64.0 B  4-bit K                            0.649  (0.468)
+      64.0 B  centroid + shared basis r=24       0.618  (0.460)
+      64.0 B  sub-centroids of 4 tokens          0.620  (0.435)
+      70.0 B  LOCKS r=3, 16-bit                  0.630  (0.461)
+      70.0 B  LOCKS r=6, 8-bit basis             0.643  (0.467)
+           —  exact page mass                    0.665  (0.474)
+  64-token pages
+       4.0 B  centroid                           0.512  (0.294)
+       8.0 B  Quest min/max                      0.440  (0.225)
+      16.0 B  LOCKS r=2, 16-bit                  0.526  (0.318)
+      16.0 B  LOCKS r=4, 8-bit basis             0.534  (0.324)
+      16.0 B  centroid + shared basis r=6        0.516  (0.298)
+      16.0 B  sub-centroids of 16 tokens         0.523  (0.306)
+      28.0 B  LOCKS r=4, 16-bit                  0.534  (0.325)
+      28.0 B  LOCKS r=8, 8-bit basis             0.544  (0.344)
+      32.0 B  centroid + shared basis r=14       0.522  (0.313)
+      32.0 B  sub-centroids of 8 tokens          0.532  (0.313)
+      52.0 B  LOCKS r=16, 8-bit basis            0.555  (0.363)
+      52.0 B  LOCKS r=8, 16-bit                  0.544  (0.344)
+      64.0 B  4-bit K                            0.561  (0.373)
+      64.0 B  LOCKS r=10, 16-bit                 0.547  (0.349)
+      64.0 B  centroid + shared basis r=30       0.535  (0.341)
+      64.0 B  sub-centroids of 4 tokens          0.539  (0.316)
+           —  exact page mass                    0.576  (0.379)
+
+Summaries read from HBF every step: same total bytes read as the centroid at the base budget (16-token pages hold BF16 K/V, 64-token pages hold 4-bit K/V)
+  16-token pages
+     16.0 B  centroid                           budget  10.0%  recall 0.589
+     25.0 B  LOCKS r=1, 8-bit basis             budget   8.2%  recall 0.568
+     32.0 B  sub-centroids of 8 tokens          budget   6.9%  recall 0.525
+     32.0 B  centroid + shared basis r=8        budget   6.9%  recall 0.518
+     32.0 B  Quest min/max                      budget   6.9%  recall 0.433
+     34.0 B  LOCKS r=1, 16-bit                  budget   6.5%  recall 0.516
+     34.0 B  LOCKS r=2, 8-bit basis             budget   6.5%  recall 0.527
+     52.0 B  LOCKS r=2, 16-bit                  budget   3.0%  recall 0.373
+     52.0 B  LOCKS r=4, 8-bit basis             budget   3.0%  recall 0.388
+     64.0 B  sub-centroids of 4 tokens          budget   0.6%  recall 0.172
+     64.0 B  centroid + shared basis r=24       budget   0.6%  recall 0.168
+     64.0 B  4-bit K                            budget   0.6%  recall 0.192
+  64-token pages
+      4.0 B  centroid                           budget  10.0%  recall 0.512
+      8.0 B  Quest min/max                      budget   6.9%  recall 0.359
+     16.0 B  sub-centroids of 16 tokens         budget   0.6%  recall 0.113
+     16.0 B  centroid + shared basis r=6        budget   0.6%  recall 0.109
+     16.0 B  LOCKS r=2, 16-bit                  budget   0.6%  recall 0.111
+     16.0 B  LOCKS r=4, 8-bit basis             budget   0.6%  recall 0.114
