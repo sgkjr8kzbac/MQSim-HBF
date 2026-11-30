@@ -550,3 +550,161 @@ def test_raw_physical_with_fine_v1_coalesces_same_page_reads(hbfsim_bin, small_o
     assert hd_on["page_reads"] == 1 and hd_on["read_buffer_coalesced_reads"] == 7
     assert hd_on["read_mshr_allocations"] == 0  # MSHR is logical-address-space only in HBFSim
     assert results[True][1]["elapsed_ns"] < results[False][1]["elapsed_ns"] / 5.0
+
+
+def test_columnar_converted_batch_noncontiguous_and_compat(small_ocp_cfg, tmp_path):
+    """R15: ConvertedBatch stores numpy columns, groups non-contiguous subbatches in first-appearance order,
+    exposes identical .requests tuples, and supports legacy 5-arg construction."""
+    from hbf.backends.hbfsim import ConvertedBatch, ConvertedRequest, write_replay_trace
+
+    chunk = LayerChunk(
+        step=0,
+        layer=2,
+        subbatch=np.array([5, 2, 5, 2, 9], dtype=np.int64),
+        request=np.zeros(5, dtype=np.int64),
+        op=np.array(["R", "W", "D", "R", "R"], dtype="U1"),
+        lpa=np.array([10, 11, 12, 13, 14], dtype=np.int64),
+        useful_bytes=np.array([64, 4096, 64, 128, 256], dtype=np.int64),
+        burst_bytes=np.array([64, 4096, 64, 192, 256], dtype=np.int64),
+        burst_runs=np.array([1, 1, 1, 2, 1], dtype=np.int64),
+        cls=np.array(["kv", "prefill", "kv", "kv", "kv"], dtype="U8"),
+    )
+    conv = convert_trace(small_ocp_cfg, AddressTrace(meta=make_meta(small_ocp_cfg), chunks=[chunk]))
+    assert conv.dropped_releases == 1
+    assert [b.subbatch for b in conv.batches] == [5, 2, 9]
+    assert [len(b) for b in conv.batches] == [1, 2, 1]
+    assert isinstance(conv.batches[1].lpa, np.ndarray)
+    assert isinstance(conv.batches[1].addr, np.ndarray)
+    assert conv.batches[1].lpa.tolist() == [11, 13]
+    assert conv.batches[1].op.tolist() == ["W", "R"]
+    assert conv.batches[1].bytes.tolist() == [4096, 192]
+    reqs = conv.batches[1].requests
+    assert len(reqs) == 2 and all(isinstance(r, ConvertedRequest) for r in reqs)
+    assert reqs[0].lpa == 11 and reqs[0].op == "W" and reqs[0].bytes == 4096 and reqs[0].cls == "prefill"
+    assert reqs[1].lpa == 13 and reqs[1].op == "R" and reqs[1].bytes == 192 and reqs[1].burst_runs == 2
+
+    # Legacy 5-arg constructor rebuilds identical columnar batch.
+    rebuilt = ConvertedBatch(0, 2, 2, conv.batches[1].arrival_ns, reqs)
+    assert rebuilt.requests == reqs
+    assert rebuilt.lpa.tolist() == [11, 13]
+
+    # Replay trace writes from columns without materializing ConvertedRequest.
+    replay = write_replay_trace(tmp_path / "r15.trace", conv)
+    lines = [ln for ln in replay.read_text(encoding="utf-8").splitlines() if ln and not ln.startswith("#")]
+    assert len(lines) == 4
+    assert "bytes=64" in lines[0] and "bytes=4096" in lines[1] and "bytes=192" in lines[2] and "bytes=256" in lines[3]
+
+
+def test_r15_block_counts_match_mqsim_and_address_py(hbfsim_bin, small_ocp_cfg, tmp_path):
+    """R15 acceptance #2: mixed read+write+erase trace produces identical per-block reads, programs,
+    and erases in HBFSim block_counts.csv and MQSim T-HBFW4 block_counts.csv when aligned via address.py."""
+    from hbf.backends.hbfsim import batches_to_converted, parse_block_counts, simulate_batches
+    from hbf.backends.mqsim.build import build as build_mqsim
+    from hbf.backends.mqsim.parse import block_counts as mqsim_block_counts
+    from hbf.backends.mqsim.run import simulate as mqsim_simulate
+    from hbf.frontend.pages import Batch, Request
+
+    cfg = small_ocp_cfg  # 1 host ch x 4 dies x 16 planes = 64 planes, 8 blocks/plane, 8 pages/block
+    geom = hbfsim_geometry(cfg)
+    units = cfg.units
+    ppb = cfg.pages_per_block
+    cph = cfg.core_channels_per_host
+
+    # Build a small mixed trace touching multiple planes, blocks, reads, writes, and page-0 auto-erases:
+    # - Batch 0: write block 0 pages 0..3 on units 0..19 (80 programs, 0 erases)
+    # - Batch 1: write block 1 pages 0..ppb-1 on units 0..7 (64 programs, 0 erases)
+    # - Batch 2: read block 0 pages 0..3 on units 0..19 (80 reads, plus extra repeat reads on units 0..3)
+    # - Batch 3: rewrite block 1 page 0 on units 0..3 (4 programs + 4 page-0 auto-erases!)
+    # - Batch 4: read block 1 page 0 on units 0..3 and block 1 page 2 on units 4..7 (8 reads)
+    b0_lpas = [u + units * pg for pg in range(4) for u in range(20)]
+    b1_lpas = [u + units * (ppb + pg) for pg in range(ppb) for u in range(8)]
+    # MQSim forbids duplicate (arrival_ns, lba) in the same batch, so put repeat reads in a separate batch.
+    b2a_lpas = [u + units * pg for pg in range(4) for u in range(20)]
+    b2b_lpas = [u + units * 0 for u in range(4)]
+    b3_lpas = [u + units * (ppb + 0) for u in range(4)]
+    b4_lpas = [u + units * (ppb + 0) for u in range(4)] + [u + units * (ppb + 2) for u in range(4, 8)]
+
+    batches = [
+        Batch(-1, -1, 0, 0, tuple(Request(lpa, "W") for lpa in b0_lpas)),
+        Batch(-1, -1, 1, 10_000_000, tuple(Request(lpa, "W") for lpa in b1_lpas)),
+        Batch(0, 0, 0, 20_000_000, tuple(Request(lpa, "R") for lpa in b2a_lpas)),
+        Batch(0, 0, 1, 30_000_000, tuple(Request(lpa, "R") for lpa in b2b_lpas)),
+        Batch(0, 1, 0, 40_000_000, tuple(Request(lpa, "W") for lpa in b3_lpas)),
+        Batch(0, 2, 0, 50_000_000, tuple(Request(lpa, "R") for lpa in b4_lpas)),
+    ]
+
+    # Run MQSim with --hbf-write (T-HBFW4 exports block_counts.csv keyed by (core_ch, chip, die, plane, block)).
+    mq_dir = tmp_path / "mqsim"
+    mqsim_simulate(cfg, batches, mq_dir, build_mqsim(), hbf_write=True)
+    mq_raw = mqsim_block_counts(mq_dir / "block_counts.csv")
+
+    # Convert MQSim (core_ch, chip, die, plane, block) -> HBFSim (stack, host_ch, hbf_die, plane, block)
+    # using the exact OCP §4.6 mapping from device/address.py.
+    mq_aligned = {}
+    for (core_ch, chip, _die, plane, block), vals in mq_raw.items():
+        host_ch = core_ch // cph
+        hbf_die = (core_ch % cph) + cph * chip
+        mq_aligned[(0, host_ch, hbf_die, plane, block)] = vals
+
+    # Run HBFSim on the exact same batches.
+    hbf_dir = tmp_path / "hbfsim"
+    conv = batches_to_converted(cfg, batches, geom=geom)
+    _, _, _, stats = simulate_batches(
+        cfg, conv, hbf_dir, binary=hbfsim_bin, die_blocking=True, initial_free_blocks_erased=True,
+    )
+    hbf_counts = parse_block_counts(hbf_dir / "block_counts.csv")
+
+    # Expected counts derived purely from hbf/device/address.py via physical_coords.
+    expected: dict[tuple[int, int, int, int, int], list[int]] = {}
+    written_blocks: set[tuple[int, int, int, int, int]] = set()
+    for batch in batches:
+        for req in batch.requests:
+            s, ch, d, p, b, pg = physical_coords(cfg, req.lpa, geom=geom)
+            key = (s, ch, d, p, b)
+            entry = expected.setdefault(key, [0, 0, 0])
+            if req.op == "R":
+                entry[0] += 1
+            else:
+                if pg == 0 and key in written_blocks:
+                    entry[2] += 1
+                entry[1] += 1
+                written_blocks.add(key)
+    expected_t = {k: tuple(v) for k, v in expected.items()}
+
+    assert hbf_counts == expected_t
+    assert mq_aligned == expected_t
+    assert stats["block_counts_reads"] == sum(v[0] for v in expected_t.values())
+    assert stats["block_counts_programs"] == sum(v[1] for v in expected_t.values())
+    assert stats["block_counts_erases"] == 4
+    assert stats["wear_erases"] == 4
+    assert stats["block_counts_blocks"] == len(expected_t)
+
+
+def test_r15_block_counts_erases_with_static_blocks_offset(hbfsim_bin, small_ocp_cfg, tmp_path):
+    """Verify per-block erase mapping when static_blocks > 0 shifts WEAR_SNAPSHOT indices."""
+    from hbf.backends.hbfsim import batches_to_converted, parse_block_counts, simulate_batches
+    from hbf.frontend.pages import Batch, Request
+
+    cfg = small_ocp_cfg
+    geom = hbfsim_geometry(cfg)
+    units = cfg.units
+    ppb = cfg.pages_per_block
+    # Block 0 is static (pre-populated); write block 2 pages 0..ppb-1 on unit 3, then rewrite block 2 page 0.
+    target_unit = 3
+    b0 = Batch(0, 0, 0, 0, (Request(target_unit, "R"),))
+    b1 = Batch(0, 1, 0, 10_000_000, tuple(Request(target_unit + units * (2 * ppb + pg), "W") for pg in range(ppb)))
+    b2 = Batch(0, 2, 0, 20_000_000, (Request(target_unit + units * (2 * ppb + 0), "W"),))
+    conv = batches_to_converted(cfg, [b0, b1, b2], geom=geom)
+    hbf_dir = tmp_path / "static-offset"
+    _, _, _, stats = simulate_batches(
+        cfg, conv, hbf_dir, binary=hbfsim_bin,
+        static_blocks=1, published_blocks=geom.blocks_per_plane - 1,
+        initial_free_blocks_erased=True,
+    )
+    counts = parse_block_counts(hbf_dir / "block_counts.csv")
+    s0, ch0, d0, p0, blk0, _ = physical_coords(cfg, target_unit, geom=geom)
+    s2, ch2, d2, p2, blk2, _ = physical_coords(cfg, target_unit + units * (2 * ppb), geom=geom)
+    assert counts[(s0, ch0, d0, p0, blk0)] == (1, 0, 0)
+    assert counts[(s2, ch2, d2, p2, blk2)] == (0, ppb + 1, 1)
+    assert stats["block_counts_erases"] == 1
+

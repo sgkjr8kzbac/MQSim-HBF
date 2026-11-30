@@ -17,6 +17,7 @@ from .convert import (
 from .parse import (
     aggregate_layer_rows,
     aggregate_step_rows,
+    parse_block_counts,
     parse_heatmap_v1,
     parse_live_heatmap,
     parse_wear_snapshot,
@@ -45,6 +46,7 @@ __all__ = [
     "decode_physical_address",
     "encode_physical_address",
     "hbfsim_geometry",
+    "parse_block_counts",
     "parse_heatmap_v1",
     "parse_live_heatmap",
     "parse_wear_snapshot",

@@ -78,14 +78,114 @@ class ConvertedRequest:
     burst_runs: int = 1
 
 
-@dataclass(frozen=True)
 class ConvertedBatch:
-    """One sub-batch of HBFSim raw-physical requests with arrival timestamp."""
-    step: int
-    layer: int
-    subbatch: int
-    arrival_ns: int
-    requests: tuple[ConvertedRequest, ...]
+    """One sub-batch of HBFSim raw-physical requests stored as NumPy columns.
+
+    Columns: ``lpa``, ``op``, ``addr``, ``bytes``, ``cls``, ``useful_bytes``,
+    ``burst_bytes``, ``burst_runs``. Accessing ``.requests`` materializes a tuple of
+    ``ConvertedRequest`` objects on demand for compatibility with legacy callers.
+    """
+
+    __slots__ = (
+        "step",
+        "layer",
+        "subbatch",
+        "arrival_ns",
+        "lpa",
+        "op",
+        "addr",
+        "bytes",
+        "cls",
+        "useful_bytes",
+        "burst_bytes",
+        "burst_runs",
+    )
+
+    def __init__(
+        self,
+        step: int,
+        layer: int,
+        subbatch: int,
+        arrival_ns: int,
+        lpa=None,
+        op=None,
+        addr=None,
+        bytes=None,
+        cls=None,
+        useful_bytes=None,
+        burst_bytes=None,
+        burst_runs=None,
+        *,
+        requests=None,
+    ) -> None:
+        # Backward-compatible 5-arg construction: ConvertedBatch(step, layer, sb, arrival_ns, requests)
+        if requests is None and op is None and isinstance(lpa, (tuple, list)):
+            requests = lpa
+            lpa = None
+        if requests is not None:
+            reqs = tuple(requests)
+            n = len(reqs)
+            lpa_arr = np.fromiter((r.lpa for r in reqs), dtype=np.int64, count=n)
+            op_arr = np.array([r.op for r in reqs], dtype="U1") if n else np.empty(0, dtype="U1")
+            addr_arr = np.fromiter((r.addr for r in reqs), dtype=np.int64, count=n)
+            bytes_arr = np.fromiter((r.bytes for r in reqs), dtype=np.int32, count=n)
+            cls_arr = np.array([r.cls for r in reqs], dtype="U8") if n else np.empty(0, dtype="U8")
+            useful_arr = np.fromiter((r.useful_bytes for r in reqs), dtype=np.int32, count=n)
+            burst_arr = np.fromiter((r.burst_bytes for r in reqs), dtype=np.int32, count=n)
+            runs_arr = np.fromiter((r.burst_runs for r in reqs), dtype=np.int32, count=n)
+        else:
+            lpa_arr = np.asarray(lpa, dtype=np.int64)
+            op_arr = np.asarray(op)
+            addr_arr = np.asarray(addr, dtype=np.int64)
+            bytes_arr = np.asarray(bytes, dtype=np.int32)
+            cls_arr = np.asarray(cls)
+            useful_arr = np.asarray(useful_bytes)
+            burst_arr = np.asarray(burst_bytes)
+            runs_arr = np.asarray(burst_runs)
+        object.__setattr__(self, "step", int(step))
+        object.__setattr__(self, "layer", int(layer))
+        object.__setattr__(self, "subbatch", int(subbatch))
+        object.__setattr__(self, "arrival_ns", int(arrival_ns))
+        object.__setattr__(self, "lpa", lpa_arr)
+        object.__setattr__(self, "op", op_arr)
+        object.__setattr__(self, "addr", addr_arr)
+        object.__setattr__(self, "bytes", bytes_arr)
+        object.__setattr__(self, "cls", cls_arr)
+        object.__setattr__(self, "useful_bytes", useful_arr)
+        object.__setattr__(self, "burst_bytes", burst_arr)
+        object.__setattr__(self, "burst_runs", runs_arr)
+
+    def __setattr__(self, name: str, value) -> None:
+        raise AttributeError(f"{type(self).__name__} is immutable")
+
+    def __len__(self) -> int:
+        return int(len(self.lpa))
+
+    @property
+    def requests(self) -> tuple[ConvertedRequest, ...]:
+        """Materialize ``ConvertedRequest`` tuples on demand from the columnar arrays."""
+        return tuple(
+            ConvertedRequest(
+                lpa=l,
+                op=o,
+                addr=a,
+                bytes=nb,
+                cls=c,
+                useful_bytes=u,
+                burst_bytes=b,
+                burst_runs=r,
+            )
+            for l, o, a, nb, c, u, b, r in zip(
+                self.lpa.tolist(),
+                self.op.tolist(),
+                self.addr.tolist(),
+                self.bytes.tolist(),
+                self.cls.tolist(),
+                self.useful_bytes.tolist(),
+                self.burst_bytes.tolist(),
+                self.burst_runs.tolist(),
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -281,6 +381,59 @@ def _request_bytes(op: str, useful_bytes: int, burst_bytes: int, page_bytes: int
     return max(1, min(page_bytes, int(val)))
 
 
+def _request_bytes_array(
+    ops: np.ndarray,
+    useful: np.ndarray,
+    burst: np.ndarray,
+    page_bytes: int,
+    read_bytes: str,
+) -> np.ndarray:
+    """Vectorized HBFSim TX ``bytes``: full page for writes; partial-page burst/useful for reads."""
+    if read_bytes not in READ_BYTES_MODES:
+        raise ValueError(f"read_bytes must be one of {READ_BYTES_MODES}, got {read_bytes!r}")
+    n = len(ops)
+    if read_bytes == "page":
+        return np.full(n, page_bytes, dtype=np.int32)
+    if read_bytes == "useful":
+        val = np.where(useful > 0, useful, np.where(burst > 0, burst, page_bytes))
+    else:  # "burst": 64 B-aligned burst bytes covering wanted tokens (OCP §4.1)
+        val = np.where(burst > 0, burst, np.where(useful > 0, useful, page_bytes))
+    val = np.clip(val, 1, page_bytes).astype(np.int32, copy=False)
+    return np.where(ops == "R", val, np.int32(page_bytes))
+
+
+def _group_subbatches(sbs: np.ndarray) -> tuple[list[int], list[slice | np.ndarray]]:
+    """Group ``sbs`` indices in first-appearance order, returning slices on the contiguous fast path."""
+    n = len(sbs)
+    if n == 0:
+        return [], []
+    changes = np.flatnonzero(sbs[1:] != sbs[:-1]) + 1
+    starts = np.empty(len(changes) + 1, dtype=np.int64)
+    starts[0] = 0
+    starts[1:] = changes
+    ends = np.empty(len(changes) + 1, dtype=np.int64)
+    ends[:-1] = changes
+    ends[-1] = n
+    run_ids = sbs[starts]
+    if len(run_ids) == 1 or len(run_ids) == len(np.unique(run_ids)):
+        return run_ids.tolist(), [slice(int(s), int(e)) for s, e in zip(starts.tolist(), ends.tolist())]
+    # Non-contiguous subbatch IDs: group stably in exact first-appearance order.
+    uniq, first_idx, inv = np.unique(sbs, return_index=True, return_inverse=True)
+    order_pos = np.argsort(first_idx)
+    ordered_ids = uniq[order_pos].tolist()
+    rank = np.empty_like(order_pos)
+    rank[order_pos] = np.arange(len(order_pos))
+    keys = rank[inv]
+    perm = np.argsort(keys, kind="stable")
+    counts = np.bincount(keys, minlength=len(ordered_ids))
+    pos = 0
+    groups: list[slice | np.ndarray] = []
+    for cnt in counts.tolist():
+        groups.append(perm[pos : pos + cnt])
+        pos += cnt
+    return ordered_ids, groups
+
+
 def convert_trace(
     cfg,
     trace,
@@ -304,56 +457,65 @@ def convert_trace(
     geom = hbfsim_geometry(cfg) if geom is None else geom
     step_interval = cfg.interval_ns if interval_ns is None else int(interval_ns)
     resident = tuple((int(lo), int(hi)) for lo, hi in trace.meta.get("resident", ()))
-    batches = []
+    batches: list[ConvertedBatch] = []
     dropped = 0
     cls_counts: dict[str, int] = {}
 
     for chunk in trace.chunks:
-        if not len(chunk):
+        n = len(chunk)
+        if not n:
             continue
-        ops = chunk.op.tolist()
-        sbs = chunk.subbatch.tolist()
-        lpas = chunk.lpa
-        _, _, _, _, _, _, addrs = physical_coords_array(cfg, lpas, geom=geom)
-        lpa_list = lpas.tolist()
-        addr_list = addrs.tolist()
-        useful = chunk.useful_bytes.tolist()
-        burst = chunk.burst_bytes.tolist()
-        runs = chunk.burst_runs.tolist()
-        cls_list = chunk.cls.tolist()
+        raw_ops = chunk.op
+        keep = raw_ops != "D"
+        n_keep = int(keep.sum())
+        dropped += n - n_keep
+        if n_keep == 0:
+            continue
+        if n_keep == n:
+            ops = raw_ops
+            sbs = chunk.subbatch
+            lpas = chunk.lpa
+            useful = chunk.useful_bytes
+            burst = chunk.burst_bytes
+            runs = chunk.burst_runs
+            cls_arr = chunk.cls
+        else:
+            ops = raw_ops[keep]
+            sbs = chunk.subbatch[keep]
+            lpas = chunk.lpa[keep]
+            useful = chunk.useful_bytes[keep]
+            burst = chunk.burst_bytes[keep]
+            runs = chunk.burst_runs[keep]
+            cls_arr = chunk.cls[keep]
 
-        grouped: dict[int, list[ConvertedRequest]] = {}
-        order: list[int] = []
-        for sb, op, lpa, addr, u, b, r, c in zip(sbs, ops, lpa_list, addr_list, useful, burst, runs, cls_list):
-            if op == "D":
-                dropped += 1
-                continue
-            if op not in ("R", "W"):
-                raise ValueError(f"Unsupported address trace op {op!r}")
-            cls_counts[c] = cls_counts.get(c, 0) + 1
-            if sb not in grouped:
-                grouped[sb] = []
-                order.append(sb)
-            grouped[sb].append(
-                ConvertedRequest(
-                    lpa=lpa,
-                    op=op,
-                    addr=addr,
-                    bytes=_request_bytes(op, u, b, cfg.page_bytes, read_bytes),
-                    cls=c,
-                    useful_bytes=u,
-                    burst_bytes=b,
-                    burst_runs=r,
-                )
-            )
-        for sb in order:
+        bad = ~((ops == "R") | (ops == "W"))
+        if np.any(bad):
+            bad_op = str(ops[np.flatnonzero(bad)[0]])
+            raise ValueError(f"Unsupported address trace op {bad_op!r}")
+
+        uniq_cls, cnt_cls = np.unique(cls_arr, return_counts=True)
+        for tag, cnt in zip(uniq_cls.tolist(), cnt_cls.tolist()):
+            cls_counts[tag] = cls_counts.get(tag, 0) + cnt
+
+        _, _, _, _, _, _, addrs = physical_coords_array(cfg, lpas, geom=geom)
+        nbytes = _request_bytes_array(ops, useful, burst, cfg.page_bytes, read_bytes)
+
+        sb_ids, slices = _group_subbatches(sbs)
+        for sb, sel in zip(sb_ids, slices):
             batches.append(
                 ConvertedBatch(
                     step=chunk.step,
                     layer=chunk.layer,
                     subbatch=sb,
                     arrival_ns=len(batches) * step_interval,
-                    requests=tuple(grouped[sb]),
+                    lpa=lpas[sel],
+                    op=ops[sel],
+                    addr=addrs[sel],
+                    bytes=nbytes[sel],
+                    cls=cls_arr[sel],
+                    useful_bytes=useful[sel],
+                    burst_bytes=burst[sel],
+                    burst_runs=runs[sel],
                 )
             )
 
@@ -380,39 +542,40 @@ def batches_to_converted(
         raise ValueError(f"read_bytes must be one of {READ_BYTES_MODES}, got {read_bytes!r}")
     geom = hbfsim_geometry(cfg) if geom is None else geom
     resident_t = tuple((int(lo), int(hi)) for lo, hi in resident)
-    out_batches = []
+    out_batches: list[ConvertedBatch] = []
     cls_counts: dict[str, int] = {}
     for batch in batches:
-        lpas = np.array([req.lpa for req in batch.requests], dtype=np.int64)
-        _, _, _, _, _, _, addrs = physical_coords_array(cfg, lpas, geom=geom)
-        reqs = []
-        for req, addr in zip(batch.requests, addrs.tolist()):
-            if req.op == "D":
-                continue
-            tag = "prefill" if req.op == "W" else "kv"
-            cls_counts[tag] = cls_counts.get(tag, 0) + 1
-            reqs.append(
-                ConvertedRequest(
-                    lpa=req.lpa,
-                    op=req.op,
-                    addr=addr,
-                    bytes=_request_bytes(req.op, req.useful_bytes, req.burst_bytes, cfg.page_bytes, read_bytes),
-                    cls=tag,
-                    useful_bytes=req.useful_bytes,
-                    burst_bytes=req.burst_bytes,
-                    burst_runs=req.burst_runs,
-                )
+        reqs = [req for req in batch.requests if req.op != "D"]
+        if not reqs:
+            continue
+        m = len(reqs)
+        lpa = np.fromiter((req.lpa for req in reqs), dtype=np.int64, count=m)
+        op = np.array([req.op for req in reqs], dtype="U1")
+        useful = np.fromiter((req.useful_bytes for req in reqs), dtype=np.int32, count=m)
+        burst = np.fromiter((req.burst_bytes for req in reqs), dtype=np.int32, count=m)
+        runs = np.fromiter((req.burst_runs for req in reqs), dtype=np.int32, count=m)
+        _, _, _, _, _, _, addr = physical_coords_array(cfg, lpa, geom=geom)
+        nbytes = _request_bytes_array(op, useful, burst, cfg.page_bytes, read_bytes)
+        cls_arr = np.where(op == "W", "prefill", "kv").astype("U8")
+        uniq_cls, cnt_cls = np.unique(cls_arr, return_counts=True)
+        for tag, cnt in zip(uniq_cls.tolist(), cnt_cls.tolist()):
+            cls_counts[tag] = cls_counts.get(tag, 0) + cnt
+        out_batches.append(
+            ConvertedBatch(
+                step=batch.step,
+                layer=batch.layer,
+                subbatch=batch.subbatch,
+                arrival_ns=batch.arrival_ns,
+                lpa=lpa,
+                op=op,
+                addr=addr,
+                bytes=nbytes,
+                cls=cls_arr,
+                useful_bytes=useful,
+                burst_bytes=burst,
+                burst_runs=runs,
             )
-        if reqs:
-            out_batches.append(
-                ConvertedBatch(
-                    step=batch.step,
-                    layer=batch.layer,
-                    subbatch=batch.subbatch,
-                    arrival_ns=batch.arrival_ns,
-                    requests=tuple(reqs),
-                )
-            )
+        )
     return ConvertedTrace(
         geometry=geom,
         batches=tuple(out_batches),
@@ -442,9 +605,14 @@ def write_replay_trace(path: Path, converted: ConvertedTrace) -> Path:
         stream.write("# HBFSim raw-physical replay trace generated by hbf.backends.hbfsim.convert\n")
         for batch in converted.batches:
             layer_idx = max(0, batch.layer)
-            for req in batch.requests:
-                kind = _REPLAY_SEMANTIC_KIND.get(req.cls, "unknown")
-                stream.write(
-                    f"0x{req.addr:x} {req.op} bytes={req.bytes} kind={kind} layer={layer_idx}\n"
+            lines = [
+                f"0x{addr:x} {op} bytes={nb} kind={_REPLAY_SEMANTIC_KIND.get(c, 'unknown')} layer={layer_idx}\n"
+                for addr, op, nb, c in zip(
+                    batch.addr.tolist(),
+                    batch.op.tolist(),
+                    batch.bytes.tolist(),
+                    batch.cls.tolist(),
                 )
+            ]
+            stream.writelines(lines)
     return path

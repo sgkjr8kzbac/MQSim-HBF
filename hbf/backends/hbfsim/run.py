@@ -1,6 +1,7 @@
 """Run HBFSim persistent sessions (`hbfsim`) and reference replay (`hbfsim-reference`)."""
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 import subprocess
@@ -8,13 +9,14 @@ import time
 from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
+
 from ...device.config import CONFIG_DIR
 from ...util import dump, write_table
 from .build import build, sha256, version
 from .convert import (
     ConvertedTrace,
     HbfSimGeometry,
-    decode_physical_address,
     hbfsim_geometry,
     write_replay_trace,
 )
@@ -198,6 +200,15 @@ class HbfSimSession:
         self._proc.stdin.flush()
         return self._read_json()
 
+    def _send_batch_body(self, batch_id: str, body: str, *, completions: bool = False) -> dict:
+        digest = _digest(body)
+        comp_flag = 1 if completions else 0
+        msg = f"BEGIN {batch_id} {digest} {digest} completions={comp_flag}\n{body}END {batch_id}\n"
+        receipt = self._send(msg)
+        if receipt.get("result") == "error":
+            raise HbfSimError(receipt.get("message", str(receipt)))
+        return receipt
+
     def run_batch(
         self,
         batch_id: str,
@@ -209,20 +220,34 @@ class HbfSimSession:
 
         Each tuple is ``(tx_id, target, op, addr, bytes, issue_ns)``.
         """
-        lines = [
+        body = "".join(
             f"TX id={tx_id} target={target} op={op} addr={addr} bytes={nbytes} "
-            f"issue_ns={issue_ns:.6f} duration_ns=0 deps=- stack=-"
+            f"issue_ns={issue_ns:.6f} duration_ns=0 deps=- stack=-\n"
             for tx_id, target, op, addr, nbytes, issue_ns in transactions
-        ]
-        body = "".join(f"{line}\n" for line in lines)
-        digest = _digest(body)
-        comp_flag = 1 if completions else 0
-        header = f"BEGIN {batch_id} {digest} {digest} completions={comp_flag}\n"
-        msg = header + body + f"END {batch_id}\n"
-        receipt = self._send(msg)
-        if receipt.get("result") == "error":
-            raise HbfSimError(receipt.get("message", str(receipt)))
-        return receipt
+        )
+        return self._send_batch_body(batch_id, body, completions=completions)
+
+    def run_physical_batch(
+        self,
+        batch_id: str,
+        tx_prefix: str,
+        ops,
+        addrs,
+        nbytes,
+        *,
+        issue_ns: float = 0.0,
+        completions: bool = False,
+    ) -> dict:
+        """Submit a columnar raw-physical ``HBF_PHYSICAL`` batch without per-request Python objects."""
+        tail = f" issue_ns={float(issue_ns):.6f} duration_ns=0 deps=- stack=-\n"
+        ops_l = ops.tolist() if hasattr(ops, "tolist") else ops
+        addrs_l = addrs.tolist() if hasattr(addrs, "tolist") else addrs
+        bytes_l = nbytes.tolist() if hasattr(nbytes, "tolist") else nbytes
+        body = "".join(
+            f"TX id={tx_prefix}/{i} target=HBF_PHYSICAL op={op} addr={addr} bytes={nb}{tail}"
+            for i, (op, addr, nb) in enumerate(zip(ops_l, addrs_l, bytes_l))
+        )
+        return self._send_batch_body(batch_id, body, completions=completions)
 
     def zone_command(
         self,
@@ -284,6 +309,59 @@ class HbfSimSession:
         self.close()
 
 
+def _unpack_wear_erases(geom: HbfSimGeometry, static_blocks: int, wear: dict) -> np.ndarray:
+    """Map ``WEAR_SNAPSHOT`` ``block_erase_counts`` onto flat ``(stack, ch, die, plane, block)`` indices.
+
+    Matches HBFSim's ``HbfController::block_erase_counts()`` (``src/host/hbf_controller.cpp:3098``),
+    which iterates ``blocks_`` in ``block_index`` order ``((((stack * C + ch) * D + die) * P + plane) * B + block)``
+    and omits ``BlockRole::StaticReadOnly`` blocks ``[0, static_blocks)`` on each plane (whose erase count is 0).
+    """
+    erases = np.zeros(geom.total_blocks, dtype=np.int64)
+    writable_per_plane = geom.blocks_per_plane - static_blocks
+    raw = wear.get("block_erase_counts") or []
+    if writable_per_plane <= 0:
+        return erases
+    expected = geom.total_planes * writable_per_plane
+    if len(raw) != expected:
+        raise HbfSimError(
+            f"WEAR_SNAPSHOT block_erase_counts length {len(raw)} != expected {expected} "
+            f"(planes={geom.total_planes}, writable_blocks_per_plane={writable_per_plane})"
+        )
+    if raw:
+        w_arr = np.asarray(raw, dtype=np.int64).reshape(geom.total_planes, writable_per_plane)
+        erases.reshape(geom.total_planes, geom.blocks_per_plane)[:, static_blocks:] = w_arr
+    return erases
+
+
+def _write_block_counts_csv(
+    path: Path,
+    geom: HbfSimGeometry,
+    reads: np.ndarray,
+    programs: np.ndarray,
+    erases: np.ndarray,
+) -> int:
+    """Write non-zero per-block ``(reads, programs, erases)`` to ``block_counts.csv``; return row count."""
+    nz = np.flatnonzero((reads > 0) | (programs > 0) | (erases > 0))
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["stack", "channel", "die", "plane", "block", "reads", "programs", "erases"])
+        if nz.size:
+            u = nz
+            blk = (u % geom.blocks_per_plane).tolist()
+            u = u // geom.blocks_per_plane
+            pln = (u % geom.planes_per_die).tolist()
+            u = u // geom.planes_per_die
+            die = (u % geom.dies_per_channel).tolist()
+            u = u // geom.dies_per_channel
+            ch = (u % geom.channels_per_stack).tolist()
+            stk = (u // geom.channels_per_stack).tolist()
+            r_vals = reads[nz].tolist()
+            p_vals = programs[nz].tolist()
+            e_vals = erases[nz].tolist()
+            writer.writerows(zip(stk, ch, die, pln, blk, r_vals, p_vals, e_vals))
+    return int(nz.size)
+
+
 def simulate_batches(
     cfg,
     converted: ConvertedTrace,
@@ -324,7 +402,7 @@ def simulate_batches(
     if write_replay:
         write_replay_trace(directory / "replay.trace", converted)
 
-    has_writes = any(req.op == "W" for b in converted.batches for req in b.requests)
+    has_writes = any(bool(np.any(b.op == "W")) for b in converted.batches)
     if static_blocks is None:
         static_blocks = 0 if has_writes else (
             converted.resident_blocks_per_plane or geom.blocks_per_plane
@@ -337,6 +415,10 @@ def simulate_batches(
     t0 = time.perf_counter()
     batch_rows: list[dict] = []
     all_completions: list[dict] = []
+    reads_by_block = np.zeros(geom.total_blocks, dtype=np.int64)
+    progs_by_block = np.zeros(geom.total_blocks, dtype=np.int64)
+    block_stride_bytes = geom.page_bytes * geom.pages_per_block
+    blocks_per_ch = geom.dies_per_channel * geom.planes_per_die * geom.blocks_per_plane
 
     with HbfSimSession(
         cfg_path,
@@ -352,32 +434,62 @@ def simulate_batches(
         written_zones: set[tuple[int, int, int]] = set()
         reset_seq = 0
         for b_idx, batch in enumerate(converted.batches):
+            is_write = batch.op == "W"
+            write_pages = int(is_write.sum())
+            read_pages = len(batch) - write_pages
+
+            block_idx = batch.addr // block_stride_bytes
+            if read_pages == len(batch):
+                bc = np.bincount(block_idx)
+                reads_by_block[: bc.size] += bc
+            else:
+                if read_pages:
+                    bc = np.bincount(block_idx[~is_write])
+                    reads_by_block[: bc.size] += bc
+                bc_w = np.bincount(block_idx[is_write])
+                progs_by_block[: bc_w.size] += bc_w
+
             # HBFSim raw-physical requires host ZONE_INVALIDATE + ZONE_RESET before rewriting
             # page 0 of a previously-written block (triggering page-0 auto-erase on program).
-            to_reset: list[tuple[int, int, int]] = []
-            seen_reset: set[tuple[int, int, int]] = set()
-            touched_zones: set[tuple[int, int, int]] = set()
-            for req in batch.requests:
-                if req.op == "W":
-                    s, ch, d, p, b, pg = decode_physical_address(geom, req.addr)
-                    zkey = (s, ch, ((d * geom.planes_per_die + p) * geom.blocks_per_plane) + b)
-                    if pg == 0 and zkey in written_zones and zkey not in seen_reset:
-                        seen_reset.add(zkey)
-                        to_reset.append(zkey)
-                    touched_zones.add(zkey)
-            for s, ch, z in to_reset:
-                session.zone_command("ZONE_INVALIDATE", f"zi_{reset_seq}", stack=s, channel=ch, zone=z)
-                session.zone_command("ZONE_RESET", f"zr_{reset_seq}", stack=s, channel=ch, zone=z)
-                reset_seq += 1
-            txs = [
-                (f"b{b_idx}/{i}", "HBF_PHYSICAL", req.op, req.addr, req.bytes, 0.0)
-                for i, req in enumerate(batch.requests)
-            ]
-            receipt = session.run_batch(f"batch_{b_idx}", txs, completions=collect_completions)
-            written_zones.update(touched_zones)
+            touched_zones: list[tuple[int, int, int]] = []
+            if write_pages:
+                w_unit = batch.addr[is_write] // geom.page_bytes
+                w_pg = w_unit % geom.pages_per_block
+                w_blk = w_unit // geom.pages_per_block
+                if written_zones:
+                    p0_mask = w_pg == 0
+                    if np.any(p0_mask):
+                        p0_blk = w_blk[p0_mask]
+                        p0_z = (p0_blk % blocks_per_ch).tolist()
+                        p0_cg = p0_blk // blocks_per_ch
+                        p0_ch = (p0_cg % geom.channels_per_stack).tolist()
+                        p0_s = (p0_cg // geom.channels_per_stack).tolist()
+                        seen_reset: set[tuple[int, int, int]] = set()
+                        for s, ch, z in zip(p0_s, p0_ch, p0_z):
+                            zkey = (s, ch, z)
+                            if zkey in written_zones and zkey not in seen_reset:
+                                seen_reset.add(zkey)
+                                session.zone_command("ZONE_INVALIDATE", f"zi_{reset_seq}", stack=s, channel=ch, zone=z)
+                                session.zone_command("ZONE_RESET", f"zr_{reset_seq}", stack=s, channel=ch, zone=z)
+                                reset_seq += 1
+                uniq_blk = np.unique(w_blk)
+                u_z = (uniq_blk % blocks_per_ch).tolist()
+                u_cg = uniq_blk // blocks_per_ch
+                u_ch = (u_cg % geom.channels_per_stack).tolist()
+                u_s = (u_cg // geom.channels_per_stack).tolist()
+                touched_zones = list(zip(u_s, u_ch, u_z))
+
+            receipt = session.run_physical_batch(
+                f"batch_{b_idx}",
+                f"b{b_idx}",
+                batch.op,
+                batch.addr,
+                batch.bytes,
+                completions=collect_completions,
+            )
+            if touched_zones:
+                written_zones.update(touched_zones)
             delta = extract_hbf_delta(receipt)
-            read_pages = sum(1 for r in batch.requests if r.op == "R")
-            write_pages = sum(1 for r in batch.requests if r.op == "W")
             batch_rows.append({
                 "step": batch.step,
                 "layer": batch.layer,
@@ -397,6 +509,11 @@ def simulate_batches(
         wear = session.wear_snapshot("final")
     wall_s = time.perf_counter() - t0
 
+    erases_by_block = _unpack_wear_erases(geom, static_blocks, wear)
+    bc_blocks = _write_block_counts_csv(
+        directory / "block_counts.csv", geom, reads_by_block, progs_by_block, erases_by_block
+    )
+
     layer_rows = aggregate_layer_rows(batch_rows)
     step_rows = aggregate_step_rows(batch_rows)
     stats = {
@@ -415,6 +532,10 @@ def simulate_batches(
         "total_page_programs": sum(r["page_programs"] for r in batch_rows),
         "total_block_erases": sum(r["block_erases"] for r in batch_rows),
         "wear_erases": wear["workload_erases"],
+        "block_counts_reads": int(reads_by_block.sum()),
+        "block_counts_programs": int(progs_by_block.sum()),
+        "block_counts_erases": int(erases_by_block.sum()),
+        "block_counts_blocks": bc_blocks,
     }
     if collect_completions:
         stats["completions"] = all_completions

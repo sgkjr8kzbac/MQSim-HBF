@@ -1,9 +1,21 @@
 """Parse HBFSim session receipts, live physical heat streams, wear snapshots, and heatmaps."""
 from __future__ import annotations
 
+import csv
 import json
 from collections import defaultdict
 from pathlib import Path
+
+
+def parse_block_counts(path: Path) -> dict[tuple[int, int, int, int, int], tuple[int, int, int]]:
+    """Read HBFSim ``block_counts.csv`` into ``{(stack, channel, die, plane, block): (reads, programs, erases)}``."""
+    counts: dict[tuple[int, int, int, int, int], tuple[int, int, int]] = {}
+    with Path(path).open(newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            key = (int(row["stack"]), int(row["channel"]), int(row["die"]), int(row["plane"]), int(row["block"]))
+            erases = int(row["erases"]) if "erases" in row and row["erases"] != "" else 0
+            counts[key] = (int(row["reads"]), int(row["programs"]), erases)
+    return counts
 
 
 def parse_live_heatmap(path: Path) -> tuple[dict, list[dict]]:
