@@ -93,9 +93,10 @@
 | 分支 / 标签 | 内容 | 状态 |
 |---|---|---|
 | `master` | **主线**，包含第 4、5 阶段全部内容及 11-30 代码审查精简与 F1–F7 修复（`d43a3ea`） | 最新主线 |
-| `refactor/modular` | **本地 agent 的开发分支**：第 4 阶段 R0–R9、第 5 阶段 R10–R14 及第 6 阶段 R15–R17 都在这里开发 | R15–R17 已推送，待审查并合进 master |
-| `claude/code-cleanup`、`claude/code-cleanup-fixes` | 11-29/30 代码审查精简与 F1–F7 修复（见 [docs/code-review.md](code-review.md)） | **已于 2026-11-30 合进 master** |
+| `refactor/modular` | **本地 agent 的开发分支**：第 4 阶段 R0–R9、第 5 阶段 R10–R14 及第 6 阶段 R15–R17 都在这里开发 | R15–R17 于 11-30 审查通过（云端全量 715 passed、1 skipped、3 xfailed），已合进 master |
+| `claude/code-cleanup`、`claude/code-cleanup-fixes` | 11-29/30 代码审查精简与 F1–F7 修复（见 [docs/code-review.md](code-review.md)） | **已于 2026-11-30 合进 master**，远端分支可以删除 |
 | `claude/hbf-kv-terms`、`claude/hbf-kv-study`、`research/hbf-literature`、第 1 阶段旧分支 | 历史审查/阶段/文献分支 | 已全部并入 master 并**已删除** |
+| `claude/gallant-maxwell-x9sgi0` | 11-30 起是云端会话的文档与审查分支：第 1 阶段旧分支删除后按同名从 master 重建，与旧内容无关 | 文档提交先推到这里，再合进 master |
 | tag `baseline-pre-refactor` | 重构前的冻结点，用于复现 REPORT 里的旧数字 | — |
 
 ### 2.2 角色分工
@@ -687,6 +688,7 @@ README 和 PLAN 由云端更新，这一轮不用改。
 ### 8.6 已知限制和遗留问题
 
 - **页级时间线只支持单 stack**，多 stack 寿命没有逐页 MQSim 核对（6.4 节）。
+- **`hbf run --backend hbfsim` 不发放置写入**：带 `--alloc`、`--contexts`、`--generated` 等请求放置的运行，MQSim 会先按放置顺序写入（step −1），HBFSim 路径不写、把数据当作已驻留，只计读时间。读时延不受影响；要核对写入时序时用 MQSim，或以后补上（phase6-plan 第三节）。
 - **时钟按每个请求的完整上下文计时**；合并的前缀读只在全局多 stack 路径里计时。
 - **写读干扰的到达过程口径**（M5 arrival）在寿命模拟里是可选项，默认仍是平均速率。
 - **AIC 查表**只覆盖 vllm 0.24.0 和 B200/H100/H200。权重放 HBF 的线性层仍用 roofline，因为 AIC 的 GEMM 表假设权重在 HBM。
