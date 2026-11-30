@@ -32,7 +32,7 @@
 | 2B | 写路径与寿命：请求放置与写序检查（M2）、写入干扰（M5）、寿命解析与事件模拟（M4）、R5 MQSim 写补丁核对、R6 时间线与全尺寸外推 | ✅ 核心完成（vLLM 空闲链表事件模拟与部分扫描实验待按需补全） |
 | 3 | 按 KV 大小公式逐项压缩（MLA、kvspec 分组、K4–K7、Loki/SparQ）；已在 R4 抽离为可选扩展 `hbf/ext/kv_terms/` | ✅ 代码完成并迁入 `hbf/ext/kv_terms/`（独立实验与报告待按需跑） |
 | 4 | 整理与重构（R0–R9）：基线冻结（`baseline-pre-refactor`）、R1 正确性修复与 `T-PERF`、R2 规范行为作默认、R3 分包与地址轨迹唯一接口、R4 微内核与扩展分离、R5 MQSim HBF 写补丁（`T-HBFW1`–`T-HBFW4`）、R6 寿命 MQSim 核对与全尺寸外推、R7 Mooncake 请求级轨迹接入、R9 HBFSim 第二独立后端评估、R8 文档重写 | ✅ **全部完成**（`579 passed, 3 xfailed`） |
-| 5 | R10 基础（prefill 计时修正、两种阻塞口径、几何可配置、HBFSim 补丁）；R11 多 stack（每请求一个 stack 与跨 stack 条带）；R12 放置与回收（`dedicated`、寿命分组、准入水位、前缀按块、prefill 写入到达过程）；R13 GPU 实测算子表计时与 HBM/HBF 封装配置；R14 权重放 HBF；代码完成后再与用户讨论实验方案。见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md) | ✅ 代码完成（`687 passed, 1 skipped, 3 xfailed`）；实验方案待与用户讨论（handoff 8.4 节） |
+| 5 | R10 基础（prefill 计时修正、两种阻塞口径、几何可配置、HBFSim 补丁）；R11 多 stack（每请求一个 stack 与跨 stack 条带）；R12 放置与回收（`dedicated`、寿命分组、准入水位、前缀按块、prefill 写入到达过程）；R13 GPU 实测算子表计时与 HBM/HBF 封装配置；R14 权重放 HBF；代码完成后再与用户讨论实验方案。见 [docs/design/phase5-plan.md](docs/design/phase5-plan.md) | ✅ 代码完成（`687 passed, 1 skipped, 3 xfailed`）；11-30 代码审查的精简与 F1–F7 修复已合并（`696 passed, 1 skipped, 3 xfailed`，见 [docs/code-review.md](docs/code-review.md)）；实验方案待与用户讨论（handoff 8.4 节） |
 | 2C / 后续 | GPU 真实模型 `access.csv` 导出（`hbf/frontend/trace/capture/`）与计时校准；HBM–HBF 动态分层；HBFSim 链路与 HBM 详细模拟 | ⏳ 以后需要时 |
 
 ### 重构后核心模块状态
