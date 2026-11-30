@@ -325,6 +325,21 @@ Q6 多描述编码（multiple description coding）或冗余副本用于 KV cach
 3. 单独列出与 SPLASH 最接近、可能构成直接竞争的 3–5 篇，说明差别。
 ```
 
+### 5.1 检索结果要点（11-30）
+
+用户用上面的提示词让另一个 AI 系统做了检索。结论：我们关心的几个组成部分都已有人做过，还空着的是在 HBF 的物理约束下把它们放在一起设计。我抽查了 Swarm、LOCKS、Fathom、SolidAttention 四篇，确认存在且内容相符；其余条目没有逐一核对，引用前要读原文。
+
+| 我们的想法 | 已有工作 | 对我们意味着什么 |
+|---|---|---|
+| 固定每步感测数，比较位宽、预算、摘要的组合（第 4 节第 1 条） | 没找到。最接近的是 LOCKS（[2607.24555](https://arxiv.org/abs/2607.24555)）：在 GPU 的逻辑页上组合了量化、预算和页大小 | 仍是空白，作为主方向 |
+| 页摘要（页质心强于同字节的逐 token 草图） | SPLASH；LOCKS 每页存一个低秩基（rank 2–8，占完整 KV 的 4%–10%），按页内重建的 logit 估计页质量；Fathom、PQCache 也做了摘要字节的比较 | LOCKS 是更强的页摘要，要加进 3.2 节 B 部分的对比 |
+| 写入前按 key 打包 | SPLASH（共选）；Swarm（[2603.17803](https://arxiv.org/abs/2603.17803)，多 SSD，共激活聚类 + 选择性副本 + 运行时均衡）；DynaKV（手机闪存，语义聚类布局）；Bandana（嵌入表） | 打包本身不新。能说的是：HBF 只写一次、没有历史时按 key 打包的效果（3.6 节），以及它和每页 token 数变化的配合。另有反例：LLM in a flash 附录里按共激活打包权重反而造成重复读取 |
+| 分层精度、按 query 选读精度 | ReadKV；Fathom（[2609.17652](https://arxiv.org/abs/2609.17652)，CPU 内存里 4-bit K 按位平面存，每个 query 决定各通道读几位）；Any-Precision LLM、BitStack、TRACE | 按 query 选读精度不新；HBF 页粒度下的冲突没人做过（3.3 节已有数据） |
+| 用副本或纠删码换均衡 | Swarm（副本贡献约 1.33 倍）、HBFlex（前缀副本）、ECPrefix（前缀 KV 纠删码） | 已有人做。与我们“HBF 上限额就够”的结果不冲突：多 SSD 只有几个设备、簇大，限额代价大；HBF 有上千个 plane、页小，跳过几页几乎不损失 |
+| 真正的多描述编码 | 没找到 | 剩下的空间是容错和尾延迟，仍是假设 |
+
+建议补读的顺序：LOCKS、Fathom、Swarm、SolidAttention（FAST'26，稀疏注意力与 SSD 大块读取的协同）、DynaKV、HBF Sucks?。引用两篇同名的 TriAttention 时要带 arXiv 编号。
+
 ## 6. 复现
 
 ```bash
