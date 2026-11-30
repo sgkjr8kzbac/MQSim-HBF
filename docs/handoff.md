@@ -13,7 +13,7 @@
 **当前进度（2026-11-30）**：
 
 - **第 5 阶段计划内的功能已实现并通过审查；实验方案定下来后按需补代码**（R10–R14 最后一轮修正任务原文和审查结果见 [8.1 节](#81-最后一轮修正已完成)）。master 已快进到包含全部内容的最新提交，以后以 master 为主线（2.1 节）。
-- **11-30 更新**：代码审查（60 项精简加 F1–F7 修复，记录在 [code-review.md](code-review.md)）已合进 master；与用户讨论后调整了后端分工（rounds 为主力、HBFSim 为首选事件级核对、MQSim 为保守端对照），第 6 阶段 R15–R17（[design/phase6-plan.md](design/phase6-plan.md)：按列存储转换器与每块计数、`--backend hbfsim` 接入、文档更新与 `scripts/knee_summary.py`）已在 `refactor/modular` 完成。
+- **11-30 更新**：代码审查（60 项精简加 F1–F7 修复，记录在 [code-review.md](code-review.md)）已合进 master；与用户讨论后调整了后端分工（rounds 为主力、HBFSim 为读路径的首选事件级核对、MQSim 为保守端对照并负责写路径核对），第 6 阶段 R15–R17（[design/phase6-plan.md](design/phase6-plan.md)：按列存储转换器与每块计数、`--backend hbfsim` 接入、文档更新与 `scripts/knee_summary.py`）已在 `refactor/modular` 完成。
 - 代码阶段之后有两件事：
   1. 整理文档：README、PLAN 已于 11-30 更新，`docs/local-runs.md` 已在代码审查里改正；REPORT 已于 11-30 拆分（8.3 节第 3 条）；
   2. **与用户讨论五项实验怎么跑**（讨论清单见 [8.4 节](#84-实验方案讨论清单代码完成后与用户讨论)）。用户明确要求：代码完成前不写实验方案、不跑大实验。
@@ -52,13 +52,13 @@
 下面大部分是 11-28 用户回答问题时确认的，后来一直有效。更早的方向性决定是 11-24 用户说的“咱们还是优先贴着规范走吧”。
 
 - **产出**：“两者都要，结论优先”。先出结论，同时留下一个可复用的模拟器。
-- **核心**：MQSim-HBF 是模拟器本体。Python 轮数模型保留，作为快速路径。**11-30 调整**：rounds 为主力，HBFSim 为首选的事件级计时核对，MQSim 为保守端对照（[phase6-plan.md](design/phase6-plan.md) 第一节）。
+- **核心**：MQSim-HBF 是模拟器本体。Python 轮数模型保留，作为快速路径。**11-30 调整**：rounds 为主力，HBFSim 为读路径的首选事件级计时核对，MQSim 为保守端对照并负责写路径（读优先、写读干扰）的事件级核对（[phase6-plan.md](design/phase6-plan.md) 第一节）。
 - **接口**：前端生成 MQSim 的输入；前后端之间唯一的接口是**地址轨迹**。
 - **扩展**：GPU、TPOT 计时和第 3 阶段的各种压缩方法都做成内置扩展（`hbf/ext/`），默认关闭。README 写明删掉它们不影响模拟器。
 - **兼容**：旧结果用 tag `baseline-pre-refactor` 冻结，不再兼容旧默认值；规范行为一律作为默认值。
 - **MQSim 改动**：短期内只用少量补丁补齐 HBF 规则；完整的 HBF FTL 内置进 MQSim 是长期目标。
 - **HBF-EventLab**：不接入，只借鉴机制（11-25 定）。
-- **HBFSim + ServeLoop**：作为交叉核对后端，见 5.9 节；11-29 用户同意在 R13.5、R14 加它们的交叉核对。11-30 起 HBFSim 是首选的事件级计时核对，并已接入 `hbf run` / `hbf check --backend hbfsim`（R15–R16）。
+- **HBFSim + ServeLoop**：作为交叉核对后端，见 5.9 节；11-29 用户同意在 R13.5、R14 加它们的交叉核对。11-30 起 HBFSim 是读路径的首选事件级计时核对，并已接入 `hbf run` / `hbf check --backend hbfsim`（R15–R16）。
 - **精度不评测**：不评测压缩和稀疏对模型精度的影响，引用原论文（KIVI、Quest 等）的结论（phase5-plan 第一节）。
 - **几何和 tR 作扫描**：不加 256 bank 预设；扫描每 stack 512/1,024 个 plane、每 die 16/64 个 bank 和 tR，第 1 项结论要在几何 × tR 的范围内给出（phase5-plan 第一节）。
 
@@ -271,7 +271,7 @@
 输入（三选一）              调度 / 时间线              中间层：地址安排                     后端（可选三种）
 合成生成 ──┐          ┌─ 快照（单步，读带宽）─┐     格式 → 布局 → 放置 → 静态映射(§4.6)    ┌─ MQSim-HBF（保守端对照，每块计数）
 access.csv ├─→ 前端 ──┤                       ├──→  ──────────────────────────────── ──→  ├─ 轮数模型（主力，含协议约束）
-请求级轨迹 ┘          └─ 时间线（多步，寿命）─┘     地址轨迹 addr.npz/layers.npz/addr.json └─ HBFSim（首选事件级核对）
+请求级轨迹 ┘          └─ 时间线（多步，寿命）─┘     地址轨迹 addr.npz/layers.npz/addr.json └─ HBFSim（读路径首选事件级核对）
                                                                 │
                               寿命模型（段级事件模拟，调用轮数时钟）←┘
                               扩展 ext/system：GPU 计时（roofline / AIC 查表）、装法、权重放 HBF
@@ -330,7 +330,7 @@ README 第 2 节有 mermaid 架构图，第 3 节逐项标注了机制来源：�
 | 后端 | 位置 | 用途 |
 |---|---|---|
 | 轮数模型 | `hbf/backends/rounds/` | **主力快速路径**：全部参数扫描、读轮数、利用率、MOCS/64 B/UCIe 协议约束、读时间估计（位于 HBFSim 与 MQSim 之间） |
-| HBFSim | `hbf/backends/hbfsim/`，固定提交 `8ab183c`，补丁 `0001-die-blocking`、`0002-relax-geometry-limits` | **首选事件级计时核对**（单 stack 与多 stack，内存约 0.4 GB，比 MQSim 快 5–15 倍）；支持 R15 按列转换与每块 `(R, W, E)` 计数、R16 `--backend hbfsim` 与主机侧 `read_first` |
+| HBFSim | `hbf/backends/hbfsim/`，固定提交 `8ab183c`，补丁 `0001-die-blocking`、`0002-relax-geometry-limits` | **读路径的首选事件级计时核对**（单 stack 与多 stack，内存约 0.4 GB，比 MQSim 快 5–15 倍；写路径核对仍用 MQSim）；支持 R15 按列转换与每块 `(R, W, E)` 计数、R16 `--backend hbfsim` 与主机侧 `read_first` |
 | MQSim-HBF | Python 驱动在 `hbf/backends/mqsim/`；上游源码在 `hbf/mqsim/`，固定提交 `51f0f2d` 记在 `hbf/mqsim.commit`（另有 `hbf/mqsim.sha256`）；补丁见 `hbf/patches/series` | **保守端对照**（ONFI 半双工），继续承担设备实际每块 `(R, W, E)` 计数（`T-HBFW4`）与设备内读优先调度（`write_order=read_first`）。1,024 plane 每进程约 4.2 GB |
 
 **MQSim 补丁**：
@@ -370,7 +370,7 @@ README 第 2 节有 mermaid 架构图，第 3 节逐项标注了机制来源：�
 
 | 工具 | 是什么 | 在本项目中的角色 |
 |---|---|---|
-| HBFSim（FlashLabAE，MIT） | C++ 事件驱动模拟器：HBM4、多 stack、base die TSV/SRAM、ECC、64 B 突发、热、主机页级 FTL | **首选事件级计时核对后端**（单 stack 与多 stack，第 6 阶段 R15–R16 已改为按列存储并接入 `hbf run`/`hbf check --backend hbfsim`，默认开按 die 阻塞、支持主机侧 `read_first` 与 `block_counts.csv`）。内存约 0.4 GB，比 MQSim 快 5–15 倍；偏乐观端，与偏保守端 MQSim（ONFI 半双工）和中间的 rounds 共同构成误差带。刷新决策属于主机侧（§11.5），多天寿命模拟仍由段级寿命模拟器承担；页和 token 的对应仍由我们的前端完成 |
+| HBFSim（FlashLabAE，MIT） | C++ 事件驱动模拟器：HBM4、多 stack、base die TSV/SRAM、ECC、64 B 突发、热、主机页级 FTL | **读路径的首选事件级计时核对后端**（单 stack 与多 stack，第 6 阶段 R15–R16 已改为按列存储并接入 `hbf run`/`hbf check --backend hbfsim`，默认开按 die 阻塞、支持主机侧 `read_first` 与 `block_counts.csv`）。内存约 0.4 GB，比 MQSim 快 5–15 倍；偏乐观端，与偏保守端 MQSim（ONFI 半双工）和中间的 rounds 共同构成误差带。刷新决策属于主机侧（§11.5），多天寿命模拟仍由段级寿命模拟器承担；页和 token 的对应仍由我们的前端完成 |
 | ServeLoop（FlashLabAE，MIT，`7d5d7a4`） | vLLM 0.26 规则的调度器（连续批、分块 prefill、16 token 分页、抢占、前缀缓存）加放置策略 | 调度对比（sched-compare）；R13.5、R14 时序交叉核对。它的放置预设只有 all-hbm、weights-hbf-kv-hbm、weights-hbf-kv-hbf-cold，**没有热 KV 放 HBF 的预设**，所以 R13.5 用了自写驱动 |
 | HBF-EventLab（上海交大） | OCP 离散事件模拟器 | 只借鉴了协议机制（MOCS、burst、触发顺序），并用它核对过协议模型（波数一致）。**不接入** |
 | AIConfigurator（NVIDIA，Apache-2.0） | GPU 实测算子表（GEMM、context/generation attention、comm） | R13 查表计时。固定提交 `6cd6f96`，用 `scripts/aic_fetch.sh` 抽取成 npz，运行时只依赖 numpy |
@@ -695,7 +695,10 @@ README 和 PLAN 由云端更新，这一轮不用改。
 - **AIC 查表**只覆盖 vllm 0.24.0 和 B200/H100/H200。权重放 HBF 的线性层仍用 roofline，因为 AIC 的 GEMM 表假设权重在 HBM。
 - **REPORT 中重构前的数字**用旧默认配置，需要 tag 复现。
 - **FLINT 对照的口径差异**：我们 dense 70B 的刷新周期比 FLINT dense 短很多，原因未查（6.5 节）。
-- **三个旧分支待删除**（2.1 节）：云端代理不允许删除远端分支，需要用户操作。
+- **`claude/code-cleanup`、`claude/code-cleanup-fixes` 待删除**（2.1 节）：已合进 master，远端还在；云端代理不允许删除远端分支，需要用户操作。三个旧分支已删除。
+- **TPOT 只用 rounds 的读时间**：`hbf run` 选 MQSim 或 HBFSim 时，事件级读时间只在报告里并排列出，不进入 TPOT（README 第 4 节有手动换算方法）。
+- **快照路径里 `--write-order` 不起作用**：子批全读或全写且依次执行，读优先只在写干扰脚本里起作用（README 第 4 节）。
+- **MQSim 写入运行不检查子批重叠**：开 `--hbf-write` 时，写子批超过 100 ms 的话，读可能越过同一页的写而不报错；目前的实验碰不到（phase6-plan 第三节）。
 
 ### 8.7 本交接文档的核对记录
 

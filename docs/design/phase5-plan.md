@@ -11,7 +11,7 @@
 |---|---|
 | 调度 | 保持现有简化调度。依据：拐点以下（≤ 0.75× 负载）且容量充足时，它与 ServeLoop 一致。方案 A（把分块 prefill 和抢占做进核心）、方案 B（导入 ServeLoop 的调度日志）都暂不做；以后要研究饱和或抢占时走方案 B，基础是 `scripts/sched_compare.py` 里已校准的 `HbfWearReplayer` |
 | 多 stack | 加入 stack 维度，对比“每请求一个 stack”和“请求跨 stack 条带”两种放置，并模拟负载不均和每 stack 链路带宽上限（解析式）。HBM–HBF 动态分层以后需要时再做 |
-| HBFSim 的角色 | （11-30 起由 [phase6-plan.md](phase6-plan.md) 第一节的后端分工替代：HBFSim 为首选的事件级计时核对。）交叉核对后端。R10 打补丁放宽它的单 stack 几何限制后，用它核对多 stack。多 stack 的主力是 rounds 和我们的寿命模型，MQSim 做小规模核对。PLAN.md 里“HBFSim 承接多 stack，已定案”的说法按此修改 |
+| HBFSim 的角色 | （11-30 起由 [phase6-plan.md](phase6-plan.md) 第一节的后端分工替代：HBFSim 为读路径的首选事件级计时核对，写路径核对仍用 MQSim。）交叉核对后端。R10 打补丁放宽它的单 stack 几何限制后，用它核对多 stack。多 stack 的主力是 rounds 和我们的寿命模型，MQSim 做小规模核对。PLAN.md 里“HBFSim 承接多 stack，已定案”的说法按此修改 |
 | 几何 | 规范自身不一致：表 3（第 16 页）和 §4.3（第 18 页）推出每 stack 256 个 bank，§4.6 和图 4（第 23 页，标注“for example”）推出 1,024 个。9 篇论文都用每 stack 16 个 die、每 die 25–96 个 plane（共 512–1,024 个 plane），没有用 256 的。决定：不加 256 bank 预设；扫描每 stack 的 plane 总数（512 / 1,024）、每 die 的 bank 数（16 / 64）和 tR |
 | 阻塞方式 | 按 die 阻塞（依据规范 §11.5 第 118 页：主机穿插刷新时，“shall ensure that refresh commands and read commands are not issued to the same die at the same time”）和按 plane 阻塞（与论文一致）两种都报告，分别作为保守端和乐观端 |
 | GPU 计时 | 接入 AIConfigurator 的实测算子表：直接读表，自己插值，不依赖它的 Python 包。roofline 保留为默认和后备。KV 在 HBF 时，decode 注意力不查表 |

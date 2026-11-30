@@ -39,7 +39,7 @@ flowchart LR
 
     subgraph BE["后端：只算时间"]
         RD["rounds<br/>主力解析模型，参数扫描"]
-        HS["HBFSim<br/>首选事件级核对（单/多 stack）"]
+        HS["HBFSim<br/>读路径首选事件级核对（单/多 stack）"]
         MQ["MQSim-HBF<br/>保守端对照，每块计数与设备内读优先"]
     end
 
@@ -168,8 +168,8 @@ LPA（主机地址）
 三个后端消费同一份地址轨迹，按用途与建模位置分工（详见 [docs/design/phase6-plan.md](docs/design/phase6-plan.md)）：
 
 - **`rounds`（主力）**：所有参数扫描（`hbf sweep`）都用它；计算轮数、利用率、MOCS/64 B/UCIe 主机协议约束和读时间估计，读时延位于 HBFSim 与 MQSim 之间。
-- **`hbfsim`（首选事件级计时核对，单 stack 与多 stack）**：原生建模 base die 的 TSV/SRAM、ECC、64 B 突发和多 stack，内存约 0.4 GB，比 MQSim 快约 5–15 倍。按列存储转换器支持千万页级轨迹并导出 `block_counts.csv`（每块读/编程/擦除次数）；通过 `--backend hbfsim` 接入 `hbf run` / `hbf check`（默认打开按 die 阻塞补丁，可用 `--no-hbfsim-die-blocking` 关闭；`--write-order read_first` 在每个子批内做主机侧稳定读优先重排并在先写后读冲突时回退）。
-- **`mqsim`（保守端对照）**：按 ONFI 半双工总线建模（命令、地址、数据共用窄总线轮流传输），继续承担它独有的两项能力——设备实际执行的每块 `(R, W, E)` 计数（`T-HBFW4`）与设备内读优先调度（`write_order=read_first`）。1,024 plane 每进程约 4.2 GB。
+- **`hbfsim`（读路径的首选事件级计时核对，单 stack 与多 stack）**：原生建模 base die 的 TSV/SRAM、ECC、64 B 突发和多 stack，内存约 0.4 GB，比 MQSim 快约 5–15 倍。按列存储转换器支持千万页级轨迹并导出 `block_counts.csv`（每块读/编程/擦除次数）；通过 `--backend hbfsim` 接入 `hbf run` / `hbf check`（默认打开按 die 阻塞补丁，可用 `--no-hbfsim-die-blocking` 关闭；`--write-order read_first` 在每个子批内做主机侧稳定读优先重排并在先写后读冲突时回退）。
+- **`mqsim`（保守端对照）**：按 ONFI 半双工总线建模（命令、地址、数据共用窄总线轮流传输），继续承担它独有的两项能力——设备实际执行的每块 `(R, W, E)` 计数（`T-HBFW4`）与设备内读优先调度（`write_order=read_first`）。HBFSim 的读优先只在子批内部重排，越不过已经排队的写，所以写路径（读优先、写读干扰）的事件级核对仍用 MQSim。1,024 plane 每进程约 4.2 GB。
 
 **三者差异**：OCP HBF v0.7.0 规定主机到 base die 为全双工 UCIe 总线（§4、§4.3），而 base die 到 core die 只说明经 TSV 由 base die 控制器调度（§4.3–§4.4），未规定半双工还是全双工。MQSim（ONFI 半双工）偏保守，HBFSim（命令与数据独立流水）偏乐观，rounds 在两者之间（例如稠密 128K：MQSim 1.32 ms、rounds 1.26 ms、HBFSim 1.20 ms）；实验报告把三者的差距作为误差带给出。
 
@@ -231,6 +231,8 @@ python3 -m hbf check --backend hbfsim --layers 2 --context 131072
 | token 级真实轨迹 | 需 GPU 采集 | 基于打分的稀疏方法（Quest、H2O 等） | 等 GPU 环境 |
 | 器件参数 | tR、tPROG、tBERS、每块页数、P/E 上限、X 由产品决定 | 所有绝对数值 | 结论按参数扫描范围给出 |
 | HBFSim 后端 | 写调度只有 FIFO，加子批内的主机侧读优先；`hbf run --backend hbfsim` 不发请求放置的写入，数据视为已驻留 | 写读干扰和写入时序的事件级核对仍用 MQSim | 以后：`gaps` 写调度、刷新流量注入、读优先补丁（phase6-plan 第三节） |
+| TPOT 用的读时间 | `hbf run` 选 MQSim 或 HBFSim 时，TPOT 仍按 rounds 的读时间（整层连续读出，`est_ns`）计算；事件级后端的读时间只在 `report.md` 和 `steps.csv` 里并排列出 | 事件级后端按子批（8,192 页）送入，含子批之间的等待，读时间与 rounds 的差距见第 9 节。重叠方式为 `serial` 时可手动换算：TPOT ≈ rounds 的 TPOT +（`hbfsim_ns` 或 `mqsim_ns` − `hbf_read_est_ns`） | 暂不改（11-30 与用户确认） |
+| 快照路径的 `--write-order` | `hbf run` / `hbf check` 的每个子批全是读或全是写，子批依次执行（MQSim 间隔 `interval_ns` = 100 ms，HBFSim 等上一批完成），读到达时没有排队的写，`fifo` 与 `read_first` 结果相同 | 快照路径只测纯读时间。读优先的效果只在写干扰脚本（`scripts/r5_write_interference.py`、`scripts/r9_hbfsim_compare.py`）里体现；第 5 项写干扰的默认数字来自解析模型 `gaps` | 设计如此 |
 | 全 HBM 基线 | 快照路径每个点都给出同条件下全 HBM 的 TPOT 和 HBM 是否装得下；没有按 HBM 容量限制准入的开环模拟 | 全 HBM 的拐点只能用闭环口径 | 以后（PLAN 任务 T-HBM0） |
 | 拐点 | 手动扫批大小，`scripts/knee_summary.py` 取 SLO 内的最大批，不外推 | B* 的精度取决于网格密度 | 需要时再做自动加密（T-KNEE） |
 
@@ -407,7 +409,7 @@ overlap = "serial"
 
 | 维度 | MQSim-HBF | rounds | HBFSim（`8ab183c` + 补丁） |
 |---|---|---|---|
-| 定位 | 保守端对照（ONFI 半双工）；设备实际执行的每块计数与设备内读优先；寿命计数的缩小规模核对（R6） | 主力：全部参数扫描、主机协议约束、寿命时钟校准 | 首选事件级计时核对（单 stack 与多 stack）；HBM4 详细模拟以后再接 |
+| 定位 | 保守端对照（ONFI 半双工）；设备实际执行的每块计数与设备内读优先；寿命计数的缩小规模核对（R6） | 主力：全部参数扫描、主机协议约束、寿命时钟校准 | 读路径的首选事件级计时核对（单 stack 与多 stack）；写路径核对仍用 MQSim；HBM4 详细模拟以后再接 |
 | 速度与内存（读 1 GiB） | 约 5–15 s，约 4.2 GB | 约 0.7 s，轻量 | 约 1.0 s，约 0.4 GB |
 | 读时序对照 | 1.321 ms（含 ONFI 命令与总线争用） | 1.259 ms（估算），1.049 ms（下界） | 1.199 ms；15 个点为 MQSim 的 0.90–1.01 倍（中位数 0.943） |
 | 写规则与阻塞 | `T-HBFW1`–`T-HBFW4`，`read_first` / `fifo`；按 die 阻塞 | 配合 `interference.py` 近似 | 原生原始物理模式，FIFO；`--write-order read_first` 为子批内的主机侧读优先；`hbf run` 默认按 die 阻塞（`--no-hbfsim-die-blocking` 改按 plane） |
