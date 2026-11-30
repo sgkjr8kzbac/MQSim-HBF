@@ -793,7 +793,8 @@ HBF_AIC_TABLES_DIR=<缓存目录>/tables python -m pytest -q tests/test_aic.py
 | [docs/research/literature.md](research/literature.md) | 9 篇论文调研：各论文的设计、模拟方法、参数、与我们的对照、五项实验建议条件 |
 | [docs/research/aiconfigurator.md](research/aiconfigurator.md) | AIConfigurator 调研和接入方案 |
 | [docs/research/params.md](research/params.md) | 器件参数假设和来源 |
-| [docs/research/multiple-description.md](research/multiple-description.md) | 11-30 多描述存储的初步探索：与分层的区别、各维度判断、用副本换 bank 均衡、读代价试算和实验建议（脚本 `scripts/mdc_io_compare.py`） |
+| [docs/research/multiple-description.md](research/multiple-description.md) | 11-30 多描述存储的初步探索：与分层的区别、各维度判断、读代价试算（脚本 `scripts/mdc_io_compare.py`）；真实张量结果不支持多描述，见下一行 |
+| [docs/research/hbf-kv-survey-review.md](research/hbf-kv-survey-review.md) | 11-30 对用户“HBF 上 KV 压缩存储”调研计划的评估；量化与页级选读叠加的读代价；Qwen2.5-1.5B 真实张量上的选择召回（页大小、摘要、同字节草图、bank 均衡与上限、按 key 打包）；文献检索提示词（脚本 `scripts/kv_capture.py`、`scripts/kv_selection_study.py`） |
 | [docs/traces.md](traces.md) | 请求级和 token 级轨迹格式、Mooncake 获取方式 |
 | [docs/cli-migration.md](cli-migration.md) | 旧命令行到新子命令的对照 |
 | [docs/local-runs.md](local-runs.md) | 本地批量运行清单（分支流程和测试预期已更新；各任务的扫描网格仍是第 2 阶段的） |
