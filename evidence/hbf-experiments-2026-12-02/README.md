@@ -143,6 +143,58 @@ P1 的 BF16 pilot 与全层最大相对差 0.000000%。
 
 从仓库根目录运行优先实验脚本，参数为 P2 和运行目录。P3 使用同一目录中的 P1、P2 测点。[复现脚本](priority/run.sh)
 
+### P3 问题 3、4 · Mooncake 重放与寿命
+
+屋顶线用完整 405B 的 FLOP/token 和 8 卡 B200 的合计有效 FLOP/s，compute_eff=0.5，平均 prompt 12,035 token。节点 prefill 能力为 10,448 token/s，1× Mooncake 为 40,937 token/s。r=0.255228，半档 0.127614。该估算省略同节点 decode 与 prefill 的 GPU 资源争用。
+
+sum_context 是节点全部正在 decode 的请求上下文之和。乘每 token 每 TP rank 的逻辑 KV 字节得每卡驻留量。用 1024 GB/s 稠密 pilot 拟合 TPOT(ms) = a + b × 每卡 KV(GiB) + c × batch。p50、p99 与最大值取活跃采样。超时占比按相邻采样间隔加权，分母包含空闲时段。
+
+| KV | 部署或 TPOT 口径 | 均值 (ms) | p50 (ms) | p99 (ms) | 最大值 (ms) | >100 ms 时间 / 磨损 | 拟合最大残差 / 100k P/E 寿命 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| BF16 | serial-staged | 104.01 | 105.31 | 123.76 | 126.24 | 67.2% | 1.870 ms |
+| BF16 | prefetch1-staged | 75.35 | 76.11 | 86.40 | 87.57 | 0.0% | 1.952 ms |
+| BF16 | serial-stream | 73.59 | 74.39 | 83.68 | 84.89 | 0.0% | 1.870 ms |
+| FP8 | serial-staged | 77.18 | 77.99 | 88.40 | 89.51 | 0.0% | 2.128 ms |
+| FP8 | prefetch1-staged | 61.10 | 61.63 | 67.67 | 68.44 | 0.0% | 2.149 ms |
+| FP8 | serial-stream | 61.97 | 62.47 | 68.56 | 69.58 | 0.0% | 2.128 ms |
+| INT4 | serial-staged | 64.15 | 64.77 | 72.00 | 73.11 | 0.0% | 1.197 ms |
+| INT4 | prefetch1-staged | 54.03 | 54.43 | 59.07 | 59.85 | 0.0% | 1.172 ms |
+| INT4 | serial-stream | 56.04 | 56.53 | 61.67 | 62.84 | 0.0% | 1.197 ms |
+| BF16 | 同节点 0.12761× · 100.00 ms | — | — | — | — | 18.54 P/E/天 | 14.77 年 |
+| FP8 | 同节点 0.12761× · 100.00 ms | — | — | — | — | 12.36 P/E/天 | 22.16 年 |
+| INT4 | 同节点 0.12761× · 100.00 ms | — | — | — | — | 9.27 P/E/天 | 29.55 年 |
+| BF16 | 同节点 0.25523× · 100.00 ms | — | — | — | — | 36.77 P/E/天 | 7.45 年 |
+| FP8 | 同节点 0.25523× · 100.00 ms | — | — | — | — | 18.39 P/E/天 | 14.90 年 |
+| INT4 | 同节点 0.25523× · 100.00 ms | — | — | — | — | 12.26 P/E/天 | 22.35 年 |
+| BF16 | PD prefetch1-staged-mean · 75.35 ms | — | — | — | — | 114.38 P/E/天 | 2.40 年 |
+| FP8 | PD prefetch1-staged-mean · 61.10 ms | — | — | — | — | 68.63 P/E/天 | 3.99 年 |
+| INT4 | PD prefetch1-staged-mean · 54.03 ms | — | — | — | — | 45.75 P/E/天 | 5.99 年 |
+| BF16 | PD prefetch1-staged-p99 · 86.40 ms | — | — | — | — | 114.38 P/E/天 | 2.40 年 |
+| FP8 | PD prefetch1-staged-p99 · 67.67 ms | — | — | — | — | 68.63 P/E/天 | 3.99 年 |
+| INT4 | PD prefetch1-staged-p99 · 59.07 ms | — | — | — | — | 45.75 P/E/天 | 5.99 年 |
+| BF16 | PD serial-stream-mean · 73.59 ms | — | — | — | — | 114.38 P/E/天 | 2.40 年 |
+| FP8 | PD serial-stream-mean · 61.97 ms | — | — | — | — | 68.63 P/E/天 | 3.99 年 |
+| INT4 | PD serial-stream-mean · 56.04 ms | — | — | — | — | 45.75 P/E/天 | 5.99 年 |
+| BF16 | PD serial-stream-p99 · 83.68 ms | — | — | — | — | 114.38 P/E/天 | 2.40 年 |
+| FP8 | PD serial-stream-p99 · 68.56 ms | — | — | — | — | 68.63 P/E/天 | 3.99 年 |
+| INT4 | PD serial-stream-p99 · 61.67 ms | — | — | — | — | 45.75 P/E/天 | 5.99 年 |
+
+旧单遍 1× 的 BF16 / FP8 / INT4 为 114.4 / 68.6 / 45.8 P/E/天，对应 2.40 / 3.99 / 5.99 年。旧报告的 2.29 / 4.35 / 7.50 年来自 24 遍长回放。新同节点实验用旧脚本单遍重放。PD 以固定均值或 p99 步长近似随负载变化的步长。
+
+问题 3、4。原始到达率的 BF16 在三种口径下超过 100 ms 的时间分别占 67.2% / 0.0% / 0.0%。按节点 prefill 能力缩流后，各格式的磨损和预计寿命见表。
+
+P1 的 BF16 pilot 最大相对差为 0.000000%。拟合系数、训练区间和超出区间的活跃时间占比见分析数据。
+
+可选 PD 固定步长完成 12/12 组。
+
+[prefill 计算、TPOT 拟合与残差](priority/P3/analysis.json) · [BF16 逐点 TPOT](priority/P3/decode-timeseries-bf16.csv) · [FP8 逐点 TPOT](priority/P3/decode-timeseries-fp8.csv) · [INT4 逐点 TPOT](priority/P3/decode-timeseries-int4.csv)
+
+[磨损数据](priority/P3/wear.csv)
+
+墙钟耗时 0.9 分钟。
+
+从仓库根目录运行优先实验脚本，参数为 P3 和运行目录。P3 使用同一目录中的 P1、P2 测点。[复现脚本](priority/run.sh)
+
 ## B3 70B 复刻 Exploring HBF Fig. 3
 
 **部分完成，暂停于 1024 GB/s、batch 22 的全层回放。** 12 月 1 日 12:35（北京时间）结束该进程。保存了 32 个全层结果，包含旧版八个稠密点、两个近期窗口点及新边界点。1024 GB/s 已完成至 batch 21 的上探与 serial-staged 边界。剩余两种口径的边界和同地址 MQSim 对照待补。暂停前用时 85.6 分钟。
