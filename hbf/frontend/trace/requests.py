@@ -651,6 +651,26 @@ def _mooncake_prefix_keys(hash_lists, prefix_mode, min_prefix_count):
     return keys, session_keys
 
 
+def _mooncake_rows(path):
+    with path.open(encoding="utf-8") as stream:
+        for line_no, line in enumerate(stream, start=1):
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as err:
+                raise ValueError(f"Invalid JSON at line {line_no} of {path}: {err}") from None
+            if not isinstance(obj, dict):
+                raise ValueError(f"Expected a JSON object at line {line_no} of {path}")
+            for req_key in ("timestamp", "input_length", "output_length"):
+                if req_key not in obj:
+                    raise ValueError(f"Missing {req_key!r} at line {line_no} of {path}")
+            ts_s = float(obj["timestamp"]) / 1000.0
+            if not math.isfinite(ts_s):
+                raise ValueError(f"Non-finite timestamp at line {line_no} of {path}")
+            yield ts_s, obj
+
+
 def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=None,
                           duration_s=None, min_prefix_count=2, prefix_mode="conversation",
                           shift_start=True):
@@ -658,6 +678,8 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
 
     Each JSON line has ``timestamp`` (ms), ``input_length``, ``output_length``, and optional
     ``hash_ids`` (one hash per ``block_tokens``-token KV block, default 512).
+    Time windows are relative to the trace's earliest timestamp. A count limit selects the first
+    requests in timestamp order within the window, preserving file order for equal timestamps.
 
     Prefix grouping modes (``prefix_mode``):
     - ``"conversation"`` (default): assigns each request to the maximal shared prefix chain of its
@@ -674,50 +696,38 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
         raise ValueError(f"min_prefix_count must be a positive int, got {min_prefix_count!r}")
     if prefix_mode not in PREFIX_MODES:
         raise ValueError(f"prefix_mode must be one of {PREFIX_MODES}, got {prefix_mode!r}")
-    if max_requests is not None and max_requests < 1:
-        raise ValueError("max_requests must be >= 1")
-    if start_s is not None and start_s < 0:
-        raise ValueError("start_s must be >= 0")
-    if duration_s is not None and duration_s <= 0:
-        raise ValueError("duration_s must be > 0")
+    if max_requests is not None and (type(max_requests) is not int or max_requests < 1):
+        raise ValueError("max_requests must be a positive integer")
+    if start_s is not None and (not math.isfinite(start_s) or start_s < 0):
+        raise ValueError("start_s must be finite and >= 0")
+    if duration_s is not None and (not math.isfinite(duration_s) or duration_s <= 0):
+        raise ValueError("duration_s must be finite and > 0")
 
     path = Path(path)
-    raw = []
     t0 = None
-    with path.open(encoding="utf-8") as stream:
-        for line_no, line in enumerate(stream, start=1):
-            line = line.strip()
-            if not line:
+    if start_s is not None or duration_s is not None:
+        # Determine the window before filtering. A late line may move the trace's origin.
+        t0 = min((ts_s for ts_s, _ in _mooncake_rows(path)), default=None)
+    win_start = start_s or 0.0
+    win_end = win_start + duration_s if duration_s is not None else math.inf
+
+    def selected_rows():
+        for ts_s, obj in _mooncake_rows(path):
+            if t0 is not None and not win_start - 1e-12 <= ts_s - t0 < win_end - 1e-12:
                 continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as err:
-                raise ValueError(f"Invalid JSON at line {line_no} of {path}: {err}") from None
-            for req_key in ("timestamp", "input_length", "output_length"):
-                if req_key not in obj:
-                    raise ValueError(f"Missing {req_key!r} at line {line_no} of {path}")
-            ts_s = float(obj["timestamp"]) / 1000.0
-            if t0 is None:
-                t0 = ts_s
-            rel_s = ts_s - t0
-            if start_s is not None and rel_s < start_s - 1e-12:
-                continue
-            if duration_s is not None:
-                win_start = start_s or 0.0
-                if rel_s >= win_start + duration_s - 1e-12:
-                    break
             prompt = max(1, int(obj["input_length"]))
             output = max(1, int(obj["output_length"]))
             hashes = tuple(int(h) for h in (obj.get("hash_ids") or ()))
-            raw.append((rel_s, prompt, output, hashes))
-            if max_requests is not None and len(raw) >= max_requests:
-                break
+            yield ts_s, prompt, output, hashes
 
+    if max_requests is None:
+        raw = sorted(selected_rows(), key=lambda row: row[0])
+    else:
+        raw = heapq.nsmallest(max_requests, selected_rows(), key=lambda row: row[0])
     if not raw:
         raise ValueError(f"No Mooncake requests selected from {path}")
-    if any(raw[i][0] < raw[i - 1][0] for i in range(1, len(raw))):
-        raw.sort(key=lambda item: item[0])
-    base_s = raw[0][0] if shift_start else 0.0
+    t0 = raw[0][0] if t0 is None else t0
+    base_s = raw[0][0] - t0 if shift_start else 0.0
     keys, session_keys = _mooncake_prefix_keys([item[3] for item in raw], prefix_mode, min_prefix_count)
 
     group_prompts = defaultdict(list)
@@ -738,7 +748,7 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
             session_key_to_id[skey] = len(session_key_to_id)
 
     records = []
-    for i, (rel_s, prompt, output, hashes) in enumerate(raw):
+    for i, (ts_s, prompt, output, hashes) in enumerate(raw):
         key = keys[i]
         pid = key_to_id[key] if key is not None else None
         ptok = key_to_ptok[key] if key is not None else None
@@ -747,7 +757,7 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
         max_blocks = prompt // block_tokens
         trimmed_hashes = hashes[:max_blocks] if (prefix_mode != "none" and hashes and max_blocks > 0) else ()
         records.append(RequestRecord(
-            arrival_s=max(0.0, rel_s - base_s),
+            arrival_s=max(0.0, (ts_s - t0) - base_s),
             prompt_tokens=prompt,
             output_tokens=output,
             prefix_id=pid,

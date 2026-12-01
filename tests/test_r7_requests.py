@@ -130,6 +130,24 @@ def test_import_mooncake_jsonl_prefix_modes_and_windowing(tmp_path):
     assert sliced[0].arrival_s == pytest.approx(0.0)
 
 
+@pytest.mark.parametrize(("options", "arrivals", "prompts"), [
+    ({"shift_start": False}, [0.0, 0.1, 0.1, 0.2, 0.4], [101, 102, 103, 104, 105]),
+    ({"max_requests": 2}, [0.0, 0.1], [101, 102]),
+    ({"duration_s": 0.2}, [0.0, 0.1, 0.1], [101, 102, 103]),
+    ({"start_s": 0.1, "duration_s": 0.1, "max_requests": 1, "shift_start": False}, [0.1], [102]),
+])
+def test_mooncake_selection_is_chronological_for_unsorted_input(tmp_path, options, arrivals, prompts):
+    path = tmp_path / "unsorted.jsonl"
+    rows = [(1400, 105), (1100, 102), (1000, 101), (1100, 103), (1200, 104)]
+    path.write_text("\n".join(json.dumps({
+        "timestamp": timestamp, "input_length": prompt, "output_length": 8,
+    }) for timestamp, prompt in rows), encoding="utf-8")
+
+    records = import_mooncake_jsonl(path, **options)
+    assert [r.arrival_s for r in records] == pytest.approx(arrivals)
+    assert [r.prompt_tokens for r in records] == prompts
+
+
 def test_workload_from_requests_looping_and_prefix_sharing(tmp_path):
     """workload_from_requests produces a looping script workload and reduces prefill writes via prefix sharing."""
     jsonl = _write_mooncake_fixture(tmp_path / "mooncake.jsonl")
