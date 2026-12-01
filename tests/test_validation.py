@@ -26,6 +26,17 @@ from hbf.backends.mqsim.run import check_gc_budget, simulate
 from hbf.util import dump
 
 
+def test_mqsim_rejects_unsliced_multi_stack_addresses(binary, tmp_path):
+    cfg = load("4x1", stacks=2, stack_interleave="page", blocks_per_plane=32)
+    # Adjacent global pages belong to different stacks, at the same device-local LBA.
+    assert cfg.lba(0) == cfg.lba(1)
+    batches = [Batch(step, 0, 0, step * cfg.interval_ns, (Request(step),)) for step in range(2)]
+    directory = tmp_path / "invalid"
+    with pytest.raises(ValueError, match="MQSim supports one stack.*trace_for_stack"):
+        simulate(cfg, batches, directory, binary)
+    assert not directory.exists()
+
+
 def cases(cfg, page_sets):
     return [Batch(i, 0, 0, i * cfg.interval_ns, tuple(Request(pa) for pa in pages))
             for i, pages in enumerate(page_sets)]

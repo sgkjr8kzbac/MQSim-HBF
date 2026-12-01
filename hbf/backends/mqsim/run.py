@@ -83,6 +83,9 @@ def check_gc_budget(cfg, batches):
 def simulate(cfg, batches, directory, binary, *, physical=False, suspension=False, onfi=False,
              overlap=False, timeout=1200, allow_unwritten=False, hbf_write=False,
              hbfw1=None, hbfw2=None, hbfw3=None, hbfw4=None, write_order=None):
+    if cfg.stacks != 1:
+        raise ValueError("MQSim supports one stack per run. Slice the address trace with trace_for_stack "
+                         "and pass a single-stack configuration.")
     directory.mkdir(parents=True, exist_ok=True)
     if (directory / "trace.txt").exists():
         raise ValueError(f"Run directory already contains a trace: {directory}")
