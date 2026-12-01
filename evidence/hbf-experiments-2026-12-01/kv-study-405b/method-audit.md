@@ -1,0 +1,17 @@
+# 405B 性能实验独立复核
+
+2026-12-01，检查单步设备回放、TP8 汇总、100 ms 上界与等工作量统计。复核使用代码、已完成输出和轻量表查询。
+
+## 需要修正的计量问题
+
+**NCCL 横轴是元素数。** `performance.py` 初版把 BF16/half 的传输字节乘数 `×2` 一起传给 AIC。上游固定提交 `6cd6f9686ab7` 的 `collector/network/collect_nccl.py` 把 nccl-tests 的字节 `size` 除以 `bytes_per_element` 存为 `message_size`，将微秒转毫秒。原表提取和 `query_comm_ms()` 对 `message_size` 原样传递。应输入 `B×16,384` 个元素作 all-reduce，`B×128,256` 个元素作 all-gather。all-gather 的测试大小覆盖完整收集数组，其单 rank 发送量再除 8。可从原始 HBFSim 事件时长原样重计，更新总 TPOT、吞吐、上界和图表。 [原始采集脚本](https://github.com/ai-dynamo/aiconfigurator/blob/6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39/collector/network/collect_nccl.py#L96-L108) [NCCL 测试实现](https://github.com/NVIDIA/nccl-tests/blob/master/src/all_gather.cu#L12-L23) [本地表提取](../../../scripts/aic_fetch.sh#L309) [查表入口](../../../hbf/ext/system/aic.py#L756)
+
+按元素数重查的通信项在 B8 从 7.666964 变为 6.985831 ms，在 B16 基本相同（7.666562 到 7.666964 ms），在 B35 从 8.690325 变为 7.719267 ms，在 B63 从 13.721525 变为 8.093737 ms。BF16 八组理论上界不变。64K、1024 GB/s 的 FP8 上界由 37 到 38，INT4 由 63 到 69，128K 两组压缩上界不变。上界数字需要原始回放进一步确认是否实际过线。
+
+## 核查通过及表述边界
+
+- **模型和 TP8。** 每 rank 126 层、hidden 16,384、16 Q head、1 KV head、128 head dim、6,656 FFN、16,032 本地 vocab。权重 101,462,310,912 B/rank，8 rank 总 811,698,487,296 B，忽略少量归一化参数。BF16 KV 每 token 64,512 B/rank、516,096 B/模型，64K/128K 为 3.9375/7.875 GiB/请求/rank。126 层的两次 all-reduce 对应 attention output/down-proj，额外一次用于词表分片 embedding，最后一次 logits all-gather。代表 rank 的 4 stack 做 HBFSim 事件回放，延迟加入八秩 NCCL 单独查表，整节点同步生成 `B` 个输出。节点 tokens/s 为 `B / TPOT_s`，每 GPU 归一化再除八。模型配置中 `vocab_size=128256` 来自 AIC 保存的模型配置，Meta Table 3 报 128,000 个 tokenizer vocabulary，应同时注明两个来源。 [Meta §3.2](https://arxiv.org/html/2407.21783#S3.SS2) [AIC 模型配置](https://github.com/ai-dynamo/aiconfigurator/blob/6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39/aic-core/src/aiconfigurator_core/model_configs/meta-llama--Meta-Llama-3.1-405B_config.json)
+- **四档带宽的等工作量检查。** 128K、B8、BF16 四个档均回放 126 层、23,519,232 页，其中 16,515,072 KV 页、7,004,160 权重页。四套 `hbfsim.cfg` 只有渠道带宽字段不同。NAND 介质平均每栈 315.81/397.56/536.41/649.91 GB/s，分母为设备事件时间和有效并行栈数，对应固定 Grade 2 UCIe 的 1,536 GB/s 峰值与场景模拟出的介质吞吐应分别标注。约 95% 空间是未分配的可用地址空间比例，分母扣过 7% 保留区。只用同一 B/context 点说明时延影响，最大合规 B 的表反映不同工作量下的吞吐和可用容量。 [128K B8 现场数据](performance/128k-1024-b8-bf16/experiment.json)
+- **100 ms 判定。** 每次空闲屏障后排一批至多 8,192 页，按首个 media sense 加总流量除以 `4×NAND cap` 得设备保守下界。就同一个串行 GPU/HBM/NCCL 模型相加可排除上界以外的整数 batch。脚本枚举到独立的单调 NAND 项本身大于 100 ms，未假设 GPU 查表项严格单调。已完成点逐一满足设备下界且使用未四舍五入的 `<= 100 ms`。若仍有更大可行点未完成，只能写“已测最大”，以 `verified_upper` 和 `higher_unverified` 核对。结果对应一解码步、4 栈固定屏障的串行模型，随设备预取、队列、不同 rank 尾部、prefill 和在线调度改变。原始 `result.tpot_hbf_est_ns` 是尚未加通信的组件结果，报告用顶层 `tpot_ms`。 [设备下界脚本](performance/lower_bounds.py#L36) [边界汇总](performance/summarize.py#L89)
+- **压缩和少读的等效带宽。** FP8 的两张量 256 B/token/rank，一致的 50% 物理数据页节省。融合 INT4 每 token/rank 为 136 B（含 K/V scale/zero），每 4 KiB 页可放 30 个 token，64K/128K 的物理页比 BF16 少约 73.33%。比较等量有效 token 时，KV 物理 GB/s 用压缩组物理页作分子，BF16 等效 KV GB/s 用同一 batch/context 的 BF16 KV 页作分子，二者均除 4 栈和压缩组 KV 事件时间，权重排除。`sink_recent` 行仍保留过往 KV，等效带宽应留空，单独报告少读量和 TPOT。 [格式定义](../../../hbf/frontend/kv/formats.py#L61) [指标计算](performance/summarize.py#L38)
+- **实测表的覆盖。** 查实测 AIC 表的包括 HBM 常驻线性层、LM head、NCCL，还对四 HBM 栈调整表的带宽。HBF 读时由 HBFSim 事件钟提供。HBF 线性层 GPU 计算、staged HBM attention 和压缩反量化使用分析模型，INT4/FP8 耗时需要按额外 GPU kernel 敏感性解释。单步没有质量检验，也未统计请求 TTFT、动态 batch 及 p99。不要把合规点 `B/step` 的节点吞吐写成测得的在线 goodput。 [HBF attention 计算](../../../hbf/ext/system/evaluate.py#L837) [HBM 和 HBF 线性层计时](../../../hbf/ext/system/evaluate.py#L798)

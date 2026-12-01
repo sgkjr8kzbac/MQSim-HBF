@@ -1,0 +1,7 @@
+format,policy,measured_layers,local_kv_heads,batch,appended_tokens_per_request,tensor_streams_per_gpu,bytes_per_token_per_stream,tokens_per_page,unused_bytes_in_full_page,logical_new_kv_bytes,hbf_program_pages,hbf_program_bytes,hbf_program_bytes_per_new_kv_byte,full_logical_page_versions_programmed,peak_incomplete_hbm_payload_bytes,block_erases
+bf16,fresh_snapshot_per_token,126,1,8,96,2016,256,16,0,49545216,193536,792723456,16.0,16,0,0
+bf16,hbm_page_staging,126,1,8,96,2016,256,16,0,49545216,12096,49545216,1.0,1,7741440,0
+fp8,fresh_snapshot_per_token,126,1,8,96,2016,128,32,0,24772608,193536,792723456,32.0,32,0,0
+fp8,hbm_page_staging,126,1,8,96,2016,128,32,0,24772608,6048,24772608,1.0,1,7999488,0
+int4:fused=1,fresh_snapshot_per_token,126,1,8,96,1008,136,30,16,13160448,96768,396361728,30.11764705882353,30,0,0
+int4:fused=1,hbm_page_staging,126,1,8,96,1008,136,30,16,13160448,4032,16515072,1.2549019607843137,1,3975552,0

@@ -1,0 +1,133 @@
+{
+  "shape": {
+    "layers": 80,
+    "kv_heads": 32,
+    "head_dim": 128,
+    "context": 131072
+  },
+  "layout": "striped_contiguous",
+  "system": {
+    "kv_bytes_per_request": 42949672960,
+    "hbm_tier_bytes_per_request": 0,
+    "model": "llama-3.1-70b",
+    "gpu": "b200",
+    "batch": 4,
+    "stacks": 4,
+    "analysis_batch": 4,
+    "selection": "static",
+    "kv_format": "bf16",
+    "overlap": "serial",
+    "kv_consume": "staged",
+    "weights": "split",
+    "weights_in_trace": true,
+    "weight_hbf_layers": 36,
+    "timing": "aic",
+    "attach": "replace",
+    "hbm_stacks": 4,
+    "strict_hbm_fit": true,
+    "all_stacks": true,
+    "hbf_timing": "hbfsim"
+  },
+  "format": {
+    "name": "bf16",
+    "params": {},
+    "attn_dims": 256
+  },
+  "batch": null,
+  "tensors": [
+    {
+      "name": "K",
+      "bits": 16,
+      "dims": 128,
+      "window": null,
+      "tier": "hbf",
+      "role": "data",
+      "dequant_ops": 0
+    },
+    {
+      "name": "V",
+      "bits": 16,
+      "dims": 128,
+      "window": null,
+      "tier": "hbf",
+      "role": "data",
+      "dequant_ops": 0
+    }
+  ],
+  "generator": {
+    "mode": "dense",
+    "steps": 1,
+    "seed": 1,
+    "fraction": 0.1,
+    "count": 4,
+    "unit": 0,
+    "hot_fraction": 0.5,
+    "hot_units": 1,
+    "select_tokens": 16
+  },
+  "input_csv": null,
+  "prefill": false,
+  "placement": "static",
+  "protocol": null,
+  "argv": [
+    "/home/ubuntu2404/HBF-Stage0/hbf-stage0/hbf/__main__.py",
+    "run",
+    "/home/ubuntu2404/HBF-Stage0/work/hbfsim-event-timing.jRAZJE/70b.toml",
+    "--set",
+    "device.topology=16x4",
+    "--set",
+    "backend.hbfsim_speed_grade=3",
+    "--output",
+    "/home/ubuntu2404/HBF-Stage0/work/hbfsim-event-timing.jRAZJE/70b-grade3"
+  ],
+  "weights": {
+    "mode": "split",
+    "model": "llama-3.1-70b",
+    "base_local": 10747904,
+    "total_pages": 15040512,
+    "per_stack_pages": 3760128,
+    "total_hbf_bytes": 61605937152.0,
+    "decode_hbf_bytes": 61605937152.0,
+    "hbf_frac": 0.43659711075441415,
+    "hbm_frac": 0.5634028892455859,
+    "include_lm_head": true,
+    "resident": [
+      [
+        42991616,
+        58032128
+      ]
+    ]
+  },
+  "backend": "hbfsim",
+  "hbfsim_commit": "8ab183cc511770649c084eb58b048aabfc60afbc",
+  "version": {
+    "hbfsim_commit": "8ab183cc511770649c084eb58b048aabfc60afbc",
+    "repository_commit": "ec77f2565fab0f1d20c1774fd33a2317557b0ed6",
+    "working_tree_modified": true,
+    "patches_enabled": [
+      "0001-die-blocking.patch",
+      "0002-relax-geometry-limits.patch"
+    ],
+    "patch_sha256": {
+      "0001-die-blocking.patch": "b40365d172d2da19ad1f0b524f4edaa7034a1202c7d829a0a1d258a58023ad31",
+      "0002-relax-geometry-limits.patch": "72fe582ff6fcc6ae391394a096141c095e2d912d6059b054f15eab88d4c1eef7"
+    }
+  },
+  "binary_sha256": "f9344c42f613ff04c5452c89c0466e4727eec349e36db0cf8e464e5aed642ade",
+  "geometry": {
+    "stacks": 4,
+    "channels_per_stack": 16,
+    "dies_per_channel": 4,
+    "planes_per_die": 16,
+    "blocks_per_plane": 512,
+    "pages_per_block": 256,
+    "page_bytes": 4096,
+    "speed_grade": 3
+  },
+  "die_blocking": true,
+  "fine_v1": false,
+  "cls_counts": {
+    "kv": 41943040,
+    "weight": 15040512
+  }
+}

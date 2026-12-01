@@ -1,0 +1,148 @@
+{
+  "case": "pilot-1024-b4",
+  "mode": "dense",
+  "requested_recent_fraction": 1.0,
+  "context": 32768,
+  "subbatch_pages": 8192,
+  "device": {
+    "channels": 16,
+    "chips": 1,
+    "dies": 1,
+    "planes": 64,
+    "page_bytes": 4096,
+    "sector_bytes": 512,
+    "pages_per_block": 256,
+    "blocks_per_plane": 512,
+    "read_ns": 4096,
+    "program_ns": 100000,
+    "erase_ns": 1000000,
+    "op_ratio": 0.07,
+    "gc_threshold": 0.05,
+    "aggregate_gb_s": 1024,
+    "transfer_rate": 1000,
+    "pcie_lane_gb_s": 256,
+    "pcie_lanes": 16,
+    "queue_depth": 65535,
+    "queue_fetch": 65535,
+    "batch_pages": 8192,
+    "interval_ns": 100000000,
+    "cmd_ns": 290,
+    "rb_ns": 20,
+    "host_ns": 1,
+    "suspend": "NONE",
+    "suspend_ns": 100000,
+    "suspend_threshold_ns": 100000,
+    "scheduler": "PRIORITY_OUT_OF_ORDER",
+    "onfi": null,
+    "plane_rule": "independent",
+    "dbsy_ns": null,
+    "coalesce_ns": 1,
+    "read_plane_ns": 0,
+    "cache_read": true,
+    "address_map": "ocp",
+    "stacks": 4,
+    "stack_interleave": "page"
+  },
+  "hbf_usable_pages": 499289600,
+  "hbf_resident_pages": 25608176,
+  "hbf_high_page": 26574848,
+  "weights": {
+    "mode": "split",
+    "model": "llama-3.1-70b",
+    "base_local": 2883584,
+    "total_pages": 15040512,
+    "per_stack_pages": 3760128,
+    "total_hbf_bytes": 61605937152.0,
+    "decode_hbf_bytes": 61605937152.0,
+    "hbf_frac": 0.43659711075441415,
+    "hbm_frac": 0.5634028892455859,
+    "include_lm_head": true,
+    "resident": [
+      [
+        11534336,
+        26574848
+      ]
+    ]
+  },
+  "system": {
+    "kv_bytes_per_request": 10737418240,
+    "hbm_tier_bytes_per_request": 0,
+    "model": "llama-3.1-70b",
+    "gpu": "b200",
+    "batch": 4,
+    "analysis_batch": 4,
+    "stacks": 4,
+    "all_stacks": true,
+    "weights_in_trace": true,
+    "hbf_timing": "hbfsim",
+    "kv_format": "bf16",
+    "selection": "static",
+    "context": 32768
+  },
+  "predictions": [
+    {
+      "batch": 1,
+      "pilot_tpot_ms": 55.981463533907196
+    },
+    {
+      "batch": 2,
+      "pilot_tpot_ms": 63.73444083039392
+    },
+    {
+      "batch": 3,
+      "pilot_tpot_ms": 71.37298443861995
+    },
+    {
+      "batch": 4,
+      "pilot_tpot_ms": 78.96435802003154
+    },
+    {
+      "batch": 5,
+      "pilot_tpot_ms": 86.01659541308317
+    },
+    {
+      "batch": 6,
+      "pilot_tpot_ms": 93.60747411994986
+    },
+    {
+      "batch": 7,
+      "pilot_tpot_ms": 101.19670213185266
+    },
+    {
+      "batch": 8,
+      "pilot_tpot_ms": 108.746571652052
+    },
+    {
+      "batch": 9,
+      "pilot_tpot_ms": 116.59430055505527
+    },
+    {
+      "batch": 10,
+      "pilot_tpot_ms": 123.91123560777764
+    },
+    {
+      "batch": 11,
+      "pilot_tpot_ms": 131.67613670509945
+    },
+    {
+      "batch": 12,
+      "pilot_tpot_ms": 139.25769912308434
+    },
+    {
+      "batch": 13,
+      "pilot_tpot_ms": 146.75107814133102
+    },
+    {
+      "batch": 14,
+      "pilot_tpot_ms": 154.41067821316946
+    },
+    {
+      "batch": 15,
+      "pilot_tpot_ms": 162.01371971692598
+    },
+    {
+      "batch": 16,
+      "pilot_tpot_ms": 169.4311249831483
+    }
+  ]
+}

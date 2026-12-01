@@ -1,0 +1,2 @@
+START format=bf16 rate=1 requests=12031 tokens=4122048 simulated_s=3777.0
+DONE bf16 1x wall_s=12.0 nand_TB=10.035 pe_day=112.406 max_pe_day=114.377 WA=1.04517

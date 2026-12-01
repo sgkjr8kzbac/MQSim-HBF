@@ -1,0 +1,8 @@
+{'max_global_batch_pages': 8192, 'layer': 0, 'pages': 942080, 'subbatches': 115, 'read_ms': 1.48264704000234, 'gb_s_per_stack': 650.6537928261587}
+{'max_global_batch_pages': 8192, 'layer': 36, 'pages': 524288, 'subbatches': 64, 'read_ms': 0.8251253092186898, 'gb_s_per_stack': 650.6537928261617}
+{'max_global_batch_pages': 16384, 'layer': 0, 'pages': 942080, 'subbatches': 58, 'read_ms': 1.2149698114794525, 'gb_s_per_stack': 794.0032014666356}
+{'max_global_batch_pages': 16384, 'layer': 36, 'pages': 524288, 'subbatches': 32, 'read_ms': 0.6749626546093151, 'gb_s_per_stack': 795.408321236312}
+{'max_global_batch_pages': 32768, 'layer': 0, 'pages': 942080, 'subbatches': 29, 'read_ms': 1.0787809057397302, 'gb_s_per_stack': 894.2408183786893}
+{'max_global_batch_pages': 32768, 'layer': 36, 'pages': 524288, 'subbatches': 16, 'read_ms': 0.5998813273046576, 'gb_s_per_stack': 894.9618658947574}
+{'max_global_batch_pages': 65536, 'layer': 0, 'pages': 942080, 'subbatches': 15, 'read_ms': 1.0130367443481376, 'gb_s_per_stack': 952.2753497167099}
+{'max_global_batch_pages': 65536, 'layer': 36, 'pages': 524288, 'subbatches': 8, 'read_ms': 0.5623406636523288, 'gb_s_per_stack': 954.7076117759187}

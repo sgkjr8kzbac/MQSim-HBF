@@ -1,0 +1,40 @@
+{
+  "tool": "analysis",
+  "base": {
+    "device.topology": "ocp",
+    "kv.model": "llama-3.1-70b",
+    "kv.format": "bf16",
+    "kv.layout": "striped_contiguous",
+    "trace.mode": "dense",
+    "trace.steps": 1,
+    "placement.stacks": 4,
+    "ext.system.gpu": "b200",
+    "ext.system.attach": "cascade",
+    "ext.system.hbm_stacks": 8,
+    "ext.system.weights": "hbm",
+    "ext.system.timing": "roofline",
+    "ext.system.shared_link_gb_s": 4096,
+    "ext.system.strict_hbm_fit": true
+  },
+  "vary": {
+    "kv.context": [
+      8192,
+      32768,
+      131072
+    ],
+    "placement.batch": [
+      4,
+      8,
+      16
+    ],
+    "device.aggregate_gb_s": [
+      256,
+      512,
+      1024
+    ]
+  },
+  "zip": [],
+  "seeds": [
+    11
+  ]
+}

@@ -1,0 +1,11 @@
+sample-1024-b8-fence HBF 37.0569 ms  TPOT 89.5323 ms  649.91 GB/s/stack wall 8.4s
+sample-1024-b8-refill4096 HBF 26.0019 ms  TPOT 78.4773 ms  926.23 GB/s/stack wall 10.9s
+sample-1024-b8-refill2048 HBF 24.3412 ms  TPOT 76.8166 ms  989.42 GB/s/stack wall 11.8s
+sample-1024-b8-refill512 HBF 24.3412 ms  TPOT 76.8166 ms  989.42 GB/s/stack wall 12.6s
+sample-1024-b8-refill256 HBF 24.3412 ms  TPOT 76.8166 ms  989.42 GB/s/stack wall 13.3s
+sample-1024-b12-refill1024 HBF 32.5992 ms  TPOT 97.0359 ms  998.16 GB/s/stack wall 15.5s
+sample-1024-b13-refill1024 HBF 34.6641 ms  TPOT 101.6730 ms  999.69 GB/s/stack wall 18.4s
+sample-1024-b14-refill1024 HBF 36.7283 ms  TPOT 106.3659 ms  1001.06 GB/s/stack wall 20.2s
+sample-512-b8-fence HBF 60.5789 ms  TPOT 113.0543 ms  397.56 GB/s/stack wall 10.6s
+sample-384-b8-fence HBF 76.2602 ms  TPOT 128.7356 ms  315.81 GB/s/stack wall 9.9s
+sample-768-b8-fence HBF 44.8976 ms  TPOT 97.3730 ms  536.41 GB/s/stack wall 10.5s

@@ -1,0 +1,35 @@
+[device]
+topology = "16x4"
+planes = 16
+aggregate_gb_s = 1024
+batch_pages = 8192
+
+[trace]
+mode = "dense"
+steps = 1
+
+[kv]
+model = "llama-3.1-70b"
+context = 131072
+layout = "striped_contiguous"
+format = "bf16"
+
+[placement]
+batch = 4
+stacks = 4
+
+[backend]
+name = "hbfsim"
+hbfsim_event_timing = true
+hbfsim_speed_grade = 2
+
+[ext.system]
+gpu = "b200"
+attach = "replace"
+hbm_stacks = 4
+weights = "split"
+weight_hbf_layers = 36
+timing = "aic"
+overlap = "serial"
+kv_consume = "staged"
+strict_hbm_fit = true

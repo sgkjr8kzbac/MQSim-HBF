@@ -1,0 +1,12 @@
+{
+  "batch": 8,
+  "sampled_layers": 7,
+  "full_layers": 126,
+  "full_step_program_pages": 2016,
+  "average_pages_per_step": 126.0,
+  "pure_tpot_ms": 76.81663124675708,
+  "modeled_step_extra_ms": 12.487713786811932,
+  "modeled_flush_step_tpot_ms": 89.30434503356902,
+  "sample_extra_min_us": 99.10883957780717,
+  "sample_extra_max_us": 99.10883957826431
+}

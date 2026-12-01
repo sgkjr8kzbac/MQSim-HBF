@@ -1,0 +1,2 @@
+group,step,planes,layers,pages,rounds,batch_rounds,min_rounds,channel_rounds,sensed_pages,useful_bytes,burst_bytes,est_ns,est_batches_ns,bound_ns,t_balanced_ns,t_imbalance_ns,t_protocol_ns,t_channel_ns,t_overhead_ns,attended_tokens,attended_elements,hbf_elements,hbm_bytes,dequant_ops,utilization,balance_loss,sense_amplification,max_block_reads
+1,0,4096,32,122880,58,59,58,58,122880,503316480,503316480,652760,656529,237568,237568,0,0,0,415192,131072,33554432,33554432,0,0.0,0.5172413793103449,1.0,1.0,26

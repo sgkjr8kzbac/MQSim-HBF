@@ -1,0 +1,2 @@
+step,read_pages,write_pages,hbfsim_ns,media_page_reads,read_buffer_hits,read_buffer_misses,page_programs,block_erases
+0,19390464,0,49954193.93393865,19390464,0,19390464,0,0

@@ -1,0 +1,20 @@
+{
+  "rate": 512,
+  "case": "prefill-paced",
+  "programs": 128,
+  "write_bytes": 524288,
+  "dies": 64,
+  "read_layer_us": 483.1965220233993,
+  "read_page_p99_us": 114.60083546892592,
+  "read_page_max_us": 121.74121512739929,
+  "writes_finished_us": 287.7010088695064,
+  "all_work_finished_us": 483.1965220233993,
+  "read_groups": 122,
+  "read_groups_with_writes_inflight": 43,
+  "peak_outstanding": 8192,
+  "page_reads": 131072,
+  "page_programs": 128,
+  "block_erases": 0,
+  "read_slowdown_pct": 81.07723971357399,
+  "effective_read_gb_s_per_stack": 277.7704761573188
+}

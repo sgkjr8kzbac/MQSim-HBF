@@ -1,0 +1,2 @@
+step,tpot_hbf_est_ns,tpot_hbf_bound_ns,tpot_hbm_ns,tokens_per_s_hbf,tokens_per_s_hbf_bound,tokens_per_s_hbm,hbf_over_hbm,hbf_over_hbm_bound,gpu_ns,hbf_read_est_ns,hbf_read_bound_ns,hbf_wait_share,hbf_wait_share_bound,hbm_fits,hbm_fits_hbf
+0,101188833.73660177,81944497.31376496,66483796.59567297,69.17759343112162,85.42367369949253,105.28881258949625,1.5220074502061083,1.2325484029156395,48553905.313764974,52634928.422836795,33390592.0,0.523284500524542,0.4104996262101575,False,True

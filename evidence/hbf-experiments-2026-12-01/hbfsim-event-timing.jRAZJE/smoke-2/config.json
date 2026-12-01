@@ -1,0 +1,90 @@
+{
+  "device": {
+    "topology": "16x4",
+    "channels": 16,
+    "chips": 4,
+    "dies": 1,
+    "planes": 16,
+    "address_map": "cwdp",
+    "plane_rule": null,
+    "read_plane_ns": null,
+    "coalesce_ns": null,
+    "cache_read": false,
+    "aggregate_gb_s": 1024,
+    "read_ns": 4096,
+    "program_ns": 100000,
+    "erase_ns": 1000000,
+    "pages_per_block": 256,
+    "blocks_per_plane": 512,
+    "batch_pages": 8192
+  },
+  "trace": {
+    "mode": "dense",
+    "access_csv": null,
+    "physical": false,
+    "prefill": false,
+    "plane_groups": [
+      1
+    ],
+    "protocol": null,
+    "generation": {
+      "steps": 1,
+      "seed": 1,
+      "fraction": 0.1,
+      "count": 4,
+      "unit": 0,
+      "hot_fraction": 0.5,
+      "hot_units": 1,
+      "select_tokens": 16
+    }
+  },
+  "kv": {
+    "model": "llama-3.1-8b",
+    "layers": 32,
+    "heads": 8,
+    "head_dim": 128,
+    "context": 128,
+    "layout": "striped_contiguous",
+    "format": "bf16"
+  },
+  "placement": {
+    "batch": 4,
+    "stacks": 4,
+    "alloc": "layer_major",
+    "partition": "none",
+    "align": "stagger",
+    "flush_order": "rotate",
+    "check_writes": false
+  },
+  "backend": {
+    "name": "hbfsim",
+    "hbfsim_die_blocking": true,
+    "hbfsim_event_timing": true,
+    "hbfsim_speed_grade": 2
+  },
+  "ext": {
+    "system": {
+      "gpu": "b200",
+      "overlap": "serial",
+      "kv_consume": "staged",
+      "selection": "static",
+      "weights": "split",
+      "weight_hbf_layers": 1,
+      "timing": "aic",
+      "attach": "replace",
+      "hbm_stacks": 4,
+      "strict_hbm_fit": true
+    },
+    "kv_terms": {
+      "kv_spec": null,
+      "select_static": false,
+      "reuse": 0.0,
+      "query_groups": 1,
+      "full_tensors": null,
+      "frontiers": "single",
+      "prefix_tokens": 0,
+      "prefix_groups": 1,
+      "prefix_reads": "coalesced"
+    }
+  }
+}

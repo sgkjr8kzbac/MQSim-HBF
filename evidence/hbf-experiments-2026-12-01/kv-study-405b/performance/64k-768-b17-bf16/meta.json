@@ -1,0 +1,34 @@
+{
+  "backend": "hbfsim",
+  "hbfsim_commit": "8ab183cc511770649c084eb58b048aabfc60afbc",
+  "version": {
+    "hbfsim_commit": "8ab183cc511770649c084eb58b048aabfc60afbc",
+    "repository_commit": "ec77f2565fab0f1d20c1774fd33a2317557b0ed6",
+    "working_tree_modified": true,
+    "patches_enabled": [
+      "0001-die-blocking.patch",
+      "0002-relax-geometry-limits.patch"
+    ],
+    "patch_sha256": {
+      "0001-die-blocking.patch": "b40365d172d2da19ad1f0b524f4edaa7034a1202c7d829a0a1d258a58023ad31",
+      "0002-relax-geometry-limits.patch": "72fe582ff6fcc6ae391394a096141c095e2d912d6059b054f15eab88d4c1eef7"
+    }
+  },
+  "binary_sha256": "f9344c42f613ff04c5452c89c0466e4727eec349e36db0cf8e464e5aed642ade",
+  "geometry": {
+    "stacks": 4,
+    "channels_per_stack": 16,
+    "dies_per_channel": 1,
+    "planes_per_die": 64,
+    "blocks_per_plane": 512,
+    "pages_per_block": 256,
+    "page_bytes": 4096,
+    "speed_grade": 2
+  },
+  "die_blocking": true,
+  "fine_v1": false,
+  "cls_counts": {
+    "kv": 17547264,
+    "weight": 7004160
+  }
+}

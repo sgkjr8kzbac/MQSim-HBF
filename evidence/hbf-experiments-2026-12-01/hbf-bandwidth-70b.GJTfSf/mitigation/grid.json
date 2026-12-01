@@ -1,0 +1,46 @@
+{
+  "tool": "analysis",
+  "base": {
+    "device.topology": "ocp",
+    "device.aggregate_gb_s": 512,
+    "kv.model": "llama-3.1-70b",
+    "kv.context": 131072,
+    "kv.layout": "striped_contiguous",
+    "trace.steps": 1,
+    "placement.stacks": 4,
+    "placement.batch": 4,
+    "ext.system.gpu": "b200",
+    "ext.system.attach": "cascade",
+    "ext.system.hbm_stacks": 8,
+    "ext.system.weights": "hbm",
+    "ext.system.timing": "roofline",
+    "ext.system.shared_link_gb_s": 4096,
+    "ext.system.strict_hbm_fit": true
+  },
+  "vary": {},
+  "zip": [
+    {
+      "trace.mode": "dense",
+      "kv.format": "bf16"
+    },
+    {
+      "trace.mode": "dense",
+      "kv.format": "int4"
+    },
+    {
+      "trace.mode": "uniform_tokens",
+      "kv.format": "bf16",
+      "trace.fraction": 0.1,
+      "trace.select_tokens": 128
+    },
+    {
+      "trace.mode": "uniform_tokens",
+      "kv.format": "int4",
+      "trace.fraction": 0.1,
+      "trace.select_tokens": 128
+    }
+  ],
+  "seeds": [
+    11
+  ]
+}

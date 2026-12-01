@@ -1,0 +1,39 @@
+{
+  "tool": "analysis",
+  "base": {
+    "device.topology": "ocp",
+    "kv.model": "llama-3.1-8b",
+    "kv.format": "bf16",
+    "kv.layout": "striped_contiguous",
+    "trace.mode": "dense",
+    "trace.steps": 1,
+    "placement.stacks": 4,
+    "ext.system.gpu": "b200",
+    "ext.system.attach": "replace",
+    "ext.system.hbm_stacks": 4,
+    "ext.system.weights": "hbm",
+    "ext.system.timing": "roofline"
+  },
+  "vary": {
+    "kv.context": [
+      8192,
+      32768,
+      131072
+    ],
+    "placement.batch": [
+      4,
+      8,
+      16,
+      32
+    ],
+    "device.aggregate_gb_s": [
+      256,
+      512,
+      1024
+    ]
+  },
+  "zip": [],
+  "seeds": [
+    11
+  ]
+}

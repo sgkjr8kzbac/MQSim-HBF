@@ -1,0 +1,26 @@
+max 64K 384 GB/s bf16 B=9 TPOT=97.399ms B+1=101.993ms
+max 64K 512 GB/s bf16 B=12 TPOT=98.826ms B+1=102.655ms
+max 64K 768 GB/s bf16 B=16 TPOT=98.818ms B+1=103.205ms
+max 128K 384 GB/s bf16 B=4 TPOT=91.444ms B+1=100.883ms
+max 64K 1024 GB/s bf16 B=18 TPOT=97.957ms B+1=100.901ms
+max 128K 512 GB/s bf16 B=6 TPOT=97.145ms B+1=104.968ms
+Traceback (most recent call last):
+  File "/home/ubuntu2404/HBF-Stage0/work/kv-study-405b/performance/boundary.py", line 70, in <module>
+    args = parser.parse_args()
+    ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu2404/HBF-Stage0/work/kv-study-405b/performance/boundary.py", line 62, in run
+    future.result()
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 449, in result
+    return self.__get_result()
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.12/concurrent/futures/_base.py", line 401, in __get_result
+    raise self._exception
+  File "/usr/lib/python3.12/concurrent/futures/thread.py", line 58, in run
+    result = self.fn(*self.args, **self.kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu2404/HBF-Stage0/work/kv-study-405b/performance/boundary.py", line 40, in scan
+    next_tpot = measure(batch + 1)
+                ^^^^^^^^^^^^^^^^^^
+  File "/home/ubuntu2404/HBF-Stage0/work/kv-study-405b/performance/boundary.py", line 29, in measure
+    raise RuntimeError(f"Incomplete existing output {case}")
+RuntimeError: Incomplete existing output /home/ubuntu2404/HBF-Stage0/work/kv-study-405b/performance/128k-768-b9-bf16

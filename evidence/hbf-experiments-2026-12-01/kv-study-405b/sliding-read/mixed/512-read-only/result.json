@@ -1,0 +1,20 @@
+{
+  "rate": 512,
+  "case": "read-only",
+  "programs": 0,
+  "write_bytes": 0,
+  "dies": 0,
+  "read_layer_us": 266.8455311046901,
+  "read_page_p99_us": 18.507136944106517,
+  "read_page_max_us": 21.08553110469046,
+  "writes_finished_us": "",
+  "all_work_finished_us": 266.8455311046901,
+  "read_groups": 121,
+  "read_groups_with_writes_inflight": 0,
+  "peak_outstanding": 8192,
+  "page_reads": 131072,
+  "page_programs": 0,
+  "block_erases": 0,
+  "read_slowdown_pct": 0.0,
+  "effective_read_gb_s_per_stack": 502.97911096492396
+}

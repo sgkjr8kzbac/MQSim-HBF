@@ -1,0 +1,25 @@
+START format=fp8 rate=1 requests=288744 tokens=98929152 simulated_s=85130.3
+DONE fp8 1x wall_s=288.2 nand_TB=125.486 pe_day=62.432 max_pe_day=62.925 WA=1.08988
+	Command being timed: "/home/ubuntu2404/HBF-Stage0/work/venv/bin/python run.py --output day-fp8 --rates 1 --formats fp8 --repeat 24"
+	User time (seconds): 291.23
+	System time (seconds): 0.22
+	Percent of CPU this job got: 99%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 4:51.53
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 276332
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 68475
+	Voluntary context switches: 3
+	Involuntary context switches: 586
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 3904
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

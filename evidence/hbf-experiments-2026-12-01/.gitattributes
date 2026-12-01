@@ -1,0 +1,2 @@
+# Preserve simulator CSV bytes and their published checksums.
+*.csv -text whitespace=cr-at-eol

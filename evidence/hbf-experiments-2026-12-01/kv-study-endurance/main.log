@@ -1,0 +1,41 @@
+START format=bf16 rate=1 requests=12031 tokens=4122048 wall_s=3777.0
+DONE bf16 1x wall_s=6.7 nand_TB=10.035 pe_day=112.406 max_pe_day=114.377 WA=1.04517
+START format=fp8 rate=1 requests=12031 tokens=4122048 wall_s=3777.0
+DONE fp8 1x wall_s=6.4 nand_TB=5.226 pe_day=58.630 max_pe_day=68.626 WA=1.08933
+START format=int4 rate=1 requests=12031 tokens=4122048 wall_s=3777.0
+DONE int4 1x wall_s=5.8 nand_TB=2.987 pe_day=33.592 max_pe_day=45.751 WA=1.16728
+START format=bf16 rate=2 requests=12031 tokens=4122048 wall_s=2008.5
+DONE bf16 2x wall_s=7.9 nand_TB=9.897 pe_day=208.398 max_pe_day=215.086 WA=1.03082
+START format=fp8 rate=2 requests=12031 tokens=4122048 wall_s=2008.5
+DONE fp8 2x wall_s=7.3 nand_TB=5.088 pe_day=107.272 max_pe_day=129.052 WA=1.06058
+START format=int4 rate=2 requests=12031 tokens=4122048 wall_s=2008.5
+DONE int4 2x wall_s=6.3 nand_TB=2.849 pe_day=60.098 max_pe_day=86.034 WA=1.11337
+START format=bf16 rate=4 requests=12031 tokens=4122048 wall_s=1124.2
+DONE bf16 4x wall_s=9.6 nand_TB=9.840 pe_day=370.048 max_pe_day=384.256 WA=1.02485
+START format=fp8 rate=4 requests=12031 tokens=4122048 wall_s=1124.2
+DONE fp8 4x wall_s=13.2 nand_TB=5.031 pe_day=189.383 max_pe_day=230.554 WA=1.04865
+START format=int4 rate=4 requests=12031 tokens=4122048 wall_s=1124.2
+DONE int4 4x wall_s=13.8 nand_TB=2.791 pe_day=105.105 max_pe_day=153.703 WA=1.09090
+	Command being timed: "/home/ubuntu2404/HBF-Stage0/work/venv/bin/python run.py --output main --rates 1,2,4"
+	User time (seconds): 75.97
+	System time (seconds): 1.69
+	Percent of CPU this job got: 99%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 1:17.68
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 85116
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 1652106
+	Voluntary context switches: 1
+	Involuntary context switches: 408
+	Swaps: 0
+	File system inputs: 8
+	File system outputs: 3192
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

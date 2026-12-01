@@ -1,0 +1,5 @@
+[1/4] 0-dense-bf16-11: ok (1.5 s)
+[2/4] 1-dense-int4-11: ok (0.3 s)
+[3/4] 2-uniform_tokens-bf16-0.1-128-11: ok (0.3 s)
+[4/4] 3-uniform_tokens-int4-0.1-128-11: ok (0.4 s)
+/home/ubuntu2404/HBF-Stage0/work/hbf-bandwidth-local.WaRaW2/mitigation/summary.csv

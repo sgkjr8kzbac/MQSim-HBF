@@ -1,0 +1,20 @@
+512 read-only read 266.846us p99 18.507us write_finish
+1024 read-only read 136.253us p99 11.594us write_finish
+1024 decode-flush-before read 235.361us p99 107.351us write_finish 99.64190938091376
+512 decode-flush-before read 366.501us p99 113.609us write_finish 99.70970197350636
+1024 decode-flush-during read 238.987us p99 110.694us write_finish 131.9378724942552
+512 decode-flush-during read 360.812us p99 109.086us write_finish 139.07482064240335
+1024 decode-flush-deferred read 136.253us p99 11.594us write_finish 236.89449233791376
+512 decode-flush-deferred read 266.846us p99 18.507us write_finish 367.5552330785062
+512 prefill-burst read 367.468us p99 118.083us write_finish 100.67692468234658
+1024 prefill-burst read 235.979us p99 111.272us write_finish 100.2592399026764
+512 prefill-burst-deferred read 266.846us p99 18.507us write_finish 368.5224557873459
+1024 prefill-burst-deferred read 136.253us p99 11.594us write_finish 237.51182285967636
+512 prefill-paced read 483.197us p99 114.601us write_finish 287.7010088695064
+1024 prefill-paced read 386.553us p99 110.458us write_finish 291.72921627691375
+512 prefill-paced-plane-blocking read 324.748us p99 65.857us write_finish 287.2028206424033
+1024 prefill-paced-plane-blocking read 235.369us p99 104.064us write_finish 274.93978172191373
+512 erase-program-before read 1366.459us p99 1113.570us write_finish 1099.6670480670455
+1024 erase-program-before read 1235.321us p99 1107.315us write_finish 1099.601151770749
+1024 erase-program-deferred read 136.253us p99 11.594us write_finish 1236.8537347277484
+512 erase-program-deferred read 266.846us p99 18.507us write_finish 1367.5125791720448

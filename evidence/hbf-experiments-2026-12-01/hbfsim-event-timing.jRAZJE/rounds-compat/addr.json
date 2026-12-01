@@ -1,0 +1,32 @@
+{
+  "device_sha256": "b5e684e5f0f4c73597189400a9aa065883268792cd45563420bb8cda9fef48dc",
+  "stacks": 1,
+  "stack_interleave": "page",
+  "layout": {
+    "name": "striped_contiguous",
+    "base": 0,
+    "span": 737216,
+    "layers": 80,
+    "kv_heads": 8,
+    "head_dim": 128,
+    "context": 8192
+  },
+  "config": {
+    "mode": "dense",
+    "steps": 1,
+    "seed": 11,
+    "fraction": 0.1,
+    "count": 4,
+    "unit": 0,
+    "hot_fraction": 0.5,
+    "hot_units": 1,
+    "select_tokens": 16
+  },
+  "protocol": null,
+  "resident": [
+    [
+      0,
+      737216
+    ]
+  ]
+}

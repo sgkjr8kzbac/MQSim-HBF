@@ -1,0 +1,35 @@
+[
+  {
+    "case": "rewrite_live_page_0",
+    "result": "rejected",
+    "diagnostic": "Write to page 0 of block (stack 0, unit 0, block 0) would erase 2 live pages (OCP section 5.4.1)"
+  },
+  {
+    "case": "rewrite_live_page_1",
+    "result": "rejected",
+    "diagnostic": "Out-of-order write to (stack 0, unit 0, block 0, page 1); expected page 2 (OCP section 5.4.1)"
+  },
+  {
+    "case": "skip_unwritten_page_2",
+    "result": "rejected",
+    "diagnostic": "Out-of-order write to (stack 0, unit 0, block 0, page 3); expected page 2 (OCP section 5.4.1)"
+  },
+  {
+    "case": "recycle_page_0_while_sibling_live",
+    "result": "rejected",
+    "diagnostic": "Write to page 0 of block (stack 0, unit 0, block 0) would erase 1 live pages (OCP section 5.4.1)"
+  },
+  {
+    "case": "recycle_after_all_pages_released_then_program_sequentially",
+    "result": "accepted"
+  },
+  {
+    "case": "continue_append_to_next_unwritten_page",
+    "result": "accepted"
+  },
+  {
+    "case": "write_single_token_as_raw_partial_prefill_page",
+    "result": "rejected",
+    "diagnostic": "Partial-page prefill write would cause an update read"
+  }
+]

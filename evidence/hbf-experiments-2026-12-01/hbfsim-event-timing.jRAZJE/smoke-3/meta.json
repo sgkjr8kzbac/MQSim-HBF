@@ -1,0 +1,166 @@
+{
+  "shape": {
+    "layers": 32,
+    "kv_heads": 32,
+    "head_dim": 128,
+    "context": 128
+  },
+  "layout": "striped_contiguous",
+  "system": {
+    "kv_bytes_per_request": 16777216,
+    "hbm_tier_bytes_per_request": 0,
+    "model": "llama-3.1-8b",
+    "gpu": "b200",
+    "batch": 4,
+    "stacks": 4,
+    "analysis_batch": 4,
+    "selection": "static",
+    "kv_format": "bf16",
+    "overlap": "serial",
+    "kv_consume": "staged",
+    "weights": "split",
+    "weights_in_trace": true,
+    "weight_hbf_layers": 1,
+    "timing": "aic",
+    "attach": "replace",
+    "hbm_stacks": 4,
+    "strict_hbm_fit": true,
+    "all_stacks": true,
+    "hbf_timing": "hbfsim"
+  },
+  "format": {
+    "name": "bf16",
+    "params": {},
+    "attn_dims": 256
+  },
+  "batch": null,
+  "tensors": [
+    {
+      "name": "K",
+      "bits": 16,
+      "dims": 128,
+      "window": null,
+      "tier": "hbf",
+      "role": "data",
+      "dequant_ops": 0
+    },
+    {
+      "name": "V",
+      "bits": 16,
+      "dims": 128,
+      "window": null,
+      "tier": "hbf",
+      "role": "data",
+      "dequant_ops": 0
+    }
+  ],
+  "generator": {
+    "mode": "dense",
+    "steps": 1,
+    "seed": 1,
+    "fraction": 0.1,
+    "count": 4,
+    "unit": 0,
+    "hot_fraction": 0.5,
+    "hot_units": 1,
+    "select_tokens": 16
+  },
+  "input_csv": null,
+  "prefill": false,
+  "placement": "static",
+  "protocol": null,
+  "argv": [
+    "/home/ubuntu2404/HBF-Stage0/hbf-stage0/hbf/__main__.py",
+    "run",
+    "--backend",
+    "hbfsim",
+    "--hbfsim-event-timing",
+    "--hbfsim-speed-grade",
+    "3",
+    "--topology",
+    "16x4",
+    "--planes",
+    "16",
+    "--aggregate-gb-s",
+    "1024",
+    "--model",
+    "llama-3.1-8b",
+    "--gpu",
+    "b200",
+    "--attach",
+    "replace",
+    "--hbm-stacks",
+    "4",
+    "--stacks",
+    "4",
+    "--batch",
+    "4",
+    "--context",
+    "128",
+    "--format",
+    "bf16",
+    "--layout",
+    "striped_contiguous",
+    "--weights",
+    "split",
+    "--weight-hbf-layers",
+    "1",
+    "--timing",
+    "aic",
+    "--kv-consume",
+    "staged",
+    "--strict-hbm-fit",
+    "--output",
+    "/home/ubuntu2404/HBF-Stage0/work/hbfsim-event-timing.jRAZJE/smoke-3"
+  ],
+  "weights": {
+    "mode": "split",
+    "model": "llama-3.1-8b",
+    "base_local": 262144,
+    "total_pages": 106496,
+    "per_stack_pages": 26624,
+    "total_hbf_bytes": 436207616.0,
+    "decode_hbf_bytes": 436207616.0,
+    "hbf_frac": 0.027161138678506138,
+    "hbm_frac": 0.9728388613214939,
+    "include_lm_head": true,
+    "resident": [
+      [
+        1048576,
+        1155072
+      ]
+    ]
+  },
+  "backend": "hbfsim",
+  "hbfsim_commit": "8ab183cc511770649c084eb58b048aabfc60afbc",
+  "version": {
+    "hbfsim_commit": "8ab183cc511770649c084eb58b048aabfc60afbc",
+    "repository_commit": "ec77f2565fab0f1d20c1774fd33a2317557b0ed6",
+    "working_tree_modified": true,
+    "patches_enabled": [
+      "0001-die-blocking.patch",
+      "0002-relax-geometry-limits.patch"
+    ],
+    "patch_sha256": {
+      "0001-die-blocking.patch": "b40365d172d2da19ad1f0b524f4edaa7034a1202c7d829a0a1d258a58023ad31",
+      "0002-relax-geometry-limits.patch": "72fe582ff6fcc6ae391394a096141c095e2d912d6059b054f15eab88d4c1eef7"
+    }
+  },
+  "binary_sha256": "f9344c42f613ff04c5452c89c0466e4727eec349e36db0cf8e464e5aed642ade",
+  "geometry": {
+    "stacks": 4,
+    "channels_per_stack": 16,
+    "dies_per_channel": 4,
+    "planes_per_die": 16,
+    "blocks_per_plane": 512,
+    "pages_per_block": 256,
+    "page_bytes": 4096,
+    "speed_grade": 3
+  },
+  "die_blocking": true,
+  "fine_v1": false,
+  "cls_counts": {
+    "kv": 16384,
+    "weight": 106496
+  }
+}

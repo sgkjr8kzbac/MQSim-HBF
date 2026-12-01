@@ -1,0 +1,56 @@
+MQSim started at Tue Dec  1 01:14:18 2026
+
+******************************
+Executing scenario 1 out of 1 .......
+Investigating input trace file: trace.txt
+Trace file: trace.txt seems healthy
+[>                   ]  0% progress in Host.IO_Flow.Trace.trace.txt
+
+[=>                  ]  5% progress in Host.IO_Flow.Trace.trace.txt
+
+[==>                 ]  10% progress in Host.IO_Flow.Trace.trace.txt
+
+[===>                ]  15% progress in Host.IO_Flow.Trace.trace.txt
+
+[====>               ]  20% progress in Host.IO_Flow.Trace.trace.txt
+
+[=====>              ]  25% progress in Host.IO_Flow.Trace.trace.txt
+
+[======>             ]  30% progress in Host.IO_Flow.Trace.trace.txt
+
+[=======>            ]  35% progress in Host.IO_Flow.Trace.trace.txt
+
+[========>           ]  40% progress in Host.IO_Flow.Trace.trace.txt
+
+[=========>          ]  45% progress in Host.IO_Flow.Trace.trace.txt
+
+[==========>         ]  50% progress in Host.IO_Flow.Trace.trace.txt
+
+[===========>        ]  55% progress in Host.IO_Flow.Trace.trace.txt
+
+[============>       ]  60% progress in Host.IO_Flow.Trace.trace.txt
+
+[=============>      ]  65% progress in Host.IO_Flow.Trace.trace.txt
+
+[==============>     ]  70% progress in Host.IO_Flow.Trace.trace.txt
+
+[===============>    ]  75% progress in Host.IO_Flow.Trace.trace.txt
+
+[================>   ]  80% progress in Host.IO_Flow.Trace.trace.txt
+
+[=================>  ]  85% progress in Host.IO_Flow.Trace.trace.txt
+
+[==================> ]  90% progress in Host.IO_Flow.Trace.trace.txt
+
+[===================>]  95% progress in Host.IO_Flow.Trace.trace.txt
+
+[====================]  100% progress in Host.IO_Flow.Trace.trace.txt
+
+MQSim finished at Tue Dec  1 01:14:21 2026
+
+Total simulation time: 0:0:3
+
+Writing results to output file .......
+Flow Host.IO_Flow.Trace.trace.txt - total requests generated: 32803 total requests serviced:32803
+                   - device response time: 194 (us) end-to-end request delay:194 (us)
+Simulation complete; Press any key to exit.

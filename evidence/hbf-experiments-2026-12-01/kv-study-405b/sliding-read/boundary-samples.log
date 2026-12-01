@@ -1,0 +1,4 @@
+sample-384-b5-refill1024 HBF 46.9649 ms  TPOT 91.6575 ms  377.77 GB/s/stack wall 11.8s
+sample-384-b6-refill1024 HBF 52.4699 ms  TPOT 99.6634 ms  378.42 GB/s/stack wall 12.7s
+sample-512-b7-refill1024 HBF 43.6716 ms  TPOT 93.3748 ms  503.07 GB/s/stack wall 13.2s
+sample-768-b10-refill1024 HBF 37.6257 ms  TPOT 96.1700 ms  752.45 GB/s/stack wall 16.1s

@@ -1,0 +1,4 @@
+512 ten valid mixed-read cases, same baseline and in-flight cap
+1024 ten valid mixed-read cases, same baseline and in-flight cap
+8 seven actual layers 89.30434503356902
+12 seven actual layers 109.52440990201745

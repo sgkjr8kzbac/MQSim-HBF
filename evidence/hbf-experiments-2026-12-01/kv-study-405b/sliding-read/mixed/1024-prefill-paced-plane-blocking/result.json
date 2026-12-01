@@ -1,0 +1,20 @@
+{
+  "rate": 1024,
+  "case": "prefill-paced-plane-blocking",
+  "programs": 128,
+  "write_bytes": 524288,
+  "dies": 64,
+  "read_layer_us": 235.36868005204107,
+  "read_page_p99_us": 104.06438929404108,
+  "read_page_max_us": 109.4494225348067,
+  "writes_finished_us": 274.93978172191373,
+  "all_work_finished_us": 274.93978172191373,
+  "read_groups": 122,
+  "read_groups_with_writes_inflight": 122,
+  "peak_outstanding": 8192,
+  "page_reads": 131072,
+  "page_programs": 128,
+  "block_erases": 0,
+  "read_slowdown_pct": 72.74438028606889,
+  "effective_read_gb_s_per_stack": 570.2446390502078
+}

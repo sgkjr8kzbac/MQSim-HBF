@@ -1,0 +1,33 @@
+{
+  "wall_seconds": 305.2507640940021,
+  "geometry": {
+    "stacks": 4,
+    "channels_per_stack": 16,
+    "dies_per_channel": 1,
+    "planes_per_die": 64,
+    "blocks_per_plane": 512,
+    "pages_per_block": 256,
+    "page_bytes": 4096,
+    "speed_grade": 2
+  },
+  "die_blocking": true,
+  "match_core_bw": true,
+  "static_blocks_per_plane": 39,
+  "published_blocks_per_plane": 0,
+  "dropped_releases": 0,
+  "cls_counts": {
+    "kv": 33030144,
+    "weight": 7004160
+  },
+  "total_read_pages": 40034304,
+  "total_write_pages": 0,
+  "total_media_page_reads": 40034304,
+  "total_read_buffer_hits": 0,
+  "total_page_programs": 0,
+  "total_block_erases": 0,
+  "wear_erases": 0,
+  "block_counts_reads": 40034304,
+  "block_counts_programs": 0,
+  "block_counts_erases": 0,
+  "block_counts_blocks": 159744
+}

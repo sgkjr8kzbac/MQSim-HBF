@@ -1,0 +1,12 @@
+64 384 bf16 viable upper batch 9 NAND-only excluded from 24
+64 512 bf16 viable upper batch 12 NAND-only excluded from 32
+64 768 bf16 viable upper batch 16 NAND-only excluded from 47
+64 1024 bf16 viable upper batch 19 NAND-only excluded from 58
+128 384 bf16 viable upper batch 5 NAND-only excluded from 12
+128 512 bf16 viable upper batch 6 NAND-only excluded from 16
+128 768 bf16 viable upper batch 8 NAND-only excluded from 24
+128 1024 bf16 viable upper batch 9 NAND-only excluded from 29
+64 1024 fp8 viable upper batch 38 NAND-only excluded from 116
+64 1024 int4 viable upper batch 69 NAND-only excluded from 217
+128 1024 fp8 viable upper batch 19 NAND-only excluded from 58
+128 1024 int4 viable upper batch 35 NAND-only excluded from 109

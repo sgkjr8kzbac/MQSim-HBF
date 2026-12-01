@@ -1,0 +1,8 @@
+{'case': 'ocp_nominal_8192', 'core_gb_s': 1024, 'read_ns': 4096, 'max_global_batch_pages': 8192, 'layer': 0, 'pages': 942080, 'subbatches': 115, 'read_ms': 1.48264704000234, 'gb_s_per_stack': 650.6537928261587}
+{'case': 'ocp_nominal_8192', 'core_gb_s': 1024, 'read_ns': 4096, 'max_global_batch_pages': 8192, 'layer': 36, 'pages': 524288, 'subbatches': 64, 'read_ms': 0.8251253092186898, 'gb_s_per_stack': 650.6537928261617}
+{'case': 'ocp_nominal_65536', 'core_gb_s': 1024, 'read_ns': 4096, 'max_global_batch_pages': 65536, 'layer': 0, 'pages': 942080, 'subbatches': 15, 'read_ms': 1.0130367443481376, 'gb_s_per_stack': 952.2753497167099}
+{'case': 'ocp_nominal_65536', 'core_gb_s': 1024, 'read_ns': 4096, 'max_global_batch_pages': 65536, 'layer': 36, 'pages': 524288, 'subbatches': 8, 'read_ms': 0.5623406636523288, 'gb_s_per_stack': 954.7076117759187}
+{'case': 'ocp_grade2_fast_8192', 'core_gb_s': 1536, 'read_ns': 2048, 'max_global_batch_pages': 8192, 'layer': 0, 'pages': 942080, 'subbatches': 115, 'read_ms': 0.9330640276565203, 'gb_s_per_stack': 1033.89466468117}
+{'case': 'ocp_grade2_fast_8192', 'core_gb_s': 1536, 'read_ns': 2048, 'max_global_batch_pages': 8192, 'layer': 36, 'pages': 524288, 'subbatches': 64, 'read_ms': 0.5192704153919185, 'gb_s_per_stack': 1033.8946646802467}
+{'case': 'ocp_grade2_fast_65536', 'core_gb_s': 1536, 'read_ns': 2048, 'max_global_batch_pages': 65536, 'layer': 0, 'pages': 942080, 'subbatches': 15, 'read_ms': 0.6694055597892231, 'gb_s_per_stack': 1441.1142929612859}
+{'case': 'ocp_grade2_fast_65536', 'core_gb_s': 1536, 'read_ns': 2048, 'max_global_batch_pages': 65536, 'layer': 36, 'pages': 524288, 'subbatches': 8, 'read_ms': 0.37273929727824495, 'gb_s_per_stack': 1440.338906898869}

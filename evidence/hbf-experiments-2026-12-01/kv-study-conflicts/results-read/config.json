@@ -1,0 +1,34 @@
+{
+  "model": "Llama-3.1-405B-Instruct",
+  "weight_dtype": "BF16",
+  "kv_dtype": "BF16",
+  "source": "https://huggingface.co/meta-llama/Llama-3.1-405B-Instruct",
+  "tensor_parallel": 8,
+  "cut": "per GPU KV only",
+  "kv_heads_global": 8,
+  "kv_heads_local": 1,
+  "head_dim": 128,
+  "sample_layers": [
+    0,
+    63,
+    125
+  ],
+  "stacks": 4,
+  "bank_total": 4096,
+  "speed_grade": 2,
+  "raw_gib_stack": 512,
+  "program_ns": 100000,
+  "read_ns": 4096,
+  "erase_ns": 1000000,
+  "simulated_media_bw_limit_gb_s_per_stack": 1024,
+  "batch_pages": 8192,
+  "group_static_blocks_per_plane": [
+    144,
+    288,
+    72,
+    144,
+    192
+  ],
+  "mode": "full_layer_counts_with_event_samples",
+  "binary": "/home/ubuntu2404/HBF-Stage0/hbf-stage0/.build/hbfsim/8ab183cc5117/build/hbfsim"
+}

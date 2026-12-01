@@ -1,0 +1,4 @@
+full-1024-b8-refill1024 HBF 24.3412 ms  TPOT 76.8166 ms  989.42 GB/s/stack wall 189.3s
+full-512-b8-refill1024 HBF 47.8001 ms  TPOT 100.2755 ms  503.84 GB/s/stack wall 190.2s
+full-384-b8-refill1024 HBF 63.4797 ms  TPOT 115.9551 ms  379.39 GB/s/stack wall 190.9s
+full-768-b8-refill1024 HBF 32.1205 ms  TPOT 84.5959 ms  749.79 GB/s/stack wall 191.2s

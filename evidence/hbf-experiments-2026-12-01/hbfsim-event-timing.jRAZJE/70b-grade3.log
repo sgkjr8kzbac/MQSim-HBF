@@ -1,0 +1,24 @@
+/home/ubuntu2404/HBF-Stage0/work/hbfsim-event-timing.jRAZJE/70b-grade3
+	Command being timed: "/home/ubuntu2404/HBF-Stage0/work/venv/bin/python -m hbf run /home/ubuntu2404/HBF-Stage0/work/hbfsim-event-timing.jRAZJE/70b.toml --set device.topology=16x4 --set backend.hbfsim_speed_grade=3 --output /home/ubuntu2404/HBF-Stage0/work/hbfsim-event-timing.jRAZJE/70b-grade3"
+	User time (seconds): 354.70
+	System time (seconds): 7.83
+	Percent of CPU this job got: 100%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 6:00.47
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 457060
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 19022
+	Minor (reclaiming a frame) page faults: 709027
+	Voluntary context switches: 129843
+	Involuntary context switches: 2641
+	Swaps: 0
+	File system inputs: 483688
+	File system outputs: 53072
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

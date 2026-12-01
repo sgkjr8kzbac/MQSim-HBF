@@ -1,0 +1,6 @@
+START format=bf16 rate=1 requests=12031 tokens=4122048 simulated_s=3777.0
+DONE bf16 1x wall_s=12.9 nand_TB=10.035 pe_day=112.406 max_pe_day=892.137 WA=1.04517
+START format=fp8 rate=1 requests=12031 tokens=4122048 simulated_s=3777.0
+DONE fp8 1x wall_s=12.0 nand_TB=5.226 pe_day=58.630 max_pe_day=640.509 WA=1.08933
+START format=int4 rate=1 requests=12031 tokens=4122048 simulated_s=3777.0
+DONE int4 1x wall_s=10.4 nand_TB=2.987 pe_day=33.592 max_pe_day=503.257 WA=1.16728
