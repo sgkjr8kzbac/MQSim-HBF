@@ -248,6 +248,29 @@ def test_r12_4_block_prefix_cache_hash_chain_partial_hit_and_lru():
         SimOptions(prefix_mode="block", prefix_block_tokens=1024)
 
 
+@pytest.mark.parametrize(("target_tokens", "second_source_tokens", "expected_hits", "expected_misses"), [
+    (384, 512, 5, 7),   # Only the first 384 tokens match the second request.
+    (128, 256, 12, 18),  # Equal hash IDs at different source widths cannot establish a hit.
+])
+def test_block_prefix_cache_requires_matching_hashes_for_the_entire_block(
+    target_tokens, second_source_tokens, expected_hits, expected_misses,
+):
+    geo = Geometry(1, 1, parse_format("bf16", 128).tensors)
+    device = Device(banks=16, pages_per_block=32, capacity_gib=0.0625)
+    workload = scripted([
+        {"arrival": 0, "input": 1536, "output": 2, "prefix_hashes": (10, 20, 30)},
+        {"arrival": .01, "input": 1536, "output": 2, "prefix_hashes": (10, 99, 30),
+         "prefix_hash_block_tokens": second_source_tokens},
+        {"arrival": .02, "input": 1536, "output": 2, "prefix_hashes": (10, 20, 30)},
+    ], retain_s=10)
+    result = simulate(geo, ConstantClock(1e6, layers=1), workload, device, SimOptions(
+        prefix_mode="block", prefix_block_tokens=target_tokens, hours=0.00001, warmup_h=0,
+    )).result
+    assert result["completed"] == 3
+    assert result["prefix_blocks_hit"] == expected_hits
+    assert result["prefix_blocks_miss"] == expected_misses
+
+
 def test_r12_4_retain_kv_none_prompt_all():
     """R12.4: retain_kv controls finished-request retention (all vs prompt-only vs none)."""
     model = load_model("llama-3.1-8b")

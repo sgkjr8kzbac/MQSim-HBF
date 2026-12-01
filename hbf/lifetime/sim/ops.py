@@ -18,22 +18,16 @@ class _OpsMixin:
             return []
         raw_hashes = getattr(req, "prefix_hashes", ())
         if raw_hashes:
-            src_bt = int(getattr(req, "prefix_hash_block_tokens", 512) or 512)
-            if src_bt == bt:
-                seq = list(raw_hashes[:max_blocks])
-            elif src_bt > bt and src_bt % bt == 0:
-                sub = src_bt // bt
-                seq = [(h, j) for h in raw_hashes for j in range(sub)][:max_blocks]
-            elif src_bt < bt and bt % src_bt == 0:
-                grp = bt // src_bt
-                n_grp = min(max_blocks, len(raw_hashes) // grp)
-                seq = [raw_hashes[k * grp:(k + 1) * grp] for k in range(n_grp)]
-            else:
-                n_blk = min(max_blocks, (len(raw_hashes) * src_bt) // bt)
-                seq = [(raw_hashes[min((k * bt) // src_bt, len(raw_hashes) - 1)], k) for k in range(n_blk)]
+            src_bt = getattr(req, "prefix_hash_block_tokens", 512)
+            if type(src_bt) is not int or src_bt < 1:
+                raise ValueError("prefix_hash_block_tokens must be a positive integer")
+            n_blk = min(max_blocks, len(raw_hashes) * src_bt // bt)
+            # A target block can straddle source blocks. Every overlapping hash
+            # must match, and identical hash IDs at different widths are ambiguous.
+            seq = (("trace", src_bt, tuple(raw_hashes[lo // src_bt:(lo + bt - 1) // src_bt + 1]))
+                   for lo in range(0, n_blk * bt, bt))
         elif req.prefix >= 0 and pre_tokens >= bt:
-            n_blk = min(max_blocks, pre_tokens // bt)
-            seq = [("g", req.prefix, k) for k in range(n_blk)]
+            seq = (("g", req.prefix, k) for k in range(min(max_blocks, pre_tokens // bt)))
         else:
             return []
         chain = []
@@ -41,8 +35,6 @@ class _OpsMixin:
         for k, h in enumerate(seq):
             tok_lo = k * bt
             tok_hi = (k + 1) * bt
-            if tok_hi > start:
-                break
             cur = hashlib.blake2b(parent + f"|{h}".encode("utf-8"), digest_size=16).digest()
             chain.append((cur, tok_lo, tok_hi))
             parent = cur
