@@ -844,7 +844,8 @@ def workload_from_requests(records, *, name="requests", prefix_tokens=None, reta
     of ``pt = min(record.prefix_tokens or prefix_tokens or 0, prompt_tokens)`` tokens plus
     ``input = prompt_tokens - pt`` uncached prompt tokens. Shared prefix entries are kept idle for
     ``retain_s`` seconds after their last active reader completes; private suffixes use
-    ``request_retain_s`` (default 0.0).
+    ``request_retain_s`` (default 0.0). Grouped caching only shares prefixes with matching IDs
+    and token lengths. The block cache can infer partial matches from supplied block hashes.
 
     When ``loop=True`` and the trace has a positive time span (or ``loop_s`` is specified), the
     script replays periodically so multi-hour lifetime simulations sustain steady-state traffic.

@@ -415,6 +415,31 @@ def test_r12_5_shared_prefix_waits_and_transfers_only_missing_pages(prefill_geom
     assert stats["programs_by_cause"]["prefill"] == 3 * pages
 
 
+@pytest.mark.parametrize("prefix_mode", ("group", "block"))
+def test_grouped_prefixes_with_different_lengths_use_separate_cache_entries(prefill_geometry, prefix_mode):
+    cfg, geo = prefill_geometry
+    workload = scripted([
+        {"arrival": 0.0, "input": 64, "output": 2, "prefix": 0, "prefix_tokens": 64},
+        {"arrival": 0.05, "input": 64, "output": 2, "prefix": 0, "prefix_tokens": 128},
+        {"arrival": 0.1, "input": 64, "output": 2, "prefix": 0, "prefix_tokens": 128},
+    ], max_batch=3, retain_s=1)
+    pages = int(geo.stored_pages(np.array([64]))[0])
+    sim = simulate(geo, ConstantClock(50e6, layers=geo.layers), workload, Device(
+        banks=cfg.units, pages_per_block=cfg.pages_per_block, capacity_gib=0.00390625,
+    ), SimOptions(prefix_mode=prefix_mode, prefix_block_tokens=64, align="none", m5="off",
+                  hours=.001, warmup_h=0))
+    assert sim.result["completed"] == 3
+    assert sim.result["prefix_write_gb"] == pytest.approx(3 * pages * cfg.page_bytes / 1e9)
+
+    _, stats = build_timeline(cfg, geo, workload, steps=20, step_s=.05, align="none",
+                              prefill_mode="colocated", prefill_rate=640)
+    assert stats["completed"] == 3
+    assert stats["programs_by_cause"]["prefill"] == 6 * pages
+    assert np.asarray(stats["prefill_events"]) == pytest.approx(
+        np.array([(0, .2, 2 * pages), (.2, .5, 3 * pages), (.5, .6, pages)])
+    )
+
+
 @pytest.mark.parametrize(("kwargs", "error"), [
     ({"prefill_mode": "colocated", "prefill_rate": 0}, "prefill_rate"),
     ({"prefill_mode": "disaggregated", "prefill_transfer_gb_s": math.inf}, "prefill_transfer_gb_s"),

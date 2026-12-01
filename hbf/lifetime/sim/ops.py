@@ -27,7 +27,7 @@ class _OpsMixin:
             seq = (("trace", src_bt, tuple(raw_hashes[lo // src_bt:(lo + bt - 1) // src_bt + 1]))
                    for lo in range(0, n_blk * bt, bt))
         elif req.prefix >= 0 and pre_tokens >= bt:
-            seq = (("g", req.prefix, k) for k in range(min(max_blocks, pre_tokens // bt)))
+            seq = (("g", req.prefix, pre_tokens, k) for k in range(min(max_blocks, pre_tokens // bt)))
         else:
             return []
         chain = []
@@ -119,7 +119,7 @@ class _OpsMixin:
             return self._occupy_slot(req, e, -1, part, hit_entries + new_entries, own, start, end,
                                      start - hit_tokens, hit_tokens + start, written_before)
 
-        pre_key = prefix_key(req.prefix, st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
+        pre_key = prefix_key((req.prefix, pre_tokens), st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
         pre = self.prefix_entry.get(pre_key, -1) if req.prefix >= 0 else -1
         new_prefix = req.prefix >= 0 and pre < 0
         # A session's history is on HBF up to e_stored (under hbm_decode the last call's output is not:

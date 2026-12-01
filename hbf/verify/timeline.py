@@ -21,7 +21,7 @@ import numpy as np
 
 from ..device.address import block_page
 from ..frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk, validate
-from ..frontend.kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, frontier_bucket, prefix_key
+from ..frontend.kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, frontier_bucket
 from ..frontend.trace.requests import Stream
 
 
@@ -163,7 +163,7 @@ class _Timeline:
         self.refresh, self.wear, self.align, self.prefix_reads = refresh, wear, align, prefix_reads
         self.reclaim, self.refresh_idle, self.validate_trace = reclaim, refresh_idle, validate_trace
         self.prefill_mode, self.prefill_rate, self.prefill_transfer_gb_s = prefill_mode, prefill_rate, prefill_transfer_gb_s
-        self.prefix_scope, self.separate_prefix = prefix_scope, separate_prefix
+        self.separate_prefix = separate_prefix
         self.lifetime_bucket, self.lifetime_bucket_bounds = lifetime_bucket, lifetime_bucket_bounds
         self.lifetime_bucket_window_s = lifetime_bucket_window_s
         self.timed_prefill = prefill_mode != "instant"
@@ -528,15 +528,14 @@ class _Timeline:
         self.entries[eid] = ent
         return ent
 
-    def _admit_one(self, req, now_s):
+    def _admit_one(self, req, now_s, group):
         stored_pages = self.stored_pages
-        pre_tokens = (req.prefix_tokens or self.workload.prefix_tokens) if req.prefix >= 0 else 0
+        pre_tokens = group[1] if group is not None else 0
         start = pre_tokens + req.history + req.input
         end = start + req.output
         sess = self.session_map.get(req.session) if req.session >= 0 else None
-        group = prefix_key(req.prefix, 0, self.cfg.stacks, "per_request", self.prefix_scope)
-        pre = self.prefix_map.get(group) if req.prefix >= 0 else None
-        new_prefix = req.prefix >= 0 and pre is None
+        pre = self.prefix_map.get(group)
+        new_prefix = group is not None and pre is None
         have = sess.stored_tokens if sess is not None else pre_tokens
         own = max(0, stored_pages(start) - stored_pages(have)) if have > 0 else stored_pages(start)
         pre_need = stored_pages(pre_tokens) if new_prefix else 0
@@ -547,7 +546,7 @@ class _Timeline:
             free_pages = len(self.free_set) * self.P + sum(self.P - self.seg_fill[s] for s in self.frontiers.values())
             if free_pages < own + pre_need + self.row:
                 self._reclaim(force=True)
-            if req.prefix >= 0:
+            if group is not None:
                 if pre is None:
                     pre = self._new_entry("prefix", req, now_s, key=("prefix", group))
                     self.prefix_map[group] = pre
@@ -596,7 +595,7 @@ class _Timeline:
             transfer = _Prefill(slot, start_s, end_s, pre_need, own, sess is None)
             self.pending_prefills.append(transfer)
             if new_prefix:
-                self.pending_prefixes.add(req.prefix)
+                self.pending_prefixes.add(group)
             if transfer.pages:
                 self.prefill_events.append((start_s, end_s, transfer.pages))
         else:
@@ -610,10 +609,12 @@ class _Timeline:
             while len(self.active_slots) + len(self.pending_prefills) + len(queue) < self.cap_slots:
                 queue.append(self.stream.closed_new(now_s))
         while queue and len(self.active_slots) + len(self.pending_prefills) < self.cap_slots:
-            if queue[0].prefix in self.pending_prefixes:
+            req = queue[0]
+            group = (req.prefix, req.prefix_tokens or self.workload.prefix_tokens) if req.prefix >= 0 else None
+            if group in self.pending_prefixes:
                 break
-            req = queue.pop(0)
-            self._admit_one(req, max(now_s, req.arrival) if self.timed_prefill else now_s)
+            queue.pop(0)
+            self._admit_one(req, max(now_s, req.arrival) if self.timed_prefill else now_s, group)
 
     def _advance_prefills(self, now_s):
         # Allocate LPAs only as whole pages finish. Prefix pages are written before private
@@ -640,7 +641,8 @@ class _Timeline:
             transfer.written = target
             if not ready:
                 break
-            self.pending_prefixes.discard(slot.req.prefix)
+            if slot.prefix is not None:
+                self.pending_prefixes.discard(slot.prefix.key[1])
             self.active_slots.append(slot)
             self.pending_prefills.popleft()
 
