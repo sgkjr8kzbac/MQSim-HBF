@@ -471,6 +471,10 @@ def test_global_prefix_reads_use_source_stack_and_shared_link(prefix_mode, prefi
     expected_loads = np.array([private + reads_at_source * prefix, private, private, private])
     assert placement.stack_pages(4)[0] == pytest.approx(expected_loads)
     assert placement.remote_pages[0] == pytest.approx(3 * prefix)
+    remote_slot = slots[sim.sl_part[slots] == 1]
+    read_stacks = set()
+    sim._collect_m5_read_stacks(remote_slot, read_stacks)
+    assert read_stacks == {0, 1}  # A remote prefix can contend on a stack with no local decoder.
     rounds = math.ceil(expected_loads[0] / device.banks)
     assert sim._clock_step().rounds == rounds
 
@@ -513,6 +517,35 @@ def test_lifetime_arrival_prefill_only_charges_pages_in_decode_windows(mode, rat
     assert result["tpot_m5_ms"] == pytest.approx(1.0348454626501504)
     assert sim.timeseries[0]["scheduled_tpot_ms"] is None
     assert sim.timeseries[-1]["scheduled_tpot_ms"] == pytest.approx(1)
+
+
+@pytest.mark.parametrize(("write_model", "arrival"), [("arrival", .03), ("average", .05)])
+def test_prefill_on_a_stack_without_readers_does_not_delay_decode(write_model, arrival):
+    from dataclasses import replace
+
+    geo = Geometry(1, 1, parse_format("bf16", 128).tensors)
+    device = Device(banks=16, pages_per_block=32, capacity_gib=0.0625)
+    clock = ConstantClock(1e6, layers=1, idle_share=0.1)
+    first = {"arrival": 0, "input": 32, "output": 180}
+    workload = scripted([first, {"arrival": arrival, "input": 4096, "output": 8}], max_batch=4)
+    options = SimOptions(
+        policy="hbm_decode", prefill_write_model=write_model, prefill_transfer_gb_s=.2097152,
+        hours=.0001, warmup_h=0, quantum_s=.05, stack_policy="per_request",
+    )
+    same_stack = simulate(geo, clock, workload, device, options)
+    two_stack_options = replace(options, stacks=2)
+    separate_stacks = simulate(geo, clock, workload, device, two_stack_options)
+    control = simulate(geo, clock, scripted([first], max_batch=4), device, two_stack_options)
+    assert separate_stacks.result["completed"] == 2
+    assert separate_stacks.stack_programs == pytest.approx([4, 512])
+    for metric in ("tpot_m5_ms", "mean_scheduled_tpot_ms"):
+        assert separate_stacks.result[metric] == pytest.approx(control.result[metric])
+        assert same_stack.result[metric] > separate_stacks.result[metric]
+    if write_model == "arrival":
+        assert separate_stacks.result["prefill_decode_pages"] == pytest.approx(512)
+        assert separate_stacks.result["m5_affected_req_frac"] == 0
+        assert separate_stacks.result["m5_arrival_extra_ms"] == 0
+        assert separate_stacks.result["max_step_extra_ms"] == 0
 
 
 def test_lifetime_cli_accepts_timed_prefill_and_rejects_missing_link():

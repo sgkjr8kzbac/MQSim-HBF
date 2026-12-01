@@ -458,13 +458,25 @@ class Simulator(_StorageMixin, _OpsMixin):
             return dt
         return 0.0
 
-    def _quantum(self, n, T, stop=math.inf):
+    def _collect_m5_read_stacks(self, on, read_stacks):
+        """Collect the stacks supplying KV to this set of decoding requests."""
+        read_stacks.update((self.sl_part[on] // self.intra_parts).tolist())
+        if self.opt.prefix_scope == "global":
+            group = self.sl_prefix[on]
+            read_stacks.update((self.e_part[group[group >= 0]] // self.intra_parts).tolist())
+            for slot in on.tolist():
+                read_stacks.update(int(self.e_part[entry]) // self.intra_parts
+                                   for entry in self.sl_prefix_blocks[slot])
+
+    def _quantum(self, n, T, stop=math.inf, *, read_stacks=None):
         """Run n decode steps of length T; requests complete and arrive at their exact step. Returns steps run."""
         t0, done, prefill_q = self.t, 0, 0.0
         while done < n:
             on = self._decode_slots()
             if not len(on):
                 break
+            if read_stacks is not None:
+                self._collect_m5_read_stacks(on, read_stacks)
             k = max(1, min(n - done, int((self.sl_end[on] - self.sl_ctx[on]).min())))
             if self.free_slots and self.blocked != self.drops:
                 arrival = self.stream.next_time()
@@ -559,7 +571,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                     if self._reclaim(part, state=state, target_free=self.compact_free_wm):
                         state = None
 
-    def _m5(self, step, steps):
+    def _m5(self, step, steps, read_stacks):
         programs, erases = float(self.programs.sum()), self.m5_erases
         if not self.multi_stack:
             dp = programs - self.m5_mark[0]
@@ -605,7 +617,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             o = self.opt
             ex = ex_die = ex_bank = 0.0
             mx = mx_die = mx_bank = 0.0
-            for st in range(self.n_stacks):
+            for st in range(self.n_stacks) if read_stacks is None else sorted(read_stacks):
                 if not active[st]:
                     continue
                 load = {"programs": float(dp_s[st]) / steps, "erases": float(de_s[st]) / steps,
@@ -642,6 +654,8 @@ class Simulator(_StorageMixin, _OpsMixin):
         horizon, warm = o.hours * 3600, o.warmup_h * 3600
         next_report, step, stuck = 0.0, None, 0
         scheduled_tpot_ms = None
+        track_read_stacks = (o.m5 != "off" and self.multi_stack and not self.striped_stacks
+                             and not self.weight_entries)
         if warm <= 0:
             self.warm = self._snapshot()
         self._admit_pending()
@@ -685,7 +699,8 @@ class Simulator(_StorageMixin, _OpsMixin):
             stop = min(horizon, warm) if self.warm is None else horizon
             start = self.t
             reader_stacks = self.sl_part[on_now] // self.intra_parts if timed is not None else None
-            steps = self._quantum(n, T, stop)
+            read_stacks = set() if track_read_stacks else None
+            steps = self._quantum(n, T, stop, read_stacks=read_stacks)
             self.n["quanta"] += 1
             self._staging()
             self._flush_reads()  # before the flush: staged pages were read from HBM, not HBF
@@ -697,7 +712,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self.acc["decode_s"] += steps * T
                 self.acc["tpot_s"] += steps * step.tpot_ns / 1e9
                 if timed is not None:
-                    timed.interference(self, step, start, steps, reader_stacks)
+                    timed.interference(self, step, start, steps, reader_stacks, read_stacks)
                     self.m5_mark = (float(self.programs.sum()), self.m5_erases)
                     self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
                     self.acc["m5_average_s"] += steps * timed.mean_control / 1e9
@@ -705,7 +720,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self.acc["m5_die_s"] += steps * self.m5_extra_die / 1e9
                 self.acc["m5_bank_s"] += steps * self.m5_extra_bank / 1e9
                 if timed is None:
-                    self._m5(step, steps)
+                    self._m5(step, steps, read_stacks)
                 self.acc["m5_affected_s"] += steps * T * self.m5_affected_frac
                 if self.m5_any_write:
                     self.acc["m5_active_s"] += steps * T * (1.0 if timed is None else timed.write_step_fraction)

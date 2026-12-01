@@ -42,7 +42,7 @@ class PrefillArrivals:
             for st in range(len(self.written))
         ])
 
-    def interference(self, sim, step, start, steps, reader_stacks):
+    def interference(self, sim, step, start, steps, reader_stacks, read_stacks):
         options = sim.opt
         prefill = self._window(start, sim.t, steps)
         background = np.maximum(0, sim.stack_programs - sim.stack_m5_mark[0] - (self.written - self.mark))
@@ -61,6 +61,8 @@ class PrefillArrivals:
         if options.m5 != "off":
             device = sim.dev
             for stack in np.flatnonzero(active.any(axis=1)):
+                if read_stacks is not None and stack not in read_stacks:
+                    continue
                 load = {"erases": erases[stack] / steps, "wave_banks": sim.row,
                         "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns}
                 profile, average = interference_step_series(
