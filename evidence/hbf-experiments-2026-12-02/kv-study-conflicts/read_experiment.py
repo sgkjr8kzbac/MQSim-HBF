@@ -12,11 +12,10 @@ import time
 
 import numpy as np
 
-from hbf.backends.hbfsim.convert import physical_coords_array
+from hbf.backends.hbfsim.convert import ConvertedBatch, physical_coords_array
 from hbf.backends.hbfsim.run import (
     HbfSimSession, _RefillWindow, extract_hbf_delta, resolve_submit, write_config,
 )
-from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from system_band import add_submit_options
@@ -196,9 +195,15 @@ def read_case(session, geom, n_batch_id, *, context, batch, selection, layout_na
         else:
             physical = None
         if physical is not None and window is not None:
-            phase = [SimpleNamespace(addr=physical[i:i + CFG.batch_pages],
-                                     bytes=sizes[i:i + CFG.batch_pages])
-                     for i in range(0, pcount, CFG.batch_pages)]
+            phase = []
+            for index, start in enumerate(range(0, pcount, CFG.batch_pages)):
+                sl = slice(start, start + CFG.batch_pages)
+                n = len(lpa[sl])
+                phase.append(ConvertedBatch(
+                    0, layer, index, 0, lpa=lpa[sl], op=np.full(n, "R"),
+                    addr=physical[sl], bytes=sizes[sl], cls=np.full(n, "kv"),
+                    useful_bytes=sizes[sl], burst_bytes=sizes[sl], burst_runs=np.ones(n, dtype=np.int32),
+                ))
             refill_stats = window.read_phase(phase)
             refill_ns = sum(ns for ns, _ in refill_stats)
             assert refill_ns + 0.02 >= CFG.read_ns + pcount * CFG.page_bytes / (CFG.stacks * CFG.aggregate_gb_s)

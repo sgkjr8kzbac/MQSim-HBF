@@ -159,6 +159,8 @@ def boundary_report(section, source, dest):
 def lifetime_report(source, dest):
     archive_receipts(source, dest)
     data = load(source / "analysis.json") or load(source / "prefill.json")
+    for path in source.glob("decode-timeseries-*.csv"):
+        (dest / path.name).write_text(path.read_text())
     rows, wear = [], []
     body = ["### P3 问题 3、4 · Mooncake 重放与寿命", ""]
     if data:
@@ -174,10 +176,18 @@ def lifetime_report(source, dest):
         for item in sorted((source / stage).glob("*/summary.csv")):
             for x in csv_rows(item):
                 case, fmt = item.parent.name, x["format"]
+                meta = load(item.with_name("meta.json"))
+                step = meta["options"]["step_ms"]
                 year = x["years_hottest_pe@1e+05"]
-                wear.append(dict(case=case, format=fmt, rate=x["arrival_scale"], max_pe_day=x["max_pec_per_day"],
-                                 years_at_100k=year, completed=x["completed"], output_tokens=x["tokens_total"]))
-                rows.append([fmt.upper(), case, "—", "—", "—", "—",
+                wear.append(dict(case=case, format=fmt, rate=x["arrival_scale"], step_ms=step,
+                                 max_pe_day=x["max_pec_per_day"], years_at_100k=year,
+                                 completed=x["completed"], output_tokens=x["tokens_total"],
+                                 trace_sha256=meta["trace_sha256"]))
+                if stage == "scaled":
+                    label = f"同节点 {float(x['arrival_scale']):.5f}×"
+                else:
+                    label = "PD " + case.removeprefix("pd-").removesuffix(f"-{fmt}")
+                rows.append([fmt.upper(), f"{label} · {step:.2f} ms", "—", "—", "—", "—",
                              f"{float(x['max_pec_per_day']):.2f} P/E/天",
                              f"{float(year):.2f} 年" if year else "未观测到磨损"])
     save(dest / "wear.csv", wear)
@@ -199,7 +209,10 @@ def lifetime_report(source, dest):
         body += [f"P1 的 BF16 pilot 最大相对差为 {error:.6f}%{flag}。拟合系数、训练区间和超出区间的活跃时间占比见分析数据。", ""]
     body += [f"可选 PD 固定步长完成 {npd}/12 组。", ""]
     if data:
-        body += ["[prefill 计算、TPOT 拟合与残差](priority/P3/analysis.json)", ""]
+        evidence = ["[prefill 计算、TPOT 拟合与残差](priority/P3/analysis.json)"]
+        evidence += [f"[{fmt.upper()} 逐点 TPOT](priority/P3/{path.name})" for fmt in perf.FORMATS
+                     if (path := dest / f"decode-timeseries-{fmt}.csv").exists()]
+        body += [" · ".join(evidence), ""]
     if wear:
         body += ["[磨损数据](priority/P3/wear.csv)", ""]
     return body
@@ -239,16 +252,31 @@ def conflicts_report(source, dest):
     save(dest / "read-comparison.csv", rows)
     mixed = source / "mixed"
     results = sorted(mixed.glob("summary-*.csv")) + sorted(mixed.glob("flush-step-b*/result.json"))
+    mixed_diffs = []
     for file in results:
         name = file.parent.name + ".json" if file.suffix == ".json" else file.name
-        (dest / name).write_text(file.read_text())
+        raw = file.read_text()
+        (dest / name).write_text(raw)
+        old_name = file.name if file.suffix == ".csv" else f"{file.parent.name}/{file.name}"
+        old_ref = f"{OLD}/kv-study-405b/sliding-read/mixed/{old_name}"
+        old = subprocess.check_output(["git", "show", old_ref], text=True)
+        if file.suffix == ".csv":
+            before, after = (list(csv.DictReader(raw.splitlines())) for raw in (old, raw))
+        else:
+            before, after = ([json.loads(raw)] for raw in (old, raw))
+        if len(before) != len(after) or any(
+                current.keys() != ref.keys() or any(not equal(str(ref[k]), str(current[k])) for k in ref)
+                for ref, current in zip(before, after)):
+            mixed_diffs.append(name)
     body = ["### P4 问题 5 · 地址布局与读写冲突", "",
-            "读回放沿用旧工作集、布局及地址顺序。表列 128K B8 的重点结果。", ""]
+            "读回放沿用旧工作集、布局及地址顺序。表列 128K B8 固定种子。矩阵为三层设备抽样，重点组回放全 126 层。", ""]
     body += table(["128K B8 方案", "触发物理页 (%)", "读轮放大 (倍)", "旧 fence (µs/层)",
                    "新 fence (µs/层)", "refill (µs/层)"], [
-        [r["case"], r["media_page_pct"], r["round_amplification"],
-         f"{r['old_fence_us']:.3f}", f"{r['fence_us']:.3f}", f"{r['refill_us']:.3f}"]
-        for r in rows if r["group"] == "results-read-full"])
+        [r["case"].removeprefix("128k-b8-").removesuffix("-s97428")
+         + ("（全层）" if r["group"] == "results-read-full" else ""), f"{float(r['media_page_pct']):.2f}",
+         f"{float(r['round_amplification']):.2f}", f"{r['old_fence_us']:.3f}",
+         f"{r['fence_us']:.3f}", f"{r['refill_us']:.3f}"]
+        for r in rows if r["case"].startswith("128k-b8-") and r["case"].endswith("-s97428")])
     diffs = sum(bool(r["mechanism_differences"] or r["fence_differences"]) for r in rows)
     if rows:
         state = "一致" if not diffs else f"存在 {diffs} 个差异点，字段见 CSV"
@@ -257,6 +285,9 @@ def conflicts_report(source, dest):
     if gaps:
         body += ["待补 " + "、".join(gaps) + "。", ""]
     body += [f"可选 B8 完成 {len(results)}/4 份串行口径结果（512、1024 GB/s 与 B8、B12 集中写回）。串行口径在各层之间留有 GPU 计算间隙。", ""]
+    if results:
+        state = "发现差异 " + "、".join(mixed_diffs) if mixed_diffs else "数值与旧存档一致"
+        body += [f"已生成的串行对照{state}。", ""]
     return body
 
 
@@ -279,7 +310,7 @@ def main():
     start, end = (datetime.fromisoformat((source / x).read_text().strip()) for x in ("start", "end"))
     state = "" if args.status == "0" else f"，退出码 {args.status}，表内保留已完成点"
     body += [f"墙钟耗时 {(end-start).total_seconds()/60:.1f} 分钟{state}。", "",
-             f"从仓库根目录运行 bash 加脚本路径，参数为 {section} 和新运行目录。[复现脚本](priority/run.sh)", ""]
+             f"从仓库根目录运行优先实验脚本，参数为 {section} 和运行目录。P3 使用同一目录中的 P1、P2 测点。[复现脚本](priority/run.sh)", ""]
     content = args.readme.read_text()
     marker = "## B3 70B 复刻 Exploring HBF Fig. 3"
     if "## 优先子集（P1–P4）" not in content:

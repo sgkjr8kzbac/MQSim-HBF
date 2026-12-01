@@ -195,6 +195,37 @@ P1 的 BF16 pilot 最大相对差为 0.000000%。拟合系数、训练区间和�
 
 从仓库根目录运行优先实验脚本，参数为 P3 和运行目录。P3 使用同一目录中的 P1、P2 测点。[复现脚本](priority/run.sh)
 
+### P4 问题 5 · 地址布局与读写冲突
+
+读回放沿用旧工作集、布局及地址顺序。表列 128K B8 固定种子。矩阵为三层设备抽样，重点组回放全 126 层。
+
+| 128K B8 方案 | 触发物理页 (%) | 读轮放大 (倍) | 旧 fence (µs/层) | 新 fence (µs/层) | refill (µs/层) |
+| --- | --- | --- | --- | --- | --- |
+| dense-layer_contiguous-lpa | 100.00 | 1.00 | 206.281 | 206.281 | 135.773 |
+| dense-striped_contiguous-lpa | 100.00 | 1.00 | 206.281 | 206.281 | 136.253 |
+| dense-vllm_interleaved-lpa | 100.00 | 2.00 | 337.017 | 337.017 | 266.824 |
+| page_random-striped_contiguous-lpa | 4.99 | 3.73 | 32.618 | 32.618 | 32.618 |
+| page_random-striped_contiguous-plane_rr | 4.99 | 3.73 | 32.795 | 32.795 | 32.795 |
+| page_random-striped_staggered-lpa | 4.99 | 3.77 | 31.079 | 31.079 | 31.079 |
+| page_random-vllm_interleaved-lpa | 4.99 | 4.96 | 40.527 | 40.527 | 40.527 |
+| token_random-striped_contiguous-lpa | 55.93 | 2.00 | 159.211 | 159.211 | 112.089 |
+| token_random-vllm_interleaved-lpa | 55.93 | 3.83 | 292.354 | 292.354 | 199.332 |
+| page_cap-striped_contiguous-lpa（全层） | 4.99 | 1.00 | 12.430 | 12.430 | 12.430 |
+| page_random-striped_contiguous-lpa（全层） | 4.99 | 3.73 | 31.705 | 31.705 | 31.705 |
+| token_random-striped_contiguous-lpa（全层） | 55.93 | 2.00 | 159.295 | 159.295 | 114.456 |
+
+问题 5。完成 51 个配对点，读轮数、触发页比例等机制指标和 fence 计时与旧值一致。不同布局和选页策略的实际补发读时延见表。
+
+[读矩阵逐点对照](priority/P4/read-comparison.csv)
+
+可选 B8 完成 4/4 份串行口径结果（512、1024 GB/s 与 B8、B12 集中写回）。串行口径在各层之间留有 GPU 计算间隙。
+
+已生成的串行对照数值与旧存档一致。
+
+墙钟耗时 2.7 分钟。
+
+从仓库根目录运行优先实验脚本，参数为 P4 和运行目录。P3 使用同一目录中的 P1、P2 测点。[复现脚本](priority/run.sh)
+
 ## B3 70B 复刻 Exploring HBF Fig. 3
 
 **部分完成，暂停于 1024 GB/s、batch 22 的全层回放。** 12 月 1 日 12:35（北京时间）结束该进程。保存了 32 个全层结果，包含旧版八个稠密点、两个近期窗口点及新边界点。1024 GB/s 已完成至 batch 21 的上探与 serial-staged 边界。剩余两种口径的边界和同地址 MQSim 对照待补。暂停前用时 85.6 分钟。
