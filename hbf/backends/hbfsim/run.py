@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import heapq
 import json
+import math
 import subprocess
 import time
 from dataclasses import asdict
@@ -442,6 +444,162 @@ def reorder_read_first(ops: np.ndarray, addrs: np.ndarray) -> tuple[np.ndarray |
     return np.concatenate((r_idx, w_idx)), False
 
 
+SUBMIT_MODES = ("fence", "refill")
+_DELTA_KEYS = ("page_reads", "read_buffer_hits", "read_buffer_misses", "page_programs", "block_erases")
+
+
+def resolve_submit(geom: HbfSimGeometry, submit: str, inflight_pages: int | None, refill_pages: int | None):
+    """Validate the host submission policy; return ``(submit, inflight_pages, refill_pages)``.
+
+    ``fence`` issues each sub-batch whole and waits for all of it before the next one.
+    ``refill`` keeps at most ``inflight_pages`` reads outstanding (default two per plane on every
+    stack, the two cache buffers per bank of OCP section 5.3.1 item 7) and tops the window up
+    whenever ``refill_pages`` of them have completed (default an eighth of the window).
+    """
+    if submit not in SUBMIT_MODES:
+        raise ValueError(f"submit must be one of {SUBMIT_MODES}, got {submit!r}")
+    if submit == "fence":
+        if inflight_pages is not None or refill_pages is not None:
+            raise ValueError("inflight_pages and refill_pages apply only to submit='refill'")
+        return submit, None, None
+    inflight = 2 * geom.total_planes if inflight_pages is None else inflight_pages
+    if type(inflight) is not int or inflight < 1:
+        raise ValueError(f"inflight_pages must be a positive integer, got {inflight_pages!r}")
+    refill = max(1, inflight // 8) if refill_pages is None else refill_pages
+    if type(refill) is not int or not 1 <= refill <= inflight:
+        raise ValueError(f"refill_pages must be an integer in 1..{inflight}, got {refill_pages!r}")
+    return submit, inflight, refill
+
+
+class _RefillWindow:
+    """Completion-driven host submission on one HBFSim session (``submit='refill'``).
+
+    At most ``inflight`` reads are outstanding. Whenever ``refill`` of them have completed, the host
+    tops the window up at the native HBFSim completion time of the read that freed the last needed
+    slot. A read phase (consecutive read-only sub-batches of one step, layer and request class)
+    starts once the previous phase has completed; a sub-batch with writes is issued whole and
+    drained, as under ``submit='fence'``.
+
+    Every submission uses ``frontier=-``: earlier reads keep executing while later ones arrive, and
+    only a submission's arrival advances the session origin (HBFSim observability reference,
+    ``BEGIN`` options). Each submission stays inside one sub-batch, so device deltas are attributed
+    to sub-batches exactly; a sub-batch's time is the advance of the phase's completion front while
+    it was the latest to finish, so the times of a phase sum to its elapsed time.
+    """
+
+    def __init__(self, session: HbfSimSession, inflight: int, refill: int):
+        self.session, self.inflight, self.refill = session, inflight, refill
+        self.origin = 0.0  # session batch origin: the last submission's arrival
+        self.finish = 0.0  # completion time of all work issued so far
+        self.sequence = 0
+        self.peak = 0
+
+    def _submit(self, ops, addrs, nbytes, earliest: float) -> tuple[list[float], dict]:
+        names = [f"s{self.sequence}/{i}" for i in range(len(addrs))]
+        # The protocol prints issue_ns with six decimals: round up so no read starts early.
+        delay = math.ceil(max(0.0, earliest - self.origin) * 1e6) / 1e6
+        tail = f" issue_ns={delay:.6f} duration_ns=0 deps=- stack=-\n"
+        body = "".join(
+            f"TX id={name} target=HBF_PHYSICAL op={op} addr={addr} bytes={nb}{tail}"
+            for name, op, addr, nb in zip(names, ops.tolist(), addrs.tolist(), nbytes.tolist())
+        )
+        digest = _digest(body)
+        batch_id = f"s{self.sequence}"
+        receipt = self.session._send(
+            f"BEGIN {batch_id} {digest} {digest} frontier=- completions=0 observe={','.join(names)}\n"
+            f"{body}END {batch_id}\n"
+        )
+        if receipt.get("result") == "error":
+            raise HbfSimError(receipt.get("message", str(receipt)))
+        if abs(float(receipt.get("batch_origin_ns", 0.0)) - self.origin) > 1e-6:
+            raise HbfSimError(f"Unexpected batch origin {receipt.get('batch_origin_ns')} (expected {self.origin})")
+        self.sequence += 1
+        self.origin = float(receipt["first_issue_ns"])
+        finish = {entry["id"]: float(entry["finish_ns"]) for entry in receipt.get("observed_timings") or ()}
+        if len(finish) != len(names):
+            raise HbfSimError(f"Expected {len(names)} observed timings, got {len(finish)}")
+        return [finish[name] for name in names], extract_hbf_delta(receipt)
+
+    def read_phase(self, batches) -> list[tuple[float, dict]]:
+        """Issue one read phase; return ``(attributed ns, device deltas)`` for each sub-batch."""
+        sizes = np.array([len(b) for b in batches], dtype=np.int64)
+        ends = np.cumsum(sizes)
+        addrs = np.concatenate([b.addr for b in batches])
+        nbytes = np.concatenate([b.bytes for b in batches])
+        ops = np.full(len(addrs), "R")
+        start = self.finish
+        latest = np.full(len(batches), start)
+        deltas = [dict.fromkeys(_DELTA_KEYS, 0) for _ in batches]
+        pending: list[float] = []
+        sent, count, ready = 0, len(addrs), start
+        while sent < count:
+            if sent:
+                for _ in range(min(self.refill, count - sent, len(pending))):
+                    ready = heapq.heappop(pending)
+                while pending and pending[0] <= ready:
+                    heapq.heappop(pending)
+            stop = sent + min(self.inflight - len(pending), count - sent)
+            pos = sent
+            while pos < stop:  # split at sub-batch boundaries
+                owner = int(np.searchsorted(ends, pos, side="right"))
+                end = min(stop, int(ends[owner]))
+                finish, delta = self._submit(ops[pos:end], addrs[pos:end], nbytes[pos:end], ready)
+                latest[owner] = max(latest[owner], max(finish))
+                for key in _DELTA_KEYS:
+                    deltas[owner][key] += delta[key]
+                for t in finish:
+                    heapq.heappush(pending, t)
+                pos = end
+            while pending and pending[0] <= self.origin:  # completed by the (rounded) issue time
+                heapq.heappop(pending)
+            self.peak = max(self.peak, len(pending))
+            sent = stop
+        rows, front = [], start
+        for k in range(len(batches)):
+            advanced = max(front, float(latest[k]))
+            rows.append((advanced - front, deltas[k]))
+            front = advanced
+        self.finish = front
+        return rows
+
+    def host_command(self, finish_ns: float) -> None:
+        """A zone command runs after all issued work and becomes the session origin (HBFSim
+        ``SimulationSession::hbf_zone_operation``); later submissions start from it."""
+        self.origin = finish_ns
+        self.finish = max(self.finish, finish_ns)
+
+    def drain(self, ops, addrs, nbytes) -> tuple[float, dict]:
+        """Issue one sub-batch whole after all earlier work; return its elapsed ns and deltas."""
+        start = self.finish
+        finish, delta = self._submit(ops, addrs, nbytes, start)
+        self.finish = max(start, max(finish))
+        self.peak = max(self.peak, len(addrs))
+        return self.finish - start, delta
+
+
+def _phase_key(batch) -> tuple:
+    """Reads of one step, layer and request class form one phase under ``submit='refill'``."""
+    return batch.step, batch.layer, tuple(np.unique(batch.cls).tolist())
+
+
+def _batch_row(batch, hbfsim_ns: float, read_pages: int, write_pages: int, delta: dict) -> dict:
+    """One ``batches.csv`` row."""
+    return {
+        "step": batch.step,
+        "layer": batch.layer,
+        "subbatch": batch.subbatch,
+        "arrival_ns": batch.arrival_ns,
+        "hbfsim_ns": hbfsim_ns,
+        "read_pages": read_pages,
+        "write_pages": write_pages,
+        "media_page_reads": delta["page_reads"],
+        "read_buffer_hits": delta["read_buffer_hits"],
+        "read_buffer_misses": delta["read_buffer_misses"],
+        "page_programs": delta["page_programs"],
+        "block_erases": delta["block_erases"],
+    }
+
+
 def simulate_batches(
     cfg,
     converted: ConvertedTrace | _TraceConversion,
@@ -459,16 +617,25 @@ def simulate_batches(
     write_replay: bool = False,
     write_order: str | None = None,
     overrides: dict[str, object] | None = None,
+    submit: str = "fence",
+    inflight_pages: int | None = None,
+    refill_pages: int | None = None,
 ) -> tuple[list[dict], list[dict], list[dict], dict]:
-    """Run a ``ConvertedTrace`` through ``hbfsim`` in per-subbatch mode (matching MQSim sub-batches).
+    """Run a ``ConvertedTrace`` through ``hbfsim`` sub-batch by sub-batch.
 
-    Returns ``(batch_rows, layer_rows, step_rows, stats)``.
+    ``submit='fence'`` (the library default, kept for the archived cross-checks) issues each
+    sub-batch whole and waits for it, as MQSim's sub-batches do; ``submit='refill'`` keeps reads
+    flowing under a page window (``resolve_submit``, ``_RefillWindow``). Returns
+    ``(batch_rows, layer_rows, step_rows, stats)``.
     """
     if write_order not in (None, "fifo", "read_first"):
         raise ValueError(f"write_order must be None, 'fifo', or 'read_first', got {write_order!r}")
     streaming = isinstance(converted, _TraceConversion)
     if streaming and (write_replay or collect_completions):
         raise ValueError("HBFSim streaming does not support replay trace export or collecting all completions")
+    submit, inflight_pages, refill_pages = resolve_submit(converted.geometry, submit, inflight_pages, refill_pages)
+    if submit == "refill" and (write_replay or collect_completions):
+        raise ValueError("submit='refill' does not support replay trace export or collecting all completions")
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     binary = Path(binary or build(target="hbfsim")).resolve()
@@ -521,6 +688,14 @@ def simulate_batches(
     ) as session:
         written_zones: set[tuple[int, int, int]] = set()
         reset_seq = 0
+        window = _RefillWindow(session, inflight_pages, refill_pages) if submit == "refill" else None
+        phase: list = []
+
+        def flush_phase():
+            for item, (ns, item_delta) in zip(phase, window.read_phase(phase)):
+                batch_rows.append(_batch_row(item, ns, len(item), 0, item_delta))
+            phase.clear()
+
         for b_idx, batch in enumerate(converted.batches):
             is_write = batch.op == "W"
             write_pages = int(is_write.sum())
@@ -536,6 +711,15 @@ def simulate_batches(
                     reads_by_block[: bc.size] += bc
                 bc_w = np.bincount(block_idx[is_write])
                 progs_by_block[: bc_w.size] += bc_w
+
+            if window is not None:
+                if not write_pages:  # reads join the current phase
+                    if phase and _phase_key(phase[-1]) != _phase_key(batch):
+                        flush_phase()
+                    phase.append(batch)
+                    continue
+                if phase:  # earlier reads go first, before any zone reset of this write
+                    flush_phase()
 
             # HBFSim raw-physical requires host ZONE_INVALIDATE + ZONE_RESET before rewriting
             # page 0 of a previously-written block (triggering page-0 auto-erase on program).
@@ -557,8 +741,11 @@ def simulate_batches(
                             zkey = (s, ch, z)
                             if zkey in written_zones and zkey not in seen_reset:
                                 seen_reset.add(zkey)
-                                session.zone_command("ZONE_INVALIDATE", f"zi_{reset_seq}", stack=s, channel=ch, zone=z)
-                                session.zone_command("ZONE_RESET", f"zr_{reset_seq}", stack=s, channel=ch, zone=z)
+                                for command, prefix in (("ZONE_INVALIDATE", "zi"), ("ZONE_RESET", "zr")):
+                                    zone_receipt = session.zone_command(
+                                        command, f"{prefix}_{reset_seq}", stack=s, channel=ch, zone=z)
+                                    if window is not None:
+                                        window.host_command(float(zone_receipt["finish_ns"]))
                                 reset_seq += 1
                 uniq_blk = np.unique(w_blk)
                 u_z = (uniq_blk % blocks_per_ch).tolist()
@@ -577,33 +764,26 @@ def simulate_batches(
                     send_addr = batch.addr[order]
                     send_bytes = batch.bytes[order]
 
-            receipt = session.run_physical_batch(
-                f"batch_{b_idx}",
-                f"b{b_idx}",
-                send_op,
-                send_addr,
-                send_bytes,
-                completions=collect_completions,
-            )
+            if window is None:
+                receipt = session.run_physical_batch(
+                    f"batch_{b_idx}",
+                    f"b{b_idx}",
+                    send_op,
+                    send_addr,
+                    send_bytes,
+                    completions=collect_completions,
+                )
+                delta = extract_hbf_delta(receipt)
+                elapsed = delta["elapsed_ns"]
+            else:
+                elapsed, delta = window.drain(send_op, send_addr, send_bytes)
             if touched_zones:
                 written_zones.update(touched_zones)
-            delta = extract_hbf_delta(receipt)
-            batch_rows.append({
-                "step": batch.step,
-                "layer": batch.layer,
-                "subbatch": batch.subbatch,
-                "arrival_ns": batch.arrival_ns,
-                "hbfsim_ns": delta["elapsed_ns"],
-                "read_pages": read_pages,
-                "write_pages": write_pages,
-                "media_page_reads": delta["page_reads"],
-                "read_buffer_hits": delta["read_buffer_hits"],
-                "read_buffer_misses": delta["read_buffer_misses"],
-                "page_programs": delta["page_programs"],
-                "block_erases": delta["block_erases"],
-            })
+            batch_rows.append(_batch_row(batch, elapsed, read_pages, write_pages, delta))
             if collect_completions:
                 all_completions.extend(receipt.get("transaction_completions", []))
+        if phase:
+            flush_phase()
         wear = session.wear_snapshot("final")
     wall_s = time.perf_counter() - t0
 
@@ -634,7 +814,11 @@ def simulate_batches(
         "block_counts_programs": int(progs_by_block.sum()),
         "block_counts_erases": int(erases_by_block.sum()),
         "block_counts_blocks": bc_blocks,
+        "submit": submit,
     }
+    if window is not None:
+        stats.update(inflight_pages=inflight_pages, refill_pages=refill_pages,
+                     peak_inflight_pages=window.peak, submissions=window.sequence)
     if write_order == "read_first":
         stats["read_first_fallback_batches"] = read_first_fallback_batches
     if collect_completions:
@@ -653,6 +837,9 @@ def simulate_batches(
         "die_blocking": die_blocking,
         "fine_v1": fine_v1,
         "cls_counts": stats["cls_counts"],
+        "submit": submit,
+        "inflight_pages": inflight_pages,
+        "refill_pages": refill_pages,
     }
     meta_path = directory / "meta.json"
     if meta_path.is_file():

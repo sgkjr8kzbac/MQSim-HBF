@@ -30,7 +30,8 @@ RUN_KEY_MAP = {
     **_section_keys("kv", "model layers heads head_dim context format tensors layout density"),
     **_section_keys("placement", "batch stacks contexts generated check_writes"),
     **_section_keys("backend", "analysis_only hbf_write write_order hbfsim_die_blocking "
-                    "hbfsim_event_timing hbfsim_speed_grade"),
+                    "hbfsim_event_timing hbfsim_speed_grade hbfsim_submit hbfsim_inflight_pages "
+                    "hbfsim_refill_pages"),
     "backend.name": "backend",
     **_section_keys("ext.system", "gpu selection"),
     **_section_keys("ext.kv_terms", "kv_spec select_static reuse query_groups full_tensors"),
@@ -267,7 +268,7 @@ def _resolved_system_ext(gpu_name, options, *, selection=None):
 def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, physical, tensors,
                         plane_groups, prefill_layout, protocol, system, kv_format, requests,
                         check_writes, kv_spec, backend_name, *, hbfsim_die_blocking=None,
-                        hbfsim_event_timing=False, hbfsim_speed_grade=None):
+                        hbfsim_event_timing=False, hbfsim_speed_grade=None, hbfsim_submit=None):
     """Build the structured resolved config dict written to ``config.json`` for every run."""
     from dataclasses import asdict
     from .device.config import topology_name
@@ -341,7 +342,12 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
             if backend_name == "hbfsim" and hbfsim_die_blocking is not None
             else {"name": backend_name}
         ) | ({"hbfsim_event_timing": True} if hbfsim_event_timing else {}) |
-        ({"hbfsim_speed_grade": hbfsim_speed_grade} if hbfsim_speed_grade is not None else {}),
+        ({"hbfsim_speed_grade": hbfsim_speed_grade} if hbfsim_speed_grade is not None else {}) |
+        ({} if hbfsim_submit is None else {
+            "hbfsim_submit": hbfsim_submit[0],
+            **({"hbfsim_inflight_pages": hbfsim_submit[1], "hbfsim_refill_pages": hbfsim_submit[2]}
+               if hbfsim_submit[0] == "refill" else {}),
+        }),
         "ext": {
             "system": None if system is None else _resolved_system_ext(
                 system["gpu"].name, system["options"], selection=system["selection"],
@@ -491,6 +497,11 @@ def summarize_check(directory):
     else:
         time_col = "mqsim_ns"
         backend = "mqsim"
+    # A fence drains each sub-batch (est_batches_ns); HBFSim refill reads a layer continuously (est_ns).
+    stats_path = directory / "statistics.json"
+    submit = json.loads(stats_path.read_text()).get("submit", "fence") if (
+        backend == "hbfsim" and stats_path.is_file()) else "fence"
+    reference = "est_ns" if submit == "refill" else "est_batches_ns"
     comparisons = []
     for ev in ev_rows:
         step = int(ev["step"])
@@ -499,7 +510,8 @@ def summarize_check(directory):
         est_batches = float(est_row["est_batches_ns"]) if est_row.get("est_batches_ns") not in (None, "") else None
         est_ns = float(est_row["est_ns"]) if est_row.get("est_ns") not in (None, "") else None
         bound_ns = float(est_row["bound_ns"]) if est_row.get("bound_ns") not in (None, "") else None
-        rel_err = (est_batches - ev_ns) / ev_ns if (est_batches is not None and ev_ns > 0) else None
+        ref_ns = est_ns if reference == "est_ns" else est_batches
+        rel_err = (ref_ns - ev_ns) / ev_ns if (ref_ns is not None and ev_ns > 0) else None
         comparisons.append({
             "step": step,
             "read_pages": int(ev["read_pages"]),
@@ -512,5 +524,7 @@ def summarize_check(directory):
     summary = {"directory": str(directory.resolve()), "steps": comparisons}
     if backend != "mqsim":
         summary["backend"] = backend
+        summary["submit"] = submit
+        summary["reference"] = reference
     (directory / "check.json").write_text(json.dumps(summary, indent=2) + "\n")
     return summary

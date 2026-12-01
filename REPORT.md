@@ -179,7 +179,7 @@
 | 核对 | 结果 | 来源 |
 |---|---|---|
 | rounds 对 MQSim（读时间） | 校准范围内误差 −4.7% 到 0，从不高于 MQSim；tR = 2,048 ns 的稠密读低估 5.3% | 第 2 阶段 A，[evidence/time-calibration.csv](evidence/time-calibration.csv)、[evidence/phase2a/mqsim-confirm.csv](evidence/phase2a/mqsim-confirm.csv) |
-| 三个后端的读时间 | 15 个点 HBFSim/MQSim 为 0.90–1.01，中位数 0.943；rounds 在两者之间（稠密 128K：MQSim 1.32 ms、rounds 1.26 ms、HBFSim 1.20 ms）。差距来自 tR 4,000/4,096、子批栅栏和 MQSim 的 ONFI 半双工总线，是规范留白处的建模假设，作为误差带报告 | R9、R16，[evidence/r9-phase2a-3way.csv](evidence/r9-phase2a-3way.csv) |
+| 三个后端的读时间 | 15 个点 HBFSim/MQSim 为 0.90–1.01，中位数 0.943；rounds 在两者之间（稠密 128K：MQSim 1.32 ms、rounds 1.26 ms、HBFSim 1.20 ms）。差距来自 tR 4,000/4,096、子批栅栏和 MQSim 的 ONFI 半双工总线，是规范留白处的建模假设，作为误差带报告。以上都按子批整批等待；HBFSim 改为按完成补发（12-01 起 `hbf run` 的默认）后，稠密 128K 为 1.058 ms，是理想下界的 99.1%，低于 rounds 的整层估算 `est_ns` 1.136 ms | R9、R16，[evidence/r9-phase2a-3way.csv](evidence/r9-phase2a-3way.csv) |
 | 每块计数 | MQSim 与前端逐块 `(R, W, E)` 完全一致；HBFSim 的 `block_counts.csv` 与 MQSim 逐块一致 | R6、R7、R15 |
 | 寿命模型 | MQSim 缩小参数核对的 P/E 与刷新比误差 0.00%–4.04%；全尺寸事件模拟与解析值差约 3%–10% | R6，[evidence/r6-mqsim-verify.csv](evidence/r6-mqsim-verify.csv) |
 | 多 stack | 4 stack 条带与 4,096 bank 单 stack 的 TPOT 差 < 1e-6；MQSim 按 stack 拆开跑与 rounds 差 < 8%；HBFSim N = 1/2/4 读页数完全一致 | R11.5 |

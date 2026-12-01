@@ -172,7 +172,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
              protocol=None, system=None, kv_format=None, requests=None, check_writes=False, kv_spec=None,
              skip_trace_files=False, hbf_write=False, write_order=None,
              weights="hbm", weight_hbf_frac=None, weight_hbf_layers=None, model=None, stacks=1,
-             backend=None, hbfsim_die_blocking=True, hbfsim_event_timing=False, hbfsim_speed_grade=None):
+             backend=None, hbfsim_die_blocking=True, hbfsim_event_timing=False, hbfsim_speed_grade=None,
+             hbfsim_submit="refill", hbfsim_inflight_pages=None, hbfsim_refill_pages=None):
     """Schedule the accesses, write the mechanism analysis (with read-time estimates), and run
     MQSim or HBFSim unless running rounds-only (``backend='rounds'`` or ``binary is None``).
 
@@ -201,6 +202,9 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             if hbfsim_geom.channels_per_stack > max_channels:
                 raise ValueError(f"HBFSim grade {grade} allows at most {max_channels} host channels per stack; "
                                  f"the selected topology has {hbfsim_geom.channels_per_stack}")
+        from .backends.hbfsim.run import resolve_submit
+        hbfsim_submit, hbfsim_inflight_pages, hbfsim_refill_pages = resolve_submit(
+            hbfsim_geom, hbfsim_submit, hbfsim_inflight_pages, hbfsim_refill_pages)
         if binary is None:
             raise ValueError("backend='hbfsim' requires the compiled hbfsim binary")
     else:
@@ -336,6 +340,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         effective_backend,
         hbfsim_die_blocking=hbfsim_die_blocking if is_hbfsim else None,
         hbfsim_event_timing=hbfsim_event_timing, hbfsim_speed_grade=hbfsim_speed_grade,
+        hbfsim_submit=(hbfsim_submit, hbfsim_inflight_pages, hbfsim_refill_pages) if is_hbfsim else None,
     ))
     meta_doc = {
         "shape": asdict(shape), "layout": layout_name,
@@ -438,19 +443,28 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             match_core_bw=True,
             initial_free_blocks_erased=True,
             write_order=write_order,
+            submit=hbfsim_submit, inflight_pages=hbfsim_inflight_pages, refill_pages=hbfsim_refill_pages,
         )
         _, h_layers, h_steps, stats = result
         est_by_step = {row["step"]: row for row in step_rows if row.get("group", 1) == 1}
+        refill = hbfsim_submit == "refill"
+        # A fence drains every sub-batch, as MQSim does (est_batches_ns); refill keeps a layer's
+        # reads flowing, which the whole-layer estimate (est_ns) describes.
+        reference = "est_ns" if refill else "est_batches_ns"
+        submit_text = (f"按完成补发：最多 {hbfsim_inflight_pages} 页在途，每完成 {hbfsim_refill_pages} 页补发一次，"
+                       "每层每类读完再开始下一段" if refill else
+                       f"整批等待：每个子批最多 {cfg.batch_pages} 页，全部完成后发下一批")
         report += ["## HBFSim", "",
-                   f"HBFSim 用时 {stats['wall_seconds']:.3f} s（die 阻塞：{'开' if hbfsim_die_blocking else '关'}）。", "",
-                   "| Step | 读页 | HBFSim ns | rounds 估算 ns | 理想 HBF ns |",
+                   f"HBFSim 用时 {stats['wall_seconds']:.3f} s（die 阻塞：{'开' if hbfsim_die_blocking else '关'}；"
+                   f"提交方式：{submit_text}）。", "",
+                   f"| Step | 读页 | HBFSim ns | rounds 估算 ns（`{reference}`） | 理想 HBF ns |",
                    "|---:|---:|---:|---:|---:|"]
         for row in h_steps:
             if row["step"] == -1:
                 report.append(f"| −1（prefill 写，不计入读） | 0 | {row['hbfsim_ns']:.1f} | — | — |")
                 continue
             est_r = est_by_step.get(row["step"], {})
-            est_ns = est_r.get("est_batches_ns")
+            est_ns = est_r.get(reference)
             bound_ns = est_r.get("bound_ns")
             report.append(
                 f"| {row['step']} | {row['read_pages']} | {row['hbfsim_ns']:.1f} | "
@@ -458,8 +472,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
                 f"{'—' if bound_ns is None else f'{bound_ns:.0f}'} |"
             )
         if hbfsim_event_timing:
-            report.extend(["", f"原生 {cfg.stacks} 栈，UCIe 档位 {hbfsim_geom.speed_grade}。"
-                           f"每个全局子批最多 {cfg.batch_pages} 页，完成后发下一批。", ""])
+            report.extend(["", f"原生 {cfg.stacks} 栈，UCIe 档位 {hbfsim_geom.speed_grade}。{submit_text}。", ""])
             append_system_result({(r["step"], r["layer"]): r["hbfsim_ns"] for r in h_layers})
     (directory / "report.md").write_text("\n".join(report) + "\n")
     return result
@@ -568,6 +581,15 @@ def build_run_parser(prog="python -m hbf run"):
                         help="HBFSim only: stream reads on all HBF stacks and use event latency for system TPOT")
     parser.add_argument("--hbfsim-speed-grade", type=int, choices=(1, 2, 3),
                         help="HBFSim only: override the UCIe speed grade independently of NAND channel bandwidth")
+    parser.add_argument("--hbfsim-submit", choices=("refill", "fence"), default=None,
+                        help="HBFSim only: host read submission. refill (default) keeps a page window in flight "
+                             "and tops it up as reads complete; fence issues each --batch-pages sub-batch and "
+                             "waits for all of it, as MQSim does")
+    parser.add_argument("--hbfsim-inflight-pages", type=int,
+                        help="HBFSim refill only: reads in flight (default two per plane on every stack, the "
+                             "two cache buffers per bank of OCP section 5.3.1)")
+    parser.add_argument("--hbfsim-refill-pages", type=int,
+                        help="HBFSim refill only: completed reads that trigger a top-up (default 1/8 of the window)")
     parser.add_argument("--output", type=Path)
     device = parser.add_argument_group("device parameters (defaults from hbf/configs/parameters.json; the OCP "
                                        "spec leaves them product specific)")
@@ -686,6 +708,12 @@ def resolve_backend(args, *, check_mode=False):
     if (getattr(args, "hbfsim_event_timing", False) or getattr(args, "hbfsim_speed_grade", None) is not None
         ) and backend != "hbfsim":
         raise ValueError("--hbfsim-event-timing and --hbfsim-speed-grade require --backend hbfsim")
+    submit_flags = [getattr(args, name, None) for name in
+                    ("hbfsim_submit", "hbfsim_inflight_pages", "hbfsim_refill_pages")]
+    if any(flag is not None for flag in submit_flags) and backend != "hbfsim":
+        raise ValueError("--hbfsim-submit, --hbfsim-inflight-pages and --hbfsim-refill-pages require --backend hbfsim")
+    if getattr(args, "hbfsim_submit", None) == "fence" and any(flag is not None for flag in submit_flags[1:]):
+        raise ValueError("--hbfsim-inflight-pages and --hbfsim-refill-pages apply only to --hbfsim-submit refill")
     return backend
 
 
@@ -861,7 +889,9 @@ def configure(args):
             "weight_hbf_layers": args.weight_hbf_layers, "model": model, "stacks": args.stacks,
             "backend": backend,
             "hbfsim_die_blocking": True if die_blocking is None else bool(die_blocking),
-            "hbfsim_event_timing": native, "hbfsim_speed_grade": args.hbfsim_speed_grade}
+            "hbfsim_event_timing": native, "hbfsim_speed_grade": args.hbfsim_speed_grade,
+            "hbfsim_submit": args.hbfsim_submit or "refill", "hbfsim_inflight_pages": args.hbfsim_inflight_pages,
+            "hbfsim_refill_pages": args.hbfsim_refill_pages}
 
 
 SUBCOMMANDS = ("run", "sweep", "lifetime", "check", "system", "interference")
@@ -912,10 +942,11 @@ def _main_run(argv, *, force_mqsim=False):
         summary = summarize_check(directory)
         time_col = "hbfsim_ns" if summary.get("backend") == "hbfsim" else "mqsim_ns"
         label = "hbfsim" if time_col == "hbfsim_ns" else "mqsim"
+        reference = summary.get("reference", "est_batches_ns")
         for row in summary["steps"]:
             err = "n/a" if row["rel_error"] is None else f"{row['rel_error'] * 100:+.2f}%"
             print(f"step {row['step']}: {label}={row[time_col]:.0f} ns  "
-                  f"est_batches={row['est_batches_ns']} ns  err={err}")
+                  f"{reference.removesuffix('_ns')}={row[reference]} ns  err={err}")
     print(directory.resolve())
     return directory
 

@@ -14,6 +14,7 @@
 
 - **第 5 阶段计划内的功能已实现并通过审查；实验方案定下来后按需补代码**（R10–R14 最后一轮修正任务原文和审查结果见 [8.1 节](#81-最后一轮修正已完成)）。master 已快进到包含全部内容的最新提交，以后以 master 为主线（2.1 节）。
 - **11-30 更新**：代码审查（60 项精简加 F1–F7 修复，记录在 [code-review.md](code-review.md)）已合进 master；与用户讨论后调整了后端分工（rounds 为主力、HBFSim 为读路径的首选事件级核对、MQSim 为保守端对照并负责写路径核对），第 6 阶段 R15–R17（[design/phase6-plan.md](design/phase6-plan.md)：按列存储转换器与每块计数、`--backend hbfsim` 接入、文档更新与 `scripts/knee_summary.py`）已在 `refactor/modular` 完成。
+- **12-01 更新**：用户本地在 `tmp/hbf-experiments-2026-12-01` 上做了 70B/405B 两波实验（审查意见见与用户的讨论：整批等待把四栈读带宽压到约 63%、TPOT 用 serial + staged 偏保守、寿命实验的负载超过单节点 prefill 能力）。云端据此在 `claude/gallant-maxwell-x9sgi0` 上：拣入用户的 HBFSim 事件时钟提交（`--hbfsim-event-timing`、`--hbfsim-speed-grade`、流式转换），并给 HBFSim 后端加了按完成补发（`--hbfsim-submit refill`，`hbf run`/`hbf check` 默认；库函数 `simulate_batches` 默认仍是 `fence`，旧脚本结果不变）。补发在 405B 128K batch 8 第 0 层上逐 ns 复现了用户存档的数值（整批等待 513,655.318 ns、补发 335,513.166 ns）。rounds 不用改：TPOT 用的 `est_ns` 本来就是整层连续读出，只有 `est_batches_ns` 按子批。
 - 代码阶段之后有两件事：
   1. 整理文档：README、PLAN 已于 11-30 更新，`docs/local-runs.md` 已在代码审查里改正；REPORT 已于 11-30 拆分（8.3 节第 3 条）；
   2. **与用户讨论五项实验怎么跑**（讨论清单见 [8.4 节](#84-实验方案讨论清单代码完成后与用户讨论)）。用户明确要求：代码完成前不写实验方案、不跑大实验。
@@ -331,7 +332,7 @@ README 第 2 节有 mermaid 架构图，第 3 节逐项标注了机制来源：�
 | 后端 | 位置 | 用途 |
 |---|---|---|
 | 轮数模型 | `hbf/backends/rounds/` | **主力快速路径**：全部参数扫描、读轮数、利用率、MOCS/64 B/UCIe 协议约束、读时间估计（位于 HBFSim 与 MQSim 之间） |
-| HBFSim | `hbf/backends/hbfsim/`，固定提交 `8ab183c`，补丁 `0001-die-blocking`、`0002-relax-geometry-limits` | **读路径的首选事件级计时核对**（单 stack 与多 stack，内存约 0.4 GB，比 MQSim 快 5–15 倍；写路径核对仍用 MQSim）；支持 R15 按列转换与每块 `(R, W, E)` 计数、R16 `--backend hbfsim` 与主机侧 `read_first` |
+| HBFSim | `hbf/backends/hbfsim/`，固定提交 `8ab183c`，补丁 `0001-die-blocking`、`0002-relax-geometry-limits` | **读路径的首选事件级计时核对**（单 stack 与多 stack，内存约 0.4 GB，比 MQSim 快 5–15 倍；写路径核对仍用 MQSim）；支持 R15 按列转换与每块 `(R, W, E)` 计数、R16 `--backend hbfsim` 与主机侧 `read_first`；12-01 加入按完成补发（`--hbfsim-submit`，`hbf run` 默认）和用户的原生多栈事件时钟（`--hbfsim-event-timing`） |
 | MQSim-HBF | Python 驱动在 `hbf/backends/mqsim/`；上游源码在 `hbf/mqsim/`，固定提交 `51f0f2d` 记在 `hbf/mqsim.commit`（另有 `hbf/mqsim.sha256`）；补丁见 `hbf/patches/series` | **保守端对照**（ONFI 半双工），继续承担设备实际每块 `(R, W, E)` 计数（`T-HBFW4`）与设备内读优先调度（`write_order=read_first`）。1,024 plane 每进程约 4.2 GB |
 
 **MQSim 补丁**：
@@ -696,7 +697,8 @@ README 和 PLAN 由云端更新，这一轮不用改。
 - **AIC 查表**只覆盖 vllm 0.24.0 和 B200/H100/H200。权重放 HBF 的线性层仍用 roofline，因为 AIC 的 GEMM 表假设权重在 HBM。
 - **REPORT 中重构前的数字**用旧默认配置，需要 tag 复现。
 - **FLINT 对照的口径差异**：我们 dense 70B 的刷新周期比 FLINT dense 短很多，原因未查（6.5 节）。
-- **TPOT 只用 rounds 的读时间**：`hbf run` 选 MQSim 或 HBFSim 时，事件级读时间只在报告里并排列出，不进入 TPOT（README 第 4 节有手动换算方法）。
+- **TPOT 默认只用 rounds 的读时间**：`hbf run` 选 MQSim 或 HBFSim 时，事件级读时间只在报告里并排列出，不进入 TPOT（README 第 4 节有手动换算方法）；12-01 起 HBFSim 加 `--hbfsim-event-timing` 时 TPOT 改用 HBFSim 的逐层时间。
+- **MQSim 仍按子批整批等待**：MQSim 的到达时刻在轨迹里预先排好（子批间隔 `interval_ns`），做不了按完成补发；和 HBFSim 补发结果比较时，MQSim 一侧要对照 `est_batches_ns`，HBFSim 一侧对照 `est_ns`。
 - **快照路径里 `--write-order` 不起作用**：子批全读或全写且依次执行，读优先只在写干扰脚本里起作用（README 第 4 节）。
 - **MQSim 写入运行不检查子批重叠**：开 `--hbf-write` 时，写子批超过 100 ms 的话，读可能越过同一页的写而不报错；目前的实验碰不到（phase6-plan 第三节）。
 

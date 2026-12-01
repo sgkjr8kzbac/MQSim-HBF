@@ -223,7 +223,12 @@ def test_hbf_run_and_check_hbfsim_end_to_end(hbfsim_bin_or_skip, tmp_path):
     report = (out_check / "report.md").read_text(encoding="utf-8")
     assert "## HBFSim" in report
     cfg_json = json.loads((out_check / "config.json").read_text(encoding="utf-8"))
-    assert cfg_json["backend"] == {"name": "hbfsim", "hbfsim_die_blocking": True}
+    assert cfg_json["backend"] == {
+        "name": "hbfsim", "hbfsim_die_blocking": True,
+        "hbfsim_submit": "refill", "hbfsim_inflight_pages": 2048, "hbfsim_refill_pages": 256,
+    }
+    assert chk["submit"] == "refill" and chk["reference"] == "est_ns"
+    assert "按完成补发" in report
 
     # --no-hbfsim-die-blocking switch turns off die blocking.
     out_nodb = tmp_path / "run-nodb"
