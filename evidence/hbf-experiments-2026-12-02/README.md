@@ -7,7 +7,7 @@
 | A | 构建、接口迁移、405B 复现门槛 | 1–2 小时 | 9.7 分钟 |
 | B1 | rounds、上游计时、段级寿命回归 | 1–3 小时 | 12.4 分钟 |
 | B2 | 70B 三档事件计时 | 0.5–1.5 小时 | 17.9 分钟 |
-| B3 | 70B Fig. 3 和后端抽查 | 1–3 小时 | 待跑 |
+| B3 | 70B Fig. 3 和后端抽查 | 1–3 小时 | 已运行 85.6 分钟，部分完成 |
 | B4 | 405B BF16 主网格 | 2–5 小时 | 待跑 |
 | B5 | KV 格式和近期窗口 | 1–3 小时 | 待跑 |
 | B6 | TPOT 与容量 | 2–4 小时 | 待跑 |
@@ -88,4 +88,28 @@ bash "$d/hbfsim-event-timing/run.sh" /path/to/new/b2-run
 python "$d/hbfsim-event-timing/summarize.py" /path/to/new/b2-run /path/to/new/summary
 ```
 
-B3–B9、C1–C7 待完成。
+## B3 70B 复刻 Exploring HBF Fig. 3
+
+**部分完成，暂停于 1024 GB/s、batch 22 的全层回放。** 12 月 1 日 12:35（北京时间）结束该进程。保存了 32 个全层结果，包含旧版八个稠密点、两个近期窗口点及新边界点。1024 GB/s 已完成至 batch 21 的上探与 serial-staged 边界。剩余两种口径的边界和同地址 MQSim 对照待补。暂停前用时 85.6 分钟。
+
+| NAND 上限 (GB/s/栈) | TPOT 口径 | 最大达标 batch | 达标 TPOT (ms) | 下一个 batch TPOT (ms) | 空余 HBF (GiB) |
+|---:|---|---:|---:|---:|---:|
+| 384 | serial-staged | 3 | 96.899 | 107.345 | 1815.26 |
+| 384 | prefetch1-staged | 6 | 95.501 | 100.623 | 1783.26 |
+| 384 | serial-stream | 4 | 93.923 | 100.474 | 1803.26 |
+| 512 | serial-staged | 5 | 98.486 | 107.184 | 1795.26 |
+| 512 | prefetch1-staged | 10 | 97.826 | 102.314 | 1743.26 |
+| 512 | serial-stream | 8 | 97.694 | 103.293 | 1763.26 |
+| 768 | serial-staged | 7 | 93.620 | 100.529 | 1775.26 |
+| 768 | prefetch1-staged | 15 | 97.449 | 100.782 | 1695.26 |
+| 768 | serial-stream | 15 | 98.981 | 102.402 | 1695.26 |
+| 1024 | serial-staged | 9 | 94.933 | 100.731 | 1755.26 |
+
+[逐点新旧对照及全层回放结果](exploring-fig3-70b/partial/cases.csv) · [前三档边界](exploring-fig3-70b/partial/boundaries.csv)
+
+```sh
+bash "$d/exploring-fig3-70b/run.sh" /path/to/new/b3-run
+python "$d/exploring-fig3-70b/summarize.py" /path/to/b3-run/results /path/to/new/summary --partial
+```
+
+B4–B9、C1–C7 待完成。

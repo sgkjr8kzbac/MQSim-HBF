@@ -1,0 +1,144 @@
+{
+  "case": "dense-1024-b17",
+  "mode": "dense",
+  "requested_recent_fraction": 1.0,
+  "context": 32768,
+  "subbatch_pages": 8192,
+  "device": {
+    "channels": 16,
+    "chips": 1,
+    "dies": 1,
+    "planes": 64,
+    "page_bytes": 4096,
+    "sector_bytes": 512,
+    "pages_per_block": 256,
+    "blocks_per_plane": 512,
+    "read_ns": 4096,
+    "program_ns": 100000,
+    "erase_ns": 1000000,
+    "op_ratio": 0.07,
+    "gc_threshold": 0.05,
+    "aggregate_gb_s": 1024,
+    "transfer_rate": 1000,
+    "pcie_lane_gb_s": 256,
+    "pcie_lanes": 16,
+    "queue_depth": 65535,
+    "queue_fetch": 65535,
+    "batch_pages": 8192,
+    "interval_ns": 100000000,
+    "cmd_ns": 290,
+    "rb_ns": 20,
+    "host_ns": 1,
+    "suspend": "NONE",
+    "suspend_ns": 100000,
+    "suspend_threshold_ns": 100000,
+    "scheduler": "PRIORITY_OUT_OF_ORDER",
+    "onfi": null,
+    "plane_rule": "independent",
+    "dbsy_ns": null,
+    "coalesce_ns": 1,
+    "read_plane_ns": 0,
+    "cache_read": true,
+    "address_map": "ocp",
+    "stacks": 4,
+    "stack_interleave": "page"
+  },
+  "hbf_usable_pages": 499289600,
+  "hbf_resident_pages": 59686701,
+  "hbf_high_page": 60129280,
+  "weights": {
+    "mode": "split",
+    "model": "llama-3.1-70b",
+    "base_local": 11272192,
+    "total_pages": 15040512,
+    "per_stack_pages": 3760128,
+    "total_hbf_bytes": 61605937152.0,
+    "decode_hbf_bytes": 61605937152.0,
+    "hbf_frac": 0.43659711075441415,
+    "hbm_frac": 0.5634028892455859,
+    "include_lm_head": true,
+    "resident": [
+      [
+        45088768,
+        60129280
+      ]
+    ]
+  },
+  "system": {
+    "kv_bytes_per_request": 10737418240,
+    "hbm_tier_bytes_per_request": 0,
+    "model": "llama-3.1-70b",
+    "gpu": "b200",
+    "batch": 17,
+    "analysis_batch": 17,
+    "stacks": 4,
+    "all_stacks": true,
+    "weights_in_trace": true,
+    "hbf_timing": "hbfsim",
+    "kv_format": "bf16",
+    "selection": "static",
+    "context": 32768
+  },
+  "submit": "refill",
+  "speed_grade": 2,
+  "aic": {
+    "aic_commit": "6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39",
+    "aic_framework": "vllm",
+    "aic_version": "0.24.0",
+    "aic_gpu": "b200_sxm",
+    "aic_hbm_bw_scale": 0.5,
+    "aic_fallbacks": [
+      "weights=split: HBF-resident linear layers use roofline compute/HBM split (AIC GEMM tables assume all weights reside in HBM)"
+    ]
+  },
+  "hbm_required_gb": 83.499588096,
+  "result": {
+    "step": 0,
+    "tpot_hbf_est_ns": 145058695.976686,
+    "tpot_hbf_bound_ns": 144928837.63831407,
+    "tpot_hbm_ns": 100437018.30925876,
+    "tokens_per_s_hbf": 117.19393922259069,
+    "tokens_per_s_hbf_bound": 117.29894669013615,
+    "tokens_per_s_hbm": 169.26030149217263,
+    "hbf_over_hbm": 1.444275212651487,
+    "hbf_over_hbm_bound": 1.442982279621834,
+    "gpu_ns": 84848709.63831407,
+    "hbf_read_est_ns": 60209986.338371925,
+    "hbf_read_bound_ns": 60080128.0,
+    "hbf_wait_share": 0.41711136464907395,
+    "hbf_wait_share_bound": 0.41658652118386474,
+    "hbm_fits": false,
+    "hbm_fits_hbf": true
+  },
+  "tpot_band_ms": {
+    "serial-staged": 145.058695976686,
+    "prefetch1-staged": 94.44483773023201,
+    "serial-stream": 88.01616157668597
+  },
+  "hbm_fit_by_mode": {
+    "serial-staged": {
+      "hbf_fits_hbm": true,
+      "hbm_fit_message": "",
+      "effective_hbm_gb": 90.0,
+      "hbm_staging_gb": 3.992977408,
+      "hbm_required_gb": 83.499588096
+    },
+    "prefetch1-staged": {
+      "hbf_fits_hbm": true,
+      "hbm_fit_message": "",
+      "effective_hbm_gb": 90.0,
+      "hbm_staging_gb": 7.985954816,
+      "hbm_required_gb": 87.492565504
+    },
+    "serial-stream": {
+      "hbf_fits_hbm": true,
+      "hbm_fit_message": "",
+      "effective_hbm_gb": 90.0,
+      "hbm_staging_gb": 0.0,
+      "hbm_required_gb": 79.506610688
+    }
+  },
+  "hbf_read_pages": 59604992,
+  "kv_read_pages": 44564480,
+  "weight_read_pages": 15040512
+}
