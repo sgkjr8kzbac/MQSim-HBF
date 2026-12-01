@@ -9,6 +9,7 @@ import csv
 import functools
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -664,12 +665,45 @@ def _hbf_split_linear_ns(model, eff_gpu, batch, weight_split, hbm_pre, hbm_post,
     return pre, post, head
 
 
-def evaluate(layer_rows, model, gpu, options, meta):
+def _validate_event_layer_times(event_layer_times, steps, weight_split):
+    """Validate HBFSim decode durations against every layer which reads HBF."""
+    if not isinstance(event_layer_times, Mapping):
+        raise ValueError("HBFSim layer times must map (step, layer) to nanoseconds")
+    requires_reads = {
+        (step, layer): row["burst_bytes"] > 0 or weight_split.layer_hbf_bytes[layer] > 0
+        for step, rows in steps.items() for layer, row in enumerate(rows)
+    }
+    if weight_split.lm_head_hbf_bytes > 0:
+        requires_reads.update({(step, len(rows)): True for step, rows in steps.items()})
+    validated = {}
+    for key, value in event_layer_times.items():
+        if not isinstance(key, tuple) or len(key) != 2:
+            raise ValueError(f"Expected an HBFSim (step, layer) key, got {key!r}")
+        step, layer = _count(key[0], "HBFSim step"), _count(key[1], "HBFSim layer")
+        if (step, layer) not in requires_reads:
+            raise ValueError(f"Unexpected HBFSim timing for step {step}, layer {layer}")
+        ns = _number(value, f"HBFSim timing for step {step}, layer {layer}")
+        if ns == 0 and requires_reads[step, layer]:
+            raise ValueError(f"HBFSim timing for step {step}, layer {layer} must be positive for HBF reads")
+        validated[step, layer] = ns
+    for (step, layer), required in requires_reads.items():
+        if (step, layer) not in validated:
+            if required:
+                raise ValueError(f"Missing HBFSim timing for step {step}, layer {layer}")
+            validated[step, layer] = 0
+    return validated
+
+
+def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
     """Per-layer and per-step decode times for compute batch B (see SystemResult).
 
-    ``layer_rows`` are the group 1 analysis rows of one stack (analysis batch b = ceil(B / N)); demand
-    terms scale by B / b, HBF times do not (stacks read in parallel). ``meta`` holds batch, stacks,
-    analysis_batch, selection, kv_format, kv_bytes_per_request and hbm_tier_bytes_per_request.
+    ``layer_rows`` are group 1 analysis rows of one stack (analysis batch b = ceil(B / N)) or of the
+    full batch (b = B when meta.all_stacks is true). Demand terms scale by B / b; HBF times use
+    parallel stack time. ``meta`` also holds selection, kv_format, kv_bytes_per_request and
+    hbm_tier_bytes_per_request.
+    If supplied, ``event_layer_times`` maps (step, layer) to HBFSim durations in nanoseconds,
+    including layer=model.layers for an HBF-resident LM head. The trace must include HBF weight reads.
+    These times replace the analytical estimate, while bound_ns stays analytical.
     """
     raw_meta = dict(meta)
     meta = system_meta(meta)
@@ -683,6 +717,8 @@ def evaluate(layer_rows, model, gpu, options, meta):
     )
     has_hbf_weights = weight_split.has_hbf_weights
     weights_in_trace = bool(raw_meta.get("weights_in_trace", False))
+    if event_layer_times is not None and has_hbf_weights and not weights_in_trace:
+        raise ValueError("HBFSim timing requires HBF weight reads in the trace")
     lm_head_rows = {}
     if weights_in_trace:
         filtered = []
@@ -697,6 +733,8 @@ def evaluate(layer_rows, model, gpu, options, meta):
     eff_gpu = pkg.gpu
     batch, scale = meta["batch"], meta["batch"] / meta["analysis_batch"]
     steps_dict = _steps(layer_rows, model.layers)
+    if event_layer_times is not None:
+        event_layer_times = _validate_event_layer_times(event_layer_times, steps_dict, weight_split)
 
     # Capacity check (R13.5 + R14.5).
     def _layer_kv_burst(row, layer_idx):
@@ -815,8 +853,9 @@ def evaluate(layer_rows, model, gpu, options, meta):
             # Shared link: KV of the whole batch, plus the layer's resident weights when the trace holds them.
             link_bytes_l = kv_burst_l * scale + (weight_split.layer_hbf_bytes[layer]
                                                  if (weights_in_trace and has_hbf_weights) else 0.0)
+            est = row["est_ns"] if event_layer_times is None else event_layer_times[step, layer]
             kv_est, kv_bound = _apply_shared_link_floor(
-                row["est_ns"], row["bound_ns"], link_bytes_l, pkg.shared_link_gb_s,
+                est, row["bound_ns"], link_bytes_l, pkg.shared_link_gb_s,
             )
 
             w_est = w_bound = pre_share = 0.0
@@ -837,15 +876,16 @@ def evaluate(layer_rows, model, gpu, options, meta):
         w_lm_by_kind = {"est": 0.0, "bound": 0.0}
         if has_hbf_weights and weight_split.lm_head_hbf_bytes > 0.0:
             lm_row = lm_head_rows.get(step)
-            if lm_row is not None:
-                lm_est, lm_bound = _apply_shared_link_floor(
-                    _number(lm_row.get("est_ns"), "est_ns", optional=True),
-                    _number(lm_row["bound_ns"], "bound_ns"),
-                    weight_split.lm_head_hbf_bytes,
-                    pkg.shared_link_gb_s,
-                )
-            else:
+            if lm_row is None:
                 lm_est, lm_bound, _ = weight_hbf_time_ns(weight_split.lm_head_hbf_bytes, include_layer_overhead=True)
+            else:
+                lm_est = _number(lm_row.get("est_ns"), "est_ns", optional=True)
+                lm_bound = _number(lm_row["bound_ns"], "bound_ns")
+            if event_layer_times is not None:
+                lm_est = event_layer_times[step, model.layers]
+            lm_est, lm_bound = _apply_shared_link_floor(
+                lm_est, lm_bound, weight_split.lm_head_hbf_bytes, pkg.shared_link_gb_s,
+            )
             w_lm_by_kind = {"est": lm_est, "bound": lm_bound}
 
         attn = [term["attn_staged_ns" if options.staged else "attn_ns"] for term in terms]
@@ -963,6 +1003,8 @@ def evaluate(layer_rows, model, gpu, options, meta):
         "hbf_fits_hbm": cap.fits,
         "hbm_fit_message": cap.message,
     }
+    if event_layer_times is not None:
+        context["hbf_timing"] = "hbfsim"
     if has_hbf_weights:
         context.update({
             "weights": options.weights,
@@ -989,6 +1031,27 @@ def assumptions(context):
     """Every modelling assumption behind the result, as Chinese report lines."""
     model, gpu, options, meta = context["model"], context["gpu"], context["options"], context["meta"]
     batch, stacks, b = meta["batch"], meta["stacks"], meta["analysis_batch"]
+    event_timing = context.get("hbf_timing") == "hbfsim"
+    hbf_scope = (
+        f"HBFSim 在 {stacks} 个 stack 上并行执行完整批次，耗时按层汇总。"
+        if event_timing and meta["all_stacks"] else
+        f"HBF 时间 h 是一个 stack 上 b = {b} 个请求的分析结果；{stacks} 个 stack 并行读，由同一块 GPU 驱动。"
+        f"计算项和 HBM 项（attended_tokens、dequant_ops、hbm_bytes、burst_bytes）按 B/b = {context['scale']:g} 放大，"
+        "h 不放大。"
+    )
+    hbf_time_source = (
+        "est TPOT 使用 HBFSim 的逐层设备耗时（hbfsim_ns），bound TPOT 使用解析下界（bound_ns）。"
+        if event_timing else
+        "est TPOT 用 est_ns（整层设备视角，命令模型随配置），bound TPOT 用 bound_ns（下界）。"
+        "某一步任一层 est_ns 为空时该步 est TPOT 为空，不回退到 bound。"
+    )
+    hbf_efficiency = (
+        f"HBM 按 memory_eff = {gpu.memory_eff:g} 折算。HBFSim 计入本次配置的器件与主机接口时序。"
+        if event_timing else
+        f"效率不对称：HBM 按 memory_eff = {gpu.memory_eff:g} 折算；HBF 的 est 已含命令、R/B 和传输开销（按 MQSim 的命令"
+        "模型校准），bound 是不含任何开销的下界。公平的对比是 est 对 HBM；bound 对 HBM 偏向 HBF。"
+        "未给 --ucie-grade 时不计主机链路。"
+    )
     ridge_str = f"{context['ridge_batch']:.0f}" if math.isfinite(context["ridge_batch"]) else "∞"
     if options.weights == "hbm":
         weight_line = (
@@ -1017,20 +1080,15 @@ def assumptions(context):
         "按 query head 选择 token 时，A 按 KV head 汇总，因此是上界。选择打分（如 Quest 页摘要、top-k）的 FLOPs 不计。",
         f"反量化时间 = dequant_ops / (vector_ops × compute_eff)，vector_ops = {gpu.vector_ops / 1e12:g} TFLOP/s "
         "取该 GPU 非 tensor FP32 峰值（假设），与注意力矩阵乘串行相加。",
-        f"HBF 时间 h 是一个 stack 上 b = {b} 个请求的分析结果；{stacks} 个 stack 并行读，由同一块 GPU 驱动。"
-        f"计算项和 HBM 项（attended_tokens、dequant_ops、hbm_bytes、burst_bytes）按 B/b = {context['scale']:g} 放大，"
-        "h 不放大。",
-        "est TPOT 用 est_ns（整层设备视角，命令模型随配置），bound TPOT 用 bound_ns（下界）。"
-        "某一步任一层 est_ns 为空时该步 est TPOT 为空，不回退到 bound。",
+        hbf_scope,
+        hbf_time_source,
         f"层内 pre、注意力、post 依次执行；每层另加 layer_overhead_ns = {gpu.layer_overhead_ns:g} ns（kernel 启动等，假设）。",
         "HBM 基线：KV 以同一存储格式（64 B 粒度的 burst 字节加 HBM 层字节）全部从 HBM 读取，"
         "层时间 = pre + max(KV 字节 / BW, 注意力计算) + post。",
         "容量：hbm_fits = 权重 + B × 每请求 KV 页占用 ≤ HBM 容量（KV 全放 HBM）；"
         "hbm_fits_hbf = 权重 + B × 每请求 HBM 层字节 + 预取缓冲 ≤ HBM 容量。"
         "HBM 容量按标称 GB 的十进制字节，比驱动报告的可用容量约小 7%，偏保守；激活、CUDA 上下文和内存碎片不计。",
-        f"效率不对称：HBM 按 memory_eff = {gpu.memory_eff:g} 折算；HBF 的 est 已含命令、R/B 和传输开销（按 MQSim 的命令"
-        "模型校准），bound 是不含任何开销的下界。公平的对比是 est 对 HBM；bound 对 HBM 偏向 HBF。"
-        "未给 --ucie-grade 时不计主机链路。",
+        hbf_efficiency,
         "decode 追加写（新 token 的 KV 写入 HBF）以及 HBF 编程、擦除对读的干扰不计。",
     ]
     if model.attention == "mla":
@@ -1041,7 +1099,7 @@ def assumptions(context):
         lines.append(f"MoE（{model.experts} 路由专家 + {model.shared_experts} 共享专家，每 token 激活 {model.top_k} 个）："
                      f"计算按每 token 激活专家计，权重读取按批内期望触达专家数 E(1−(1−k/E)^B) = {touched:.2f} "
                      "加共享专家计；采用 DP-attention 设定（单卡持有所属请求的 KV，不计专家并行通信）。")
-    if batch % stacks:
+    if batch % stacks and not (event_timing and meta["all_stacks"]):
         lines.append(f"B mod N = {batch % stacks} ≠ 0：B/b 是平均近似，而 h 是最忙的 stack（b 个请求）的时间。")
     if options.mode == "serial" and not options.staged:
         lines.append("serial + stream：注意力边读边算（HBF 页到达即消费），层时间 = pre + max(h, a) + post，"
@@ -1116,6 +1174,8 @@ def report_lines(result):
     context = result.context
     model, gpu, options, meta = context["model"], context["gpu"], context["options"], context["meta"]
     consume = "`staged`（prefetch 固定）" if options.mode == "prefetch" else f"`{options.kv_consume}`"
+    event_timing = context.get("hbf_timing") == "hbfsim"
+    batch_scope = "完整批次" if event_timing and meta["all_stacks"] else "每个 stack 的分析批 b"
     lines = [
         "# 系统级评估", "",
         f"模型 `{model.name}`：{model.layers} 层，hidden {model.hidden}，Q/KV head {model.q_heads}/{model.kv_heads}，"
@@ -1123,7 +1183,7 @@ def report_lines(result):
         f"GPU `{gpu.name}`：BF16 {gpu.tensor_flops / 1e12:g} TFLOP/s × {gpu.compute_eff:g}，"
         f"HBM {gpu.hbm_bytes_s / 1e12:g} TB/s × {gpu.memory_eff:g}，容量 {gpu.hbm_capacity / 1e9:g} GB"
         f"（{context['hbm_stacks']} HBM stack，装法 `{context['attach']}`）。", "",
-        f"计算批 B = {meta['batch']}，HBF stack {meta['stacks']} 个，每个 stack 的分析批 b = {meta['analysis_batch']}；"
+        f"计算批 B = {meta['batch']}，HBF stack {meta['stacks']} 个，{batch_scope} = {meta['analysis_batch']}；"
         f"重叠方式 `{options.overlap}`，KV 消费 {consume}，选择 `{meta['selection'] or '未给出'}`，"
         f"KV 格式 `{meta['kv_format'] or '未给出'}`。"
         f"每层 pre {context['pre_ns'] / 1e3:.1f} µs、post {context['post_ns'] / 1e3:.1f} µs，"
@@ -1131,6 +1191,8 @@ def report_lines(result):
     ]
     if not context.get("hbf_fits_hbm", True):
         lines += [f"> 容量警告：{context['hbm_fit_message']}", ""]
+    if event_timing:
+        lines += ["HBF 设备读时间取自 HBFSim 的逐层事件仿真。", ""]
     if options.timing == "aic":
         commit_short = (context.get("aic_commit") or "none")[:12]
         lines += [
@@ -1186,6 +1248,28 @@ def read_layers(path):
     return [{key: _parse_field(row[key]) for key in keys if key in row} for row in rows]
 
 
+def read_event_layer_times(path):
+    """Read decode durations from HBFSim layers.csv, skipping prefill rows."""
+    times = {}
+    if not path.exists():
+        # HBFSim omits layers.csv when no pages were sent. evaluate rejects missing read timings.
+        return times
+    with path.open(newline="") as stream:
+        reader = csv.DictReader(stream)
+        fields = ("step", "layer", "hbfsim_ns")
+        if not set(fields).issubset(reader.fieldnames or ()):
+            raise ValueError(f"{path} must contain {', '.join(fields)}")
+        for row in reader:
+            step = _parse_field(row["step"])
+            if type(step) is int and step < 0:
+                continue
+            key = (_count(step, "HBFSim step"), _count(_parse_field(row["layer"]), "HBFSim layer"))
+            if key in times:
+                raise ValueError(f"Duplicate HBFSim timing for step {key[0]}, layer {key[1]}")
+            times[key] = _parse_field(row["hbfsim_ns"])
+    return times
+
+
 def check_shape(shape, model, analysis_batch):
     """The analysed storage shape must be the model's, with kv_heads = model KV heads x analysis batch."""
     if not shape:
@@ -1219,6 +1303,14 @@ def main(argv=None):
     if meta.get("weights") and "weights_in_trace" not in system:
         system["weights_in_trace"] = True
         system.setdefault("weights", meta["weights"].get("mode", "hbf"))
+    event_timing = system.get("hbf_timing") == "hbfsim"
+    recorded_model = system.get("model")
+    if event_timing:
+        recorded = {"weights": "hbm"} | system
+        for key in ("batch", "stacks", "weights", "weight_hbf_frac", "weight_hbf_layers"):
+            requested = getattr(args, key)
+            if requested is not None and requested != recorded.get(key):
+                parser.error(f"--{key.replace('_', '-')} must match the recorded HBFSim run")
     for key in ("model", "gpu", "batch", "stacks", "selection"):
         if getattr(args, key) is not None:
             system[key] = getattr(args, key)
@@ -1229,6 +1321,8 @@ def main(argv=None):
         parser.error("--batch is required: meta.json has no system.batch")
     try:
         model, gpu = load_model(system["model"]), load_gpu(system["gpu"])
+        if event_timing and model.name != recorded_model:
+            raise ValueError("--model must match the recorded HBFSim run")
         shape = meta.get("shape")
         if system.get("analysis_batch") is None and shape:
             # A run without system metadata analysed shape.kv_heads / model KV heads requests per stack.
@@ -1239,7 +1333,9 @@ def main(argv=None):
         opt_values = option_overrides(args, SystemOptions, system) | option_overrides(args, WeightOptions, system)
         options = SystemOptions(**opt_values)
         check_shape(meta.get("shape"), model, system_meta(system)["analysis_batch"])
-        result = evaluate(read_layers(args.run_dir / "analysis_layers.csv"), model, gpu, options, system)
+        event_times = read_event_layer_times(args.run_dir / "layers.csv") if event_timing else None
+        result = evaluate(read_layers(args.run_dir / "analysis_layers.csv"), model, gpu, options, system,
+                          event_layer_times=event_times)
     except (OSError, ValueError, NotImplementedError) as error:
         parser.error(str(error))
     out_dir = args.output or args.run_dir
@@ -1250,7 +1346,7 @@ def main(argv=None):
         or options.shared_link_gb_s is not None
         or options.weights != "hbm"
     )
-    if options.timing == "aic" or non_default_pkg:
+    if event_timing or options.timing == "aic" or non_default_pkg:
         updated = dict(meta)
         sys_meta = dict(updated.get("system") or {})
         if options.timing == "aic":

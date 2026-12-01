@@ -29,7 +29,8 @@ RUN_KEY_MAP = {
     "trace.plane_groups": "plane_group",
     **_section_keys("kv", "model layers heads head_dim context format tensors layout density"),
     **_section_keys("placement", "batch stacks contexts generated check_writes"),
-    **_section_keys("backend", "analysis_only hbf_write write_order hbfsim_die_blocking"),
+    **_section_keys("backend", "analysis_only hbf_write write_order hbfsim_die_blocking "
+                    "hbfsim_event_timing hbfsim_speed_grade"),
     "backend.name": "backend",
     **_section_keys("ext.system", "gpu selection"),
     **_section_keys("ext.kv_terms", "kv_spec select_static reuse query_groups full_tensors"),
@@ -265,7 +266,8 @@ def _resolved_system_ext(gpu_name, options, *, selection=None):
 
 def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, physical, tensors,
                         plane_groups, prefill_layout, protocol, system, kv_format, requests,
-                        check_writes, kv_spec, backend_name, *, hbfsim_die_blocking=None):
+                        check_writes, kv_spec, backend_name, *, hbfsim_die_blocking=None,
+                        hbfsim_event_timing=False, hbfsim_speed_grade=None):
     """Build the structured resolved config dict written to ``config.json`` for every run."""
     from dataclasses import asdict
     from .device.config import topology_name
@@ -338,7 +340,8 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
             {"name": backend_name, "hbfsim_die_blocking": bool(hbfsim_die_blocking)}
             if backend_name == "hbfsim" and hbfsim_die_blocking is not None
             else {"name": backend_name}
-        ),
+        ) | ({"hbfsim_event_timing": True} if hbfsim_event_timing else {}) |
+        ({"hbfsim_speed_grade": hbfsim_speed_grade} if hbfsim_speed_grade is not None else {}),
         "ext": {
             "system": None if system is None else _resolved_system_ext(
                 system["gpu"].name, system["options"], selection=system["selection"],

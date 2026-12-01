@@ -16,7 +16,7 @@ from .frontend.kv.layouts import LAYOUTS
 from .frontend.kv.tensors import Shape, default_tensors, parse_density, parse_tensors, tensors_meta
 from .frontend.trace.synthetic import generate
 from .frontend.trace.tokens import read_access, write_access
-from .frontend.weights import WeightOptions, attach_weights, validate_weight_options
+from .frontend.weights import WeightOptions, attach_read_weights, attach_weights, validate_weight_options
 from .util import dump, write_table
 
 
@@ -172,7 +172,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
              protocol=None, system=None, kv_format=None, requests=None, check_writes=False, kv_spec=None,
              skip_trace_files=False, hbf_write=False, write_order=None,
              weights="hbm", weight_hbf_frac=None, weight_hbf_layers=None, model=None, stacks=1,
-             backend=None, hbfsim_die_blocking=True):
+             backend=None, hbfsim_die_blocking=True, hbfsim_event_timing=False, hbfsim_speed_grade=None):
     """Schedule the accesses, write the mechanism analysis (with read-time estimates), and run
     MQSim or HBFSim unless running rounds-only (``backend='rounds'`` or ``binary is None``).
 
@@ -185,9 +185,22 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         raise ValueError(f"Unknown backend {effective_backend!r}: choose 'rounds', 'mqsim', or 'hbfsim'")
     is_mqsim = effective_backend == "mqsim"
     is_hbfsim = effective_backend == "hbfsim"
+    if hbfsim_event_timing and (not is_hbfsim or system is None or cfg.stacks != system["stacks"]
+                                or system["analysis_batch"] != system["batch"]):
+        raise ValueError("HBFSim event timing requires a system model and an address trace for all stacks")
     if is_hbfsim:
         from .backends.hbfsim.run import validate_hbfsim_options
         hbfsim_geom = validate_hbfsim_options(cfg, hbf_write=bool(hbf_write), physical=bool(physical))
+        if hbfsim_speed_grade is not None:
+            from .backends.hbfsim.convert import hbfsim_geometry
+            hbfsim_geom = hbfsim_geometry(cfg, speed_grade=hbfsim_speed_grade)
+        if hbfsim_event_timing or hbfsim_speed_grade is not None:
+            from .backends.hbfsim.convert import SPEED_GRADES
+            grade = hbfsim_geom.speed_grade
+            max_channels = SPEED_GRADES[grade]["max_channels"]
+            if hbfsim_geom.channels_per_stack > max_channels:
+                raise ValueError(f"HBFSim grade {grade} allows at most {max_channels} host channels per stack; "
+                                 f"the selected topology has {hbfsim_geom.channels_per_stack}")
         if binary is None:
             raise ValueError("backend='hbfsim' requires the compiled hbfsim binary")
     else:
@@ -257,6 +270,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             "kv_format": kv_format.name if kv_format else "tensors" if tensors else "bf16",
             "overlap": so.overlap, "kv_consume": so.kv_consume} | system_option_extras(
             so, WeightOptions(weights, weight_hbf_frac, weight_hbf_layers), weights_in_trace=True)
+        if hbfsim_event_timing:
+            system_meta.update(all_stacks=True, hbf_timing="hbfsim")
     if prefill_layout is None:
         prefill_layout = (is_mqsim and cfg.planes > 1 and input_csv is None
                           and not placed and mode != "write_then_read")
@@ -266,18 +281,27 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     emit_placement_writes = bool(placed and is_mqsim)
     use_hbf_write = bool(hbf_write or write_order is not None or emit_placement_writes)
     expected_steps = range(generation["steps"]) if input_csv is None else ()
-    trace_meta, chunk_stream = iter_trace(
-        cfg, layout, accesses, prefill=prefill_layout, emit_placement_writes=emit_placement_writes,
-        expected_steps=expected_steps, protocol=protocol, layout_name=layout_name,
-        config_meta={"mode": mode, **generation} if input_csv is None else {"input_csv": str(input_csv)},
-    )
+    def make_trace():
+        meta, chunks = iter_trace(
+            cfg, layout, accesses, prefill=prefill_layout, emit_placement_writes=emit_placement_writes,
+            expected_steps=expected_steps, protocol=protocol, layout_name=layout_name,
+            config_meta={"mode": mode, **generation} if input_csv is None else {"input_csv": str(input_csv)},
+            stream_reads=hbfsim_event_timing,
+        )
+        if hbfsim_event_timing and has_weights:
+            return attach_read_weights(
+                cfg, meta, chunks, weight_model, weights=weights,
+                weight_hbf_frac=weight_hbf_frac, weight_hbf_layers=weight_hbf_layers,
+            )
+        return meta, chunks
+
+    trace_meta, chunk_stream = make_trace()
     prefill_weights = bool(has_weights and is_mqsim and (prefill_layout or emit_placement_writes or cfg.planes > 1))
     needs_schedule = (is_mqsim or (not is_hbfsim and (
         prefill_layout or emit_placement_writes or prefill_weights or any(access.op == "W" for access in accesses)
     )))
 
-    weight_meta = None
-    if has_weights:
+    if has_weights and not hbfsim_event_timing:
         kv_trace = AddressTrace(meta=trace_meta, chunks=list(chunk_stream))
         eff_stacks = system["stacks"] if system is not None else stacks
         combined, _ = attach_weights(
@@ -286,16 +310,16 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             include_lm_head=True, prefill_weights=prefill_weights, stacks=eff_stacks,
         )
         trace_meta, chunk_stream = combined.meta, combined.chunks
-        weight_meta = trace_meta.get("weights")
-    validator = TraceValidator(cfg, trace_meta["resident"])
+    weight_meta = trace_meta.get("weights")
 
     def validated(stream):
+        validator = TraceValidator(cfg, trace_meta["resident"])
         for chunk in stream:
             validator.feed(chunk)
             yield chunk
 
     chunks = None
-    if skip_trace_files and not needs_schedule and not is_hbfsim:  # stream: neither trace files nor an event backend need the chunks
+    if hbfsim_event_timing or (skip_trace_files and not needs_schedule and not is_hbfsim):
         batches = []
         layer_rows, step_rows = analyze_trace(cfg, validated(chunk_stream), plane_groups, protocol, timing=True)
     else:
@@ -311,6 +335,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         prefill_layout, protocol, system, kv_format, requests, check_writes, kv_spec,
         effective_backend,
         hbfsim_die_blocking=hbfsim_die_blocking if is_hbfsim else None,
+        hbfsim_event_timing=hbfsim_event_timing, hbfsim_speed_grade=hbfsim_speed_grade,
     ))
     meta_doc = {
         "shape": asdict(shape), "layout": layout_name,
@@ -367,18 +392,22 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         report += timing_report(cfg, step_rows, plane_groups, protocol) + [""]
     if write_check is not None:
         report += write_check_report(cfg, requests, write_check) + [""]
-    if system is not None:
+
+    def append_system_result(event_layer_times=None):
         from .registry import REGISTRY
         ev = REGISTRY.get_evaluator("system", required=True)
         rows = [row for row in layer_rows if row["group"] == 1] if 1 in plane_groups else []
         if not rows:
             raise ValueError("The system model needs plane group 1 (independent planes) in --plane-group")
-        outcome = ev.evaluate(rows, system["model"], system["gpu"], system["options"], system_meta)
+        timing = {} if event_layer_times is None else {"event_layer_times": event_layer_times}
+        outcome = ev.evaluate(rows, system["model"], system["gpu"], system["options"], system_meta, **timing)
         write_table(directory / "system_layers.csv", outcome.layers)
         write_table(directory / "system_steps.csv", outcome.steps)
-        report += ev.report_lines(outcome) + [""]
+        report.extend(ev.report_lines(outcome) + [""])
         if kv_format and kv_format.notes:
-            report += ["KV 格式假设：", ""] + [f"- {note}" for note in kv_format.notes] + [""]
+            report.extend(["KV 格式假设：", ""] + [f"- {note}" for note in kv_format.notes] + [""])
+    if system is not None and not hbfsim_event_timing:
+        append_system_result()
     if kv_spec is not None:
         report += [f"KV 分组 `{kv_spec.name}` 的假设：", ""] + [f"- {note}" for note in kv_spec.notes] + [""]
     result = None
@@ -397,19 +426,20 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             report.append(f"| {row['step']} | {row['read_pages']} | {row['mqsim_ns']} | "
                           f"{'—' if row['mq_est_ns'] is None else row['mq_est_ns']} | {row['ideal_ns']:.0f} |")
     elif is_hbfsim:
-        from .backends.hbfsim.convert import convert_trace
-        from .backends.hbfsim.run import simulate_batches
-        converted = convert_trace(
-            cfg, AddressTrace(meta=trace_meta, chunks=chunks), geom=hbfsim_geom, read_bytes="burst",
-        )
-        result = simulate_batches(
-            cfg, converted, directory, binary=binary,
+        from .backends.hbfsim.run import simulate_trace
+        if hbfsim_event_timing:
+            # Reconstruct the same deterministic layers after the bounded-memory rounds pass.
+            _, event_chunks = make_trace()
+            chunks = validated(event_chunks)
+        result = simulate_trace(
+            cfg, AddressTrace(meta=trace_meta, chunks=chunks), directory, binary=binary,
+            speed_grade=hbfsim_geom.speed_grade, streaming=hbfsim_event_timing,
             die_blocking=bool(hbfsim_die_blocking),
             match_core_bw=True,
             initial_free_blocks_erased=True,
             write_order=write_order,
         )
-        _, _, h_steps, stats = result
+        _, h_layers, h_steps, stats = result
         est_by_step = {row["step"]: row for row in step_rows if row.get("group", 1) == 1}
         report += ["## HBFSim", "",
                    f"HBFSim 用时 {stats['wall_seconds']:.3f} s（die 阻塞：{'开' if hbfsim_die_blocking else '关'}）。", "",
@@ -427,6 +457,10 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
                 f"{'—' if est_ns is None else f'{est_ns:.0f}'} | "
                 f"{'—' if bound_ns is None else f'{bound_ns:.0f}'} |"
             )
+        if hbfsim_event_timing:
+            report.extend(["", f"原生 {cfg.stacks} 栈，UCIe 档位 {hbfsim_geom.speed_grade}。"
+                           f"每个全局子批最多 {cfg.batch_pages} 页，完成后发下一批。", ""])
+            append_system_result({(r["step"], r["layer"]): r["hbfsim_ns"] for r in h_layers})
     (directory / "report.md").write_text("\n".join(report) + "\n")
     return result
 
@@ -530,6 +564,10 @@ def build_run_parser(prog="python -m hbf run"):
     parser.add_argument("--hbfsim-die-blocking", action=argparse.BooleanOptionalAction, default=None,
                         help="HBFSim only: enable/disable die-level program/erase blocking "
                              "(0001-die-blocking patch; default on)")
+    parser.add_argument("--hbfsim-event-timing", action="store_true",
+                        help="HBFSim only: stream reads on all HBF stacks and use event latency for system TPOT")
+    parser.add_argument("--hbfsim-speed-grade", type=int, choices=(1, 2, 3),
+                        help="HBFSim only: override the UCIe speed grade independently of NAND channel bandwidth")
     parser.add_argument("--output", type=Path)
     device = parser.add_argument_group("device parameters (defaults from hbf/configs/parameters.json; the OCP "
                                        "spec leaves them product specific)")
@@ -645,12 +683,16 @@ def resolve_backend(args, *, check_mode=False):
                          "do not pass --analysis-only or --backend rounds")
     if getattr(args, "hbfsim_die_blocking", None) is not None and backend != "hbfsim":
         raise ValueError("--hbfsim-die-blocking / --no-hbfsim-die-blocking applies only to --backend hbfsim")
+    if (getattr(args, "hbfsim_event_timing", False) or getattr(args, "hbfsim_speed_grade", None) is not None
+        ) and backend != "hbfsim":
+        raise ValueError("--hbfsim-event-timing and --hbfsim-speed-grade require --backend hbfsim")
     return backend
 
 
 def configure(args):
     """Pipeline arguments from parsed command-line arguments (raises ValueError on bad input)."""
     backend = resolve_backend(args)
+    native = args.hbfsim_event_timing
     device_flags = {"aggregate_gb_s": args.aggregate_gb_s, "planes": args.planes, "plane_rule": args.plane_rule,
              "coalesce_ns": args.coalesce_ns, "read_plane_ns": args.read_plane_ns,
              "cache_read": args.cache_read or None, "read_ns": args.read_ns, "program_ns": args.program_ns,
@@ -659,6 +701,12 @@ def configure(args):
     # Only flags given on the command line override the topology's own settings (e.g. ocp).
     cfg = load(args.topology, batch_pages=args.batch_pages,
                **{key: value for key, value in device_flags.items() if value is not None})
+    if native:
+        if args.model is None:
+            raise ValueError("--hbfsim-event-timing requires --model")
+        if args.prefill or args.hbf_write or args.check_writes or args.write_order is not None:
+            raise ValueError("--hbfsim-event-timing currently supports read-only decode traces")
+        cfg = replace(cfg, stacks=args.stacks, stack_interleave="page")
     if backend == "hbfsim":
         from .backends.hbfsim.run import validate_hbfsim_options
         validate_hbfsim_options(
@@ -700,7 +748,7 @@ def configure(args):
         raise ValueError("--select-static, --reuse and --query-groups apply to uniform_tokens, uniform_pages and channel_select only")
     if type(args.batch) is not int or args.batch < 1 or type(args.stacks) is not int or args.stacks < 1:
         raise ValueError("--batch and --stacks must be positive")
-    per_stack = -(-args.batch // args.stacks)
+    analysis_batch = args.batch if native else -(-args.batch // args.stacks)
     for group in args.plane_groups or (1,):
         check_group(cfg, group)
     protocol = None
@@ -709,7 +757,7 @@ def configure(args):
         protocol = Protocol(args.mocs, args.read_burst, args.read_unit,
                             args.host_order, args.ucie_grade, args.group_sense)
         check_protocol(cfg, protocol)
-    shape = Shape(layers, heads * per_stack, head_dim, args.context)
+    shape = Shape(layers, heads * analysis_batch, head_dim, args.context)
     generation = {key: getattr(args, key) for key in (
         "steps", "seed", "fraction", "count", "unit", "hot_fraction", "hot_units", "select_tokens"
     )}
@@ -762,24 +810,24 @@ def configure(args):
             gpu_spec = ev.load_gpu(args.gpu or "b200")
             ev.resolve_packaging(gpu_spec, options, args.stacks)
             system = {"model": model, "gpu": gpu_spec, "options": options, "batch": args.batch,
-                      "stacks": args.stacks, "analysis_batch": per_stack, "selection": selection,
+                      "stacks": args.stacks, "analysis_batch": analysis_batch, "selection": selection,
                       "kv_format": kv_format, "heads": heads}
     if tensors is not None and any(spec.density != 1 for spec in tensors):
         if args.prefill or backend != "rounds" or args.mode == "write_then_read" or args.check_writes:
             raise ValueError("Tensor density < 1 requires --analysis-only with no writes or --check-writes")
-    requests = (per_stack, heads)
+    requests = (analysis_batch, heads)
     not_placeable = (
         args.access_csv is not None or args.prefill
         or args.mode not in ("dense", "uniform_tokens", "sink_recent")
         or has_selection_realism(generation, args.mode) or density != 1
     )
     is_multi_or_placement = (
-        per_stack > 1 or args.contexts is not None or str(args.generated) != "0"
+        analysis_batch > 1 or args.contexts is not None or str(args.generated) != "0"
         or args.partition != "none" or args.frontiers != "single"
         or args.prefix_tokens > 0 or args.check_writes
     )
-    default_alloc = "packed" if (is_multi_or_placement and not not_placeable) else None
-    spec, context = batch_spec(args, per_stack, default_alloc=default_alloc)
+    default_alloc = "packed" if (is_multi_or_placement and not not_placeable and not native) else None
+    spec, context = batch_spec(args, analysis_batch, default_alloc=default_alloc)
     if context != shape.context:  # --contexts sets the stored context (equal prompts keep phase A's path)
         shape = Shape(shape.layers, shape.kv_heads, shape.head_dim, context)
     kv_spec = None
@@ -800,6 +848,8 @@ def configure(args):
             raise ValueError("Request placement (--alloc, --contexts, --generated, --frontiers, --prefix-tokens, "
                              "--check-writes) uses generated accesses and cannot be combined with --access-csv or --prefill")
         requests = replace(spec, kv_spec=kv_spec) if kv_spec is not None else spec
+    if native and (spec is not None or args.contexts is not None or kv_spec is not None):
+        raise ValueError("--hbfsim-event-timing currently requires a uniform static KV layout")
     die_blocking = getattr(args, "hbfsim_die_blocking", None)
     return {"cfg": cfg, "shape": shape, "layout_name": args.layout, "mode": args.mode, "generation": generation,
             "input_csv": args.access_csv, "physical": args.physical, "tensors": tensors,
@@ -810,7 +860,8 @@ def configure(args):
             "weights": args.weights, "weight_hbf_frac": args.weight_hbf_frac,
             "weight_hbf_layers": args.weight_hbf_layers, "model": model, "stacks": args.stacks,
             "backend": backend,
-            "hbfsim_die_blocking": True if die_blocking is None else bool(die_blocking)}
+            "hbfsim_die_blocking": True if die_blocking is None else bool(die_blocking),
+            "hbfsim_event_timing": native, "hbfsim_speed_grade": args.hbfsim_speed_grade}
 
 
 SUBCOMMANDS = ("run", "sweep", "lifetime", "check", "system", "interference")

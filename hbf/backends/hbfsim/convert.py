@@ -470,23 +470,44 @@ def convert_trace(
       ``interval_ns`` (default ``cfg.interval_ns``), matching MQSim's batch schedule.
     * ``cls`` is preserved on every request for write/erase attribution.
     """
-    if read_bytes not in READ_BYTES_MODES:
-        raise ValueError(f"read_bytes must be one of {READ_BYTES_MODES}, got {read_bytes!r}")
-    geom = hbfsim_geometry(cfg) if geom is None else geom
-    step_interval = cfg.interval_ns if interval_ns is None else int(interval_ns)
-    resident = tuple((int(lo), int(hi)) for lo, hi in trace.meta.get("resident", ()))
-    batches: list[ConvertedBatch] = []
-    dropped = 0
-    cls_counts: dict[str, int] = {}
+    conversion = _TraceConversion(cfg, trace, geom, interval_ns, read_bytes, read_only=False)
+    batches = tuple(conversion.batches)
+    return ConvertedTrace(
+        geometry=conversion.geometry,
+        batches=batches,
+        resident=conversion.resident,
+        resident_blocks_per_plane=conversion.resident_blocks_per_plane,
+        dropped_releases=conversion.dropped_releases,
+        cls_counts=conversion.cls_counts,
+    )
 
-    for chunk in trace.chunks:
+
+class _TraceConversion:
+    """One-shot conversion with counters populated as the batches are consumed."""
+
+    def __init__(self, cfg, trace, geom, interval_ns, read_bytes, *, read_only):
+        if read_bytes not in READ_BYTES_MODES:
+            raise ValueError(f"read_bytes must be one of {READ_BYTES_MODES}, got {read_bytes!r}")
+        self.geometry = hbfsim_geometry(cfg) if geom is None else geom
+        self.resident = tuple((int(lo), int(hi)) for lo, hi in trace.meta.get("resident", ()))
+        self.resident_blocks_per_plane = resident_block_count(cfg, self.resident)
+        self.dropped_releases = 0
+        self.cls_counts: dict[str, int] = {}
+        step_interval = cfg.interval_ns if interval_ns is None else int(interval_ns)
+        self.batches = _iter_trace_batches(cfg, trace.chunks, self, step_interval, read_bytes, read_only)
+
+
+def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read_only):
+    batch_index = 0
+    counts = conversion.cls_counts
+    for chunk in chunks:
         n = len(chunk)
         if not n:
             continue
         raw_ops = chunk.op
         keep = raw_ops != "D"
         n_keep = int(keep.sum())
-        dropped += n - n_keep
+        conversion.dropped_releases += n - n_keep
         if n_keep == 0:
             continue
         if n_keep == n:
@@ -511,40 +532,33 @@ def convert_trace(
             bad_op = str(ops[np.flatnonzero(bad)[0]])
             raise ValueError(f"Unsupported address trace op {bad_op!r}")
 
+        if read_only and np.any(ops == "W"):
+            raise ValueError("HBFSim streaming requires a read-only trace")
+
         uniq_cls, cnt_cls = np.unique(cls_arr, return_counts=True)
         for tag, cnt in zip(uniq_cls.tolist(), cnt_cls.tolist()):
-            cls_counts[tag] = cls_counts.get(tag, 0) + cnt
+            counts[tag] = counts.get(tag, 0) + cnt
 
-        _, _, _, _, _, _, addrs = physical_coords_array(cfg, lpas, geom=geom)
+        addrs = physical_coords_array(cfg, lpas, geom=conversion.geometry)[-1]
         nbytes = _request_bytes_array(ops, useful, burst, cfg.page_bytes, read_bytes)
 
         sb_ids, slices = _group_subbatches(sbs)
         for sb, sel in zip(sb_ids, slices):
-            batches.append(
-                ConvertedBatch(
-                    step=chunk.step,
-                    layer=chunk.layer,
-                    subbatch=sb,
-                    arrival_ns=len(batches) * step_interval,
-                    lpa=lpas[sel],
-                    op=ops[sel],
-                    addr=addrs[sel],
-                    bytes=nbytes[sel],
-                    cls=cls_arr[sel],
-                    useful_bytes=useful[sel],
-                    burst_bytes=burst[sel],
-                    burst_runs=runs[sel],
-                )
+            yield ConvertedBatch(
+                step=chunk.step,
+                layer=chunk.layer,
+                subbatch=sb,
+                arrival_ns=batch_index * step_interval,
+                lpa=lpas[sel],
+                op=ops[sel],
+                addr=addrs[sel],
+                bytes=nbytes[sel],
+                cls=cls_arr[sel],
+                useful_bytes=useful[sel],
+                burst_bytes=burst[sel],
+                burst_runs=runs[sel],
             )
-
-    return ConvertedTrace(
-        geometry=geom,
-        batches=tuple(batches),
-        resident=resident,
-        resident_blocks_per_plane=resident_block_count(cfg, resident),
-        dropped_releases=dropped,
-        cls_counts=cls_counts,
-    )
+            batch_index += 1
 
 
 def batches_to_converted(
