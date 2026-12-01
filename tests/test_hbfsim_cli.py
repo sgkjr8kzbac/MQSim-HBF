@@ -174,7 +174,7 @@ def test_summarize_check_preserves_mqsim_and_supports_hbfsim(tmp_path):
     mq_dir = tmp_path / "mq"
     mq_dir.mkdir()
     (mq_dir / "analysis_steps.csv").write_text(
-        "group,step,est_batches_ns,est_ns,bound_ns\n1,0,1050,1050,1000\n", encoding="utf-8"
+        "group,step,pages,est_batches_ns,est_ns,bound_ns\n1,0,16,1050,1050,1000\n", encoding="utf-8"
     )
     (mq_dir / "steps.csv").write_text(
         "step,read_pages,mqsim_ns\n-1,0,5000\n0,16,1000\n", encoding="utf-8"
@@ -190,7 +190,7 @@ def test_summarize_check_preserves_mqsim_and_supports_hbfsim(tmp_path):
     hs_dir = tmp_path / "hs"
     hs_dir.mkdir()
     (hs_dir / "analysis_steps.csv").write_text(
-        "group,step,est_batches_ns,est_ns,bound_ns\n1,0,1050,1050,1000\n", encoding="utf-8"
+        "group,step,pages,est_batches_ns,est_ns,bound_ns\n1,0,16,1050,1050,1000\n", encoding="utf-8"
     )
     (hs_dir / "steps.csv").write_text(
         "step,read_pages,hbfsim_ns\n0,16,1000\n", encoding="utf-8"
@@ -199,6 +199,34 @@ def test_summarize_check_preserves_mqsim_and_supports_hbfsim(tmp_path):
     assert s_hs["backend"] == "hbfsim"
     assert s_hs["steps"][0]["hbfsim_ns"] == 1000.0
     assert s_hs["steps"][0]["rel_error"] == pytest.approx(0.05)
+
+
+@pytest.mark.parametrize(("backend_rows", "expected_error"), [
+    ("-1,0,5000\n1,16,1000\n", "Missing backend read timing for step 0"),
+    ("0,15,1000\n", "Step 0 read page count mismatch.*16.*15"),
+    ("0,16,1000\n0,16,1000\n", "Duplicate backend step 0"),
+    ("0,16,1000\n3,16,1000\n", "Missing rounds analysis for backend step 3"),
+])
+def test_summarize_check_rejects_misaligned_read_steps(tmp_path, backend_rows, expected_error):
+    (tmp_path / "analysis_steps.csv").write_text(
+        "group,step,pages,est_batches_ns,est_ns,bound_ns\n"
+        "1,0,16,1050,1050,1000\n1,1,0,0,0,0\n", encoding="utf-8",
+    )
+    (tmp_path / "steps.csv").write_text("step,read_pages,hbfsim_ns\n" + backend_rows, encoding="utf-8")
+    with pytest.raises(ValueError, match=expected_error):
+        summarize_check(tmp_path)
+    assert not (tmp_path / "check.json").exists()
+
+
+def test_summarize_check_ignores_steps_without_hbf_reads(tmp_path):
+    (tmp_path / "analysis_steps.csv").write_text(
+        "group,step,pages,est_batches_ns,est_ns,bound_ns\n"
+        "1,0,0,0,0,0\n1,1,16,1050,1050,1000\n1,2,0,0,0,0\n", encoding="utf-8",
+    )
+    (tmp_path / "steps.csv").write_text(
+        "step,read_pages,hbfsim_ns\n-1,0,5000\n1,16,1000\n2,0,2000\n", encoding="utf-8",
+    )
+    assert [row["step"] for row in summarize_check(tmp_path)["steps"]] == [1]
 
 
 # ---------------------------------------------------------------------------

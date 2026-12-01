@@ -928,6 +928,8 @@ def _main_run(argv, *, force_mqsim=False):
     try:
         backend = resolve_backend(args, check_mode=force_mqsim)
         run = configure(args)
+        if force_mqsim and 1 not in run["plane_groups"]:
+            raise ValueError("hbf check needs --plane-group 1 in its rounds analysis")
     except (OSError, TypeError, ValueError) as error:
         parser.error(str(error))
     directory = args.output or default_run_dir("check-" if force_mqsim else "")
@@ -943,7 +945,10 @@ def _main_run(argv, *, force_mqsim=False):
     except ValueError as error:
         parser.error(str(error))
     if force_mqsim:
-        summary = summarize_check(directory)
+        try:
+            summary = summarize_check(directory)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
         time_col = "hbfsim_ns" if summary.get("backend") == "hbfsim" else "mqsim_ns"
         label = "hbfsim" if time_col == "hbfsim_ns" else "mqsim"
         reference = summary.get("reference", "est_batches_ns")

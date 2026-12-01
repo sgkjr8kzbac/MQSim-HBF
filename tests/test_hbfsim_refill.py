@@ -76,7 +76,7 @@ def test_cli_submit_flags_and_config_mapping():
 
 def test_summarize_check_reference_follows_submit(tmp_path):
     (tmp_path / "analysis_steps.csv").write_text(
-        "group,step,est_batches_ns,est_ns,bound_ns\n1,0,1300,1100,1000\n", encoding="utf-8")
+        "group,step,pages,est_batches_ns,est_ns,bound_ns\n1,0,16,1300,1100,1000\n", encoding="utf-8")
     (tmp_path / "steps.csv").write_text("step,read_pages,hbfsim_ns\n0,16,1000\n", encoding="utf-8")
     (tmp_path / "statistics.json").write_text(json.dumps({"submit": "refill"}), encoding="utf-8")
     summary = summarize_check(tmp_path)

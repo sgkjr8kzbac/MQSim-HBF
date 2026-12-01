@@ -480,33 +480,56 @@ def default_run_dir(prefix=""):
     return Path("runs") / f"{prefix}{now}-{uuid4().hex[:8]}"
 
 
+def _index_decode_steps(rows, source):
+    indexed = {}
+    for row in rows:
+        step = int(row["step"])
+        if step >= 0:
+            if step in indexed:
+                raise ValueError(f"Duplicate {source} step {step}")
+            indexed[step] = row
+    return indexed
+
+
 def summarize_check(directory):
     """Compare rounds estimate (analysis_steps.csv) against event-level backend (steps.csv) in ``directory``."""
     directory = Path(directory)
     with (directory / "analysis_steps.csv").open(newline="") as stream:
-        est_by_step = {
-            int(row["step"]): row for row in csv.DictReader(stream) if row.get("group", "1") == "1"
-        }
+        reader = csv.DictReader(stream)
+        if not {"step", "pages"} <= set(reader.fieldnames or ()):
+            raise ValueError("analysis_steps.csv must contain step and pages")
+        est_by_step = _index_decode_steps((row for row in reader if row.get("group", "1") == "1"), "rounds")
+    if not any(int(row["pages"]) > 0 for row in est_by_step.values()):
+        raise ValueError("No HBF read steps to compare in group 1 of the rounds analysis")
     with (directory / "steps.csv").open(newline="") as stream:
         reader = csv.DictReader(stream)
-        fieldnames = reader.fieldnames or ()
-        ev_rows = [row for row in reader if int(row["step"]) >= 0]
-    if "hbfsim_ns" in fieldnames and "mqsim_ns" not in fieldnames:
-        time_col = "hbfsim_ns"
-        backend = "hbfsim"
-    else:
-        time_col = "mqsim_ns"
-        backend = "mqsim"
+        fields = set(reader.fieldnames or ())
+        time_fields = fields & {"hbfsim_ns", "mqsim_ns"}
+        if not {"step", "read_pages"} <= fields or len(time_fields) != 1:
+            raise ValueError("steps.csv must contain step, read_pages, and exactly one backend timing column")
+        ev_by_step = _index_decode_steps(reader, "backend")
+    time_col = time_fields.pop()
+    backend = time_col.removesuffix("_ns")
+    for step, row in est_by_step.items():
+        if int(row["pages"]) > 0 and step not in ev_by_step:
+            raise ValueError(f"Missing backend read timing for step {step}")
     # A fence drains each sub-batch (est_batches_ns); HBFSim refill reads a layer continuously (est_ns).
     stats_path = directory / "statistics.json"
     submit = json.loads(stats_path.read_text()).get("submit", "fence") if (
         backend == "hbfsim" and stats_path.is_file()) else "fence"
     reference = "est_ns" if submit == "refill" else "est_batches_ns"
     comparisons = []
-    for ev in ev_rows:
-        step = int(ev["step"])
+    for step, ev in ev_by_step.items():
+        read_pages = int(ev["read_pages"])
+        est_row = est_by_step.get(step)
+        if est_row is None and read_pages:
+            raise ValueError(f"Missing rounds analysis for backend step {step}")
+        rounds_pages = int(est_row["pages"]) if est_row is not None else 0
+        if read_pages != rounds_pages:
+            raise ValueError(f"Step {step} read page count mismatch: rounds={rounds_pages}, {backend}={read_pages}")
+        if not read_pages:
+            continue
         ev_ns = float(ev[time_col])
-        est_row = est_by_step.get(step, {})
         est_batches = float(est_row["est_batches_ns"]) if est_row.get("est_batches_ns") not in (None, "") else None
         est_ns = float(est_row["est_ns"]) if est_row.get("est_ns") not in (None, "") else None
         bound_ns = float(est_row["bound_ns"]) if est_row.get("bound_ns") not in (None, "") else None
@@ -514,7 +537,7 @@ def summarize_check(directory):
         rel_err = (ref_ns - ev_ns) / ev_ns if (ref_ns is not None and ev_ns > 0) else None
         comparisons.append({
             "step": step,
-            "read_pages": int(ev["read_pages"]),
+            "read_pages": read_pages,
             time_col: ev_ns,
             "est_batches_ns": est_batches,
             "est_ns": est_ns,
