@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..backends.rounds.analysis import UCIE_GRADES
+from ..backends.rounds.analysis import UCIE_GRADES, UCIE_MAX_HOST_CHANNELS
 from .geometry import F1, geometry_for
 
 
@@ -64,7 +64,7 @@ def stack_link_floor_ns(max_stack_bytes, total_bytes, *, ucie_grade=None, host_c
     """Link-bandwidth time floor (ns) for one layer: max(per-stack UCIe cap, shared aggregate link cap)."""
     floor = 0.0
     if ucie_grade is not None and max_stack_bytes > 0:
-        eff_ch = min(host_channels, 8) if ucie_grade == 1 else host_channels
+        eff_ch = min(host_channels, UCIE_MAX_HOST_CHANNELS[ucie_grade])
         per_stack_gb_s = UCIE_GRADES[ucie_grade] * eff_ch  # per-channel GB/s (OCP 5.1.2.1-5.1.2.3) x channels
         floor = max(floor, float(max_stack_bytes) / per_stack_gb_s)
     if shared_link_gb_s is not None and total_bytes > 0:

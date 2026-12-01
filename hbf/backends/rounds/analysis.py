@@ -29,7 +29,7 @@ MQSim, while ``rounds`` treats the whole layer as one burst.
 """
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from math import ceil
+from math import ceil, isfinite
 
 from ...frontend.pages import BURST_BYTES
 
@@ -152,9 +152,10 @@ class Protocol:
         if self.ucie_grade is not None and self.ucie_grade not in UCIE_GRADES:
             raise ValueError("ucie_grade must be 1, 2 or 3 (OCP section 5.1.2)")
         if self.shared_link_gb_s is not None and (
-            type(self.shared_link_gb_s) not in (int, float) or self.shared_link_gb_s <= 0
+            type(self.shared_link_gb_s) not in (int, float)
+            or not isfinite(self.shared_link_gb_s) or self.shared_link_gb_s <= 0
         ):
-            raise ValueError("shared_link_gb_s must be a positive number")
+            raise ValueError("shared_link_gb_s must be a positive finite number")
 
     def commands(self, cfg, req):
         """Read commands one page request needs in total."""

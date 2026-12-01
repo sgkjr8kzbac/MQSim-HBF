@@ -65,6 +65,22 @@ def test_breakdown_with_credit_limits():
     assert row["bottleneck"] == "credit" and row["protocol_rounds"] > row["rounds"]
 
 
+@pytest.mark.parametrize(("grade", "limit"), [(1, 384), (2, 1504), (3, 3008)])
+def test_lifetime_aggregate_link_honors_each_grade_channel_limit(grade, limit):
+    from hbf.lifetime.clock import stack_link_floor_ns
+
+    # A synthetic wide stack can place data on 64 hosts, but a grade can only
+    # have 8 or 16 interface modules. 100 ns at the permitted payload rate.
+    assert stack_link_floor_ns(100 * limit, 100 * limit,
+                               ucie_grade=grade, host_channels=64) == pytest.approx(100)
+
+
+@pytest.mark.parametrize("cap", [float("inf"), float("nan")])
+def test_rounds_shared_link_requires_finite_bandwidth(cap):
+    with pytest.raises(ValueError, match="shared_link_gb_s.*finite"):
+        Protocol(shared_link_gb_s=cap)
+
+
 def test_read_time_parameter_changes_channel_rounds(tmp_path):
     main(["run", "--topology", "ocp", "--layers", "1", "--context", "8192", "--analysis-only",
           "--read-ns", "8192", "--output", str(tmp_path / "r")])
