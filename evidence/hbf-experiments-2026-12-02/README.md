@@ -5,7 +5,7 @@
 | 节 | 内容 | 开跑前预估墙钟时间 | 实际耗时 |
 |---|---|---:|---:|
 | A | 构建、接口迁移、405B 复现门槛 | 1–2 小时 | 9.7 分钟 |
-| B1 | rounds、上游计时、段级寿命回归 | 1–3 小时 | 待跑 |
+| B1 | rounds、上游计时、段级寿命回归 | 1–3 小时 | 12.4 分钟 |
 | B2 | 70B 三档事件计时 | 0.5–1.5 小时 | 待跑 |
 | B3 | 70B Fig. 3 和后端抽查 | 1–3 小时 | 待跑 |
 | B4 | 405B BF16 主网格 | 2–5 小时 | 待跑 |
@@ -53,4 +53,22 @@ python "$d/kv-study-405b/performance/performance.py" 1024 128 8 bf16 --submit fe
 python "$d/preflight/check.py" "$HBF_RESULTS_DIR" "$(mktemp -d)"
 ```
 
-B1–B9、C1–C7 待完成。
+## B1 回归
+
+| 检查 | 复跑结果 |
+|---|---|
+| 8B rounds，36 点 | 一致 |
+| 70B rounds，27 点，B200 AIC 三档复算 | 一致 |
+| 上游 15 个单 bank 解析点 | 一致 |
+| 上游三档 UCIe × 三档 tR 读带宽 | 一致 |
+| 段级寿命 28 组 | 一致，包括旧表的 3 年和 5 年 P/E 外推 |
+
+[回归产物](regression/results/) · [寿命差异表](regression/results/endurance-differences.csv)
+
+```sh
+bash "$d/regression/run.sh" /path/to/new/regression-run
+bash "$d/regression/endurance.sh" /path/to/new/endurance-run /path/to/conversation_trace.jsonl /path/to/toolagent_trace.jsonl
+python "$d/regression/check_life.py" /path/to/new/endurance-run /path/to/new/summary
+```
+
+B2–B9、C1–C7 待完成。

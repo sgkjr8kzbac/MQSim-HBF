@@ -1,0 +1,10 @@
+HBF read bandwidth (GB/s), 4hbm-4hbf, 4096 x 4 KiB reads at t=0
+
+     grade      tR=4us      tR=2us      tR=1us
+    grade1         490         918        1308
+    grade2         918        1634        2370
+    grade3         920        1637        2377
+
+At tR=4us, grade 3 reaches 1.00x grade 2: the NAND array, not the
+interface, is the ceiling. Faster sensing helps every grade; a faster interface
+only pays off once the array (and internal ECC/TSV paths) can keep up.
