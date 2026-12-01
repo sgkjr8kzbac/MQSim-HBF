@@ -1305,7 +1305,7 @@ def main(argv=None):
     recorded_model = system.get("model")
     if event_timing:
         recorded = {"weights": "hbm"} | system
-        for key in ("batch", "stacks", "weights", "weight_hbf_frac", "weight_hbf_layers"):
+        for key in ("batch", "stacks", "selection", "weights", "weight_hbf_frac", "weight_hbf_layers"):
             requested = getattr(args, key)
             if requested is not None and requested != recorded.get(key):
                 parser.error(f"--{key.replace('_', '-')} must match the recorded HBFSim run")

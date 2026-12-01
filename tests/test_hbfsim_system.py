@@ -66,7 +66,8 @@ def test_hbfsim_weights_including_lm_head_are_counted_once():
     assert event.steps[0]["tpot_hbf_bound_ns"] == analytic.steps[0]["tpot_hbf_bound_ns"]
 
 
-def test_system_cli_replays_recorded_hbfsim_timings(tmp_path):
+@pytest.mark.parametrize("selection", ["static", "dynamic"])
+def test_system_cli_replays_recorded_hbfsim_timings(tmp_path, capsys, selection):
     model = load_model("llama-3.1-8b")
     rows = [row(0, layer, burst_bytes=0, est_ns=0, bound_ns=0) for layer in range(model.layers)]
     rows[0] = row(0, 0)
@@ -76,7 +77,7 @@ def test_system_cli_replays_recorded_hbfsim_timings(tmp_path):
         {"step": 0, "layer": 0, "hbfsim_ns": 235000},
     ])
     (tmp_path / "meta.json").write_text(json.dumps({
-        "system": META | {"hbf_timing": "hbfsim", "model": model.name, "gpu": GPU.name},
+        "system": META | {"hbf_timing": "hbfsim", "model": model.name, "gpu": GPU.name, "selection": selection},
     }))
 
     result = main([str(tmp_path)])
@@ -84,3 +85,7 @@ def test_system_cli_replays_recorded_hbfsim_timings(tmp_path):
     assert "HBFSim" in (tmp_path / "system_report.md").read_text()
     with pytest.raises(SystemExit):
         main([str(tmp_path), "--batch", "8"])
+    if selection == "dynamic":
+        with pytest.raises(SystemExit):
+            main([str(tmp_path), "--selection", "static", "--overlap", "prefetch:1"])
+        assert "--selection must match the recorded HBFSim run" in capsys.readouterr().err
