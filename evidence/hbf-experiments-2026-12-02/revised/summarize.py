@@ -271,10 +271,11 @@ def deployment_report(source):
 
 
 def mixed_report(stage, source, dest):
-    data = rows(source / "cases/summary.csv")
-    assert len(data) >= 7
-    for name in ("summary.csv",):
-        (dest / name).write_text((source / "cases" / name).read_text())
+    cases = Path((source / "cases-current").read_text().strip())
+    data = rows(cases / "summary.csv")
+    assert len(data) == 7
+    (dest / "summary.csv").write_text((cases / "summary.csv").read_text())
+    archive(cases, dest)
     body = ["128K，1024 GB/s/栈，B8。连续回放第 32–39 层，层间没有 GPU 计算空隙。"
             "每层 decode 写回 16 页，导入档额外以 2.632 GB/s/卡均匀抵达。"
             "主对照使用 die 阻塞，写完成时间从到达计。",
