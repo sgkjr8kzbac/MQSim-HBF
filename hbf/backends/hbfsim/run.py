@@ -6,8 +6,12 @@ import hashlib
 import heapq
 import json
 import math
+import os
+import select
 import subprocess
+import tempfile
 import time
+from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
 
@@ -132,8 +136,22 @@ class HbfSimError(RuntimeError):
     """Raised when the HBFSim engine returns an error receipt or terminates abnormally."""
 
 
+def _wait_for_pipe(fd: int, event: int, deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("deadline exceeded")
+    poller = select.poll()
+    poller.register(fd, event)
+    if not poller.poll(math.ceil(remaining * 1000)):
+        raise TimeoutError("deadline exceeded")
+
+
 class HbfSimSession:
-    """Interactive wrapper around the compiled ``hbfsim`` transaction engine."""
+    """Interactive wrapper around the compiled ``hbfsim`` transaction engine.
+
+    ``timeout_s`` bounds startup and each command's write and reply together.
+    Shutdown shares the same limit, capped at 30 seconds.
+    """
 
     def __init__(
         self,
@@ -148,7 +166,11 @@ class HbfSimSession:
         heatmap_path: Path | None = None,
         heatmap_bins: int = 0,
         cli_overrides: dict[str, str] | None = None,
+        timeout_s: float = 1200,
     ):
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            raise ValueError("HBFSim session timeout must be positive and finite")
+        self._timeout_s = timeout_s
         self.binary = Path(binary or build(target="hbfsim")).resolve()
         self.config_path = Path(config_path).resolve()
         self.work_dir = Path(work_dir).resolve()
@@ -176,32 +198,73 @@ class HbfSimSession:
                 cmd.extend([f"--{k}", str(v)])
 
         self.command = cmd
-        self._proc = subprocess.Popen(
-            cmd,
-            cwd=str(self.work_dir),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
-        self.ready_receipt = self._read_json()
-        if self.ready_receipt.get("result") != "ready":
-            raise HbfSimError(f"HBFSim failed to start: {self.ready_receipt}")
+        # A child writing diagnostics must make progress even when the parent is reading stdout.
+        self._stderr = tempfile.TemporaryFile()
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                cwd=str(self.work_dir),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=self._stderr,
+                bufsize=0,
+            )
+        except BaseException:
+            self._stderr.close()
+            raise
+        self._stdout_pending = bytearray()
+        try:
+            os.set_blocking(self._proc.stdin.fileno(), False)
+            self.ready_receipt = self._exchange(None, time.monotonic() + self._timeout_s, "startup")
+            if self.ready_receipt.get("result") != "ready":
+                raise HbfSimError(f"HBFSim failed to start: {self.ready_receipt}")
+        except BaseException:
+            self._dispose()
+            raise
 
-    def _read_json(self) -> dict:
-        line = self._proc.stdout.readline()
-        if not line:
-            stderr = self._proc.stderr.read() if self._proc.stderr else ""
-            rc = self._proc.wait()
-            raise HbfSimError(f"HBFSim closed stdout (rc={rc}): {stderr.strip()}")
-        return json.loads(line)
+    def _read_json(self, deadline: float) -> dict:
+        fd = self._proc.stdout.fileno()
+        pending = self._stdout_pending
+        end = pending.find(b"\n")
+        while end < 0:
+            _wait_for_pipe(fd, select.POLLIN, deadline)
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                raise EOFError("closed stdout before a complete receipt")
+            end = chunk.find(b"\n")
+            if end >= 0:
+                end += len(pending)
+            pending.extend(chunk)
+        receipt = json.loads(pending[:end])
+        del pending[:end + 1]
+        if not isinstance(receipt, dict):
+            raise ValueError("expected a JSON object as a receipt")
+        return receipt
+
+    def _exchange(self, text: str | None, deadline: float, operation: str) -> dict:
+        if self._stderr.closed:
+            raise HbfSimError("HBFSim session is closed")
+        try:
+            if text is not None:
+                fd = self._proc.stdin.fileno()
+                data = memoryview(text.encode("utf-8"))
+                while data:
+                    _wait_for_pipe(fd, select.POLLOUT, deadline)
+                    try:
+                        data = data[os.write(fd, data):]
+                    except BlockingIOError:
+                        continue
+            return self._read_json(deadline)
+        except (OSError, EOFError, ValueError) as error:
+            details = self._dispose(read_stderr=True)
+            suffix = f": {details}" if details else ""
+            raise HbfSimError(f"HBFSim {operation} failed ({error}, rc={self._proc.returncode}){suffix}") from error
+        except BaseException:
+            self._dispose()
+            raise
 
     def _send(self, text: str) -> dict:
-        assert self._proc.stdin is not None
-        self._proc.stdin.write(text)
-        self._proc.stdin.flush()
-        return self._read_json()
+        return self._exchange(text, time.monotonic() + self._timeout_s, "command")
 
     def _send_batch_body(self, batch_id: str, body: str, *, completions: bool = False) -> dict:
         digest = _digest(body)
@@ -288,28 +351,51 @@ class HbfSimSession:
             raise HbfSimError(receipt.get("message", str(receipt)))
         return parse_wear_snapshot(receipt)
 
-    def close(self) -> dict | None:
-        if self._proc.poll() is not None:
-            return None
+    def _dispose(self, *, read_stderr: bool = False) -> str:
+        if self._stderr.closed:
+            return ""
         try:
-            receipt = self._send("QUIT\n")
-        except Exception:
-            receipt = None
+            if self._proc.poll() is None:
+                with suppress(ProcessLookupError):
+                    self._proc.kill()
+                self._proc.wait()
+            if read_stderr:
+                # Keep the end of large stderr reports where the failure is usually logged.
+                size = self._stderr.seek(0, os.SEEK_END)
+                self._stderr.seek(max(0, size - 8192))
+                return self._stderr.read().decode("utf-8", errors="replace").strip()
+            return ""
         finally:
-            if self._proc.stdin:
-                self._proc.stdin.close()
-            self._proc.wait(timeout=30)
-            if self._proc.stdout:
-                self._proc.stdout.close()
-            if self._proc.stderr:
-                self._proc.stderr.close()
-        return receipt
+            self._proc.stdin.close()
+            self._proc.stdout.close()
+            self._stderr.close()
+
+    def close(self) -> dict | None:
+        try:
+            if self._proc.poll() is not None:
+                return None
+            deadline = time.monotonic() + min(30, self._timeout_s)
+            receipt = self._exchange("QUIT\n", deadline, "shutdown")
+            try:
+                rc = self._proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired as error:
+                raise HbfSimError("HBFSim did not exit after its shutdown receipt") from error
+            if rc or receipt.get("result") != "stopped":
+                raise HbfSimError(f"HBFSim failed to stop (rc={rc}): {receipt}")
+            return receipt
+        finally:
+            self._dispose()
 
     def __enter__(self) -> HbfSimSession:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
+        try:
+            self.close()
+        except HbfSimError as error:
+            if exc is None:
+                raise
+            exc.add_note(str(error))
 
 
 def _unpack_wear_erases(geom: HbfSimGeometry, static_blocks: int, wear: dict) -> np.ndarray:
