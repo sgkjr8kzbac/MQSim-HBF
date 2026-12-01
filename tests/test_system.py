@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 
 from hbf.models import MODELS, ModelSpec, experts_touched, load_model, presets
-from hbf.ext.system import (GPUS, GpuSpec, SystemOptions, evaluate, linear_ns, load_gpu, main,
-                            parse_overlap, read_layers, timeline)
+from hbf.ext.system import (GPUS, GpuSpec, SystemOptions, decode_activation_workspace_bytes, evaluate, linear_ns,
+                            load_gpu, main, parse_overlap, read_layers, timeline)
 
 LLAMA = load_model("llama-3.1-8b")
 META = {"batch": 1, "stacks": 1, "selection": "static", "kv_format": "bf16"}
@@ -159,15 +159,39 @@ def test_hbm_fits_boundary():
     over = evaluate(rows(), LLAMA, gpu(hbm_capacity=weights + 3_999_999), SystemOptions(), meta).steps[0]
     assert over["hbm_fits"] is False
     assert evaluate(rows(), LLAMA, gpu(), SystemOptions(), META).steps[0]["hbm_fits"] is None
-    # HBF plan: weights + B x HBM-tier bytes + (d+1) x max layer burst x B/b = 4 x 500 + 2 x 1,000 x 2.
-    data = rows()
+
+
+@pytest.mark.parametrize(("overlap", "consume", "buffers"), [
+    ("serial", "stream", 0),
+    ("serial", "staged", 1),
+    ("prefetch:1", "stream", 2),
+])
+def test_hybrid_capacity_checks_same_budget_in_summary_and_steps(overlap, consume, buffers):
+    meta = META | {"batch": 4, "stacks": 2, "hbm_tier_bytes_per_request": 500}
+    data = rows(steps=(0, 1))
     data[7]["burst_bytes"] = 1000
-    meta |= {"hbm_tier_bytes_per_request": 500}
-    for capacity, expected in ((weights + 6000, True), (weights + 5999, False)):
-        step = evaluate(data, LLAMA, gpu(hbm_capacity=capacity), SystemOptions("prefetch:1"), meta).steps[0]
-        assert step["hbm_fits_hbf"] is expected
-    step = evaluate(data, LLAMA, gpu(hbm_capacity=weights + 2000), SystemOptions(), meta).steps[0]
-    assert step["hbm_fits_hbf"] is True  # serial: no prefetch buffer
+    data[32 + 12]["burst_bytes"] = 1500
+    data[0]["hbm_bytes"] = 1200  # x B/b: more HBM-resident KV than metadata accounts for
+    options = SystemOptions(overlap, consume)
+    resident = LLAMA.weights_bytes + decode_activation_workspace_bytes(LLAMA, 4) + 2400
+    peak = resident + buffers * 3000
+    fits = evaluate(data, LLAMA, gpu(hbm_capacity=peak), options, meta)
+    assert fits.context["hbf_fits_hbm"] and all(s["hbm_fits_hbf"] for s in fits.steps)
+    over = evaluate(data, LLAMA, gpu(hbm_capacity=peak - 1), options, meta)
+    assert not over.context["hbf_fits_hbm"]
+    assert [s["hbm_fits_hbf"] for s in over.steps] == [buffers > 0, False]
+    assert over.context["hbm_staging_gb"] == buffers * 3000 / 1e9
+    with pytest.raises(ValueError, match="HBM capacity exceeded"):
+        evaluate(data, LLAMA, gpu(hbm_capacity=peak - 1),
+                 SystemOptions(overlap, consume, strict_hbm_fit=True), meta)
+
+
+def test_hbf_only_step_capacity_includes_sram_workspace():
+    options = SystemOptions(attach="hbf_only", weights="hbf", base_die_sram_mib=0)
+    result = evaluate(rows(), LLAMA, gpu(), options, META)
+    assert not result.context["sram_fits"]
+    assert not result.context["hbf_fits_hbm"]
+    assert result.steps[0]["hbm_fits_hbf"] is False
 
 
 def test_batch_scaling_with_two_stacks():

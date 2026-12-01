@@ -744,17 +744,19 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
             return max(0.0, row["burst_bytes"] - w_per_row)
         return row["burst_bytes"]
 
-    max_layer_burst = max(_layer_kv_burst(row, lyr) for rows in steps_dict.values() for lyr, row in enumerate(rows))
     max_layer_w_hbf = max(weight_split.layer_hbf_bytes, default=0.0) if has_hbf_weights else 0.0
-    if options.mode == "prefetch":
-        staging_bytes = (options.depth + 1) * (max_layer_burst * scale + max_layer_w_hbf)
-    elif options.kv_consume == "staged":
-        staging_bytes = max_layer_burst * scale + max_layer_w_hbf
-    else:
-        staging_bytes = 0.0
+    staging_layers = options.depth + 1 if options.mode == "prefetch" else int(options.staged)
+    staging_by_step = {
+        step: staging_layers * (max(_layer_kv_burst(row, lyr) for lyr, row in enumerate(rows)) * scale
+                                + max_layer_w_hbf)
+        for step, rows in steps_dict.items()
+    }
+    peak_staging = max(staging_by_step.values())
+    # Resident KV and workspace stay allocated across steps; only the staging demand varies.
     hbm_kv_from_meta = batch * meta["hbm_tier_bytes_per_request"]
     hbm_kv_from_rows = max(sum(row["hbm_bytes"] for row in rows) * scale for rows in steps_dict.values())
-    cap = check_hbm_capacity(
+    hybrid_capacity = functools.partial(
+        check_hbm_capacity,
         model,
         gpu,
         batch=batch,
@@ -763,9 +765,9 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
         options=options,
         hbf_stacks=pkg.hbf_stacks,
         hbm_kv_bytes=max(hbm_kv_from_meta, hbm_kv_from_rows),
-        staging_bytes=staging_bytes,
         weights_on_hbm_frac=weight_split.hbm_frac,
     )
+    cap = hybrid_capacity(staging_bytes=peak_staging)
 
     flops, vector, bandwidth = eff_gpu.flops, eff_gpu.vector, eff_gpu.bandwidth
     bw_scale = (eff_gpu.hbm_bytes_s / gpu.hbm_bytes_s) if gpu.hbm_bytes_s > 0 else 0.0
@@ -949,14 +951,8 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
                 "hbm_layer_ns": hbm_pre[layer] + ha + hbm_post[layer], "attn_flops": term["attn_flops"],
                 "wait_est_ns": waits["est"][layer], "wait_bound_ns": waits["bound"][layer],
             })
-        buffer = ((options.depth + 1) * (max(_layer_kv_burst(row, lyr) for lyr, row in enumerate(rows)) * scale
-                                         + max_layer_w_hbf)
-                  if options.mode == "prefetch" else 0)
-        hbm_hbf_cap = check_hbm_capacity(
-            model, gpu, batch=batch, options=options, hbf_stacks=pkg.hbf_stacks,
-            hbm_kv_bytes=batch * meta["hbm_tier_bytes_per_request"], staging_bytes=buffer,
-            weights_on_hbm_frac=weight_split.hbm_frac, include_activations=False, strict=False,
-        )
+        buffer = staging_by_step[step]
+        hbm_hbf_cap = cap if buffer == peak_staging else hybrid_capacity(staging_bytes=buffer)
         w_est_tot = (sum(h_w_pre_by_kind["est"]) + sum(h_w_post_by_kind["est"])
                      + (w_lm_by_kind["est"] or 0.0))
         w_bnd_tot = (sum(h_w_pre_by_kind["bound"]) + sum(h_w_post_by_kind["bound"])
@@ -1085,9 +1081,10 @@ def assumptions(context):
         f"层内 pre、注意力、post 依次执行；每层另加 layer_overhead_ns = {gpu.layer_overhead_ns:g} ns（kernel 启动等，假设）。",
         "HBM 基线：KV 以同一存储格式（64 B 粒度的 burst 字节加 HBM 层字节）全部从 HBM 读取，"
         "层时间 = pre + max(KV 字节 / BW, 注意力计算) + post。",
-        "容量：hbm_fits = 权重 + B × 每请求 KV 页占用 ≤ HBM 容量（KV 全放 HBM）；"
-        "hbm_fits_hbf = 权重 + B × 每请求 HBM 层字节 + 预取缓冲 ≤ HBM 容量。"
-        "HBM 容量按标称 GB 的十进制字节，比驱动报告的可用容量约小 7%，偏保守；激活、CUDA 上下文和内存碎片不计。",
+        "容量：hbm_fits 按全 HBM 方案的权重和全部驻留 KV 计算，省略激活与工作区。"
+        "hbm_fits_hbf 计入 HBM 权重、驻留 KV、解码激活与工作区，以及当前步暂存缓冲；"
+        "仅 HBF 封装的激活、工作区和暂存缓冲计入基底裸片 SRAM。"
+        "HBM 容量使用十进制 GB，CUDA 上下文和内存碎片省略。",
         hbf_efficiency,
         "decode 追加写（新 token 的 KV 写入 HBF）以及 HBF 编程、擦除对读的干扰不计。",
     ]
@@ -1113,12 +1110,13 @@ def assumptions(context):
                      "也不早于第 l−1 层读完；预取数据先进入 HBM，注意力项用 a_staged，kv_consume 不起作用；"
                      "写入 HBM 的开销不计。查询相关的选择（selection = dynamic）不能预取。"
                      "等待占比 = Σ max(0, r_end(l) − (c_end(l−1) + pre)) / T。")
-        lines.append(f"预取缓冲 = {d + 1} 层 × 该步最大层 burst 字节 × B/b，计入 hbm_fits_hbf。")
     else:
         lines.append(f"ideal：HBF 读与计算完全重叠，T = max(Σ h, Σ (pre + a + post))，a 按 kv_consume = "
                      f"{options.kv_consume} 取值，是上界；等待占比 = max(0, Σ h − Σ (pre + a + post)) / T。")
-    if options.mode != "prefetch":
-        lines.append("serial 与 ideal 不计预取缓冲。")
+    if options.staged:
+        d = options.depth + 1 if options.mode == "prefetch" else 1
+        lines.append(f"暂存缓冲按 {d} 层计，每层预算取该步最大的 KV 传输字节数（按 B/b 折算）"
+                     "与最大的 HBF 层权重字节数之和，计入 hbm_fits_hbf。")
     lines.append("等待占比的分母 T 是各层时间之和，不含 lm_head 与 layer_overhead。")
     if (options.attach != "cascade" or options.hbm_stacks is not None
             or context.get("shared_link_gb_s") is not None):
