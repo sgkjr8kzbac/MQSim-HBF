@@ -384,7 +384,7 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
                 if reads is not None:
                     block_reads[current] = int(reads.max())
                 current, reads = layer.step, np.zeros(cfg.total_units * cfg.blocks_per_plane, dtype=np.int64)
-            reads += np.bincount(block_ids(cfg, placed), minlength=len(reads))
+            np.add.at(reads, block_ids(cfg, placed), 1)
         count = len(layer)
         if layer.subbatch is None:
             parts = [slice(start, start + limit) for start in range(0, count, limit)]
@@ -413,16 +413,18 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
                 "subbatches": len(parts),
                 "batch_rounds": sum(_group_rounds(cfg, placed, group, part)[0] for part in parts),
             }
+            protocol_parts = None
             if protocol is not None:
-                limited = [_protocol_part(cfg, layer, placed, group, protocol, part) for part in parts]
-                row["commands"] = sum(item[2] for item in limited)
-                row["credit_rounds"] = sum(item[1] for item in limited)
-                row["link_rounds"] = sum(item[3] for item in limited)
-                row["protocol_rounds"] = sum(max(item[0], item[3]) for item in limited)
+                protocol_parts = [_protocol_part(cfg, layer, placed, group, protocol, part) for part in parts]
+                row["commands"] = sum(item[2] for item in protocol_parts)
+                row["credit_rounds"] = sum(item[1] for item in protocol_parts)
+                row["link_rounds"] = sum(item[3] for item in protocol_parts)
+                row["protocol_rounds"] = sum(max(item[0], item[3]) for item in protocol_parts)
                 row["protocol_utilization"] = (row["pages"] / (row["protocol_rounds"] * row["planes"])
                                                if row["protocol_rounds"] else None)
             if timing:
-                row.update(_timing_columns(cfg, layer, placed, group, protocol, parts, row, channel_max))
+                row.update(_timing_columns(cfg, layer, placed, group, protocol, parts, protocol_parts,
+                                           row, channel_max))
             rows[group].append(row)
     layers = [row for group in groups for row in rows[group]]
     if reads is not None:
@@ -434,7 +436,7 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
     return layers, steps
 
 
-def _timing_columns(cfg, layer, placed, group, protocol, parts, row, channel_max):
+def _timing_columns(cfg, layer, placed, group, protocol, parts, protocol_parts, row, channel_max):
     """Read-time columns of one layer row (see ``hbf.backends.rounds.timing``)."""
     from .timing import command_ns, estimate_ns
     np = _numpy()
@@ -475,8 +477,7 @@ def _timing_columns(cfg, layer, placed, group, protocol, parts, row, channel_max
         batches = sum(estimate_ns(cfg, placed, group, part) for part in parts)
     else:
         batches = 0
-        for part in parts:
-            sensed, _, _, link = _protocol_part(cfg, layer, placed, group, protocol, part)
+        for part, (sensed, _, _, link) in zip(parts, protocol_parts):
             batches += limited(estimate_ns(cfg, placed, group, part), max(sensed, link))
     return {
         "est_ns": estimate, "est_batches_ns": batches, "bound_ns": bound,
