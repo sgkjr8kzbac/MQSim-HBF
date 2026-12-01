@@ -54,7 +54,13 @@ case "$stage" in
         "$py" "$sliding/continuous-mixed/replay.py" "$cases" 8 --blocking die --policies before after deferred
         ;;
     7)
-        "$py" "$sliding/media-variance/replay.py" "$out/cases"
+        cases="$out/cases"
+        if [[ -e $cases ]]; then
+            attempt=$(mktemp -d "$out/retry.XXXXXX")
+            cases="$attempt/cases"
+        fi
+        printf '%s\n' "$cases" > "$out/cases-current"
+        "$py" "$sliding/media-variance/replay.py" "$cases"
         ;;
     8)
         "$py" "$here/window.py" "$out" --workers "$workers"

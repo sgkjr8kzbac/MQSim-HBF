@@ -1,0 +1,43 @@
+{
+  "mode": "same-address",
+  "p": 0.001,
+  "layers": 7,
+  "retry_pages": 1457,
+  "retry_buffer_hits": 1457,
+  "retry_media_reads": 0,
+  "sample_hbf_ms": 1.55216542081021,
+  "modeled_hbf_ms": 24.351005621512044,
+  "tpot_band_ms": {
+    "serial-staged": 76.82643042923559,
+    "prefetch1-staged": 58.4876227572379,
+    "serial-stream": 55.6871382692356
+  },
+  "hbm_fit_by_mode": {
+    "serial-staged": {
+      "hbf_fits_hbm": true,
+      "hbm_fit_message": "",
+      "effective_hbm_gb": 90.0,
+      "hbm_staging_gb": 1.333788672,
+      "hbm_required_gb": 74.108156416
+    },
+    "prefetch1-staged": {
+      "hbf_fits_hbm": true,
+      "hbm_fit_message": "",
+      "effective_hbm_gb": 90.0,
+      "hbm_staging_gb": 2.667577344,
+      "hbm_required_gb": 75.441945088
+    },
+    "serial-stream": {
+      "hbf_fits_hbm": true,
+      "hbm_fit_message": "",
+      "effective_hbm_gb": 90.0,
+      "hbm_staging_gb": 0.0,
+      "hbm_required_gb": 72.774367744
+    }
+  },
+  "delta_ms_by_mode": {
+    "serial-staged": 0.009799182483561708,
+    "prefetch1-staged": 0.004630423350263868,
+    "serial-stream": 0.009799182483568813
+  }
+}

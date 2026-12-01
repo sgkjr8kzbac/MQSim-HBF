@@ -26,7 +26,7 @@ def archive(source, dest):
             target = dest / "receipts" / f.name
             target.mkdir(parents=True, exist_ok=True)
             for name in ("experiment.json", "hbfsim.cfg", "layers.csv", "summary.json", "timeseries.csv",
-                         "phase-timing.csv"):
+                         "phase-timing.csv", "result.json"):
                 if (f / name).is_file():
                     (target / name).write_text((f / name).read_text())
 
@@ -278,29 +278,41 @@ def mixed_report(stage, source, dest):
     archive(cases, dest)
     body = ["128K，1024 GB/s/栈，B8。连续回放第 32–39 层，层间没有 GPU 计算空隙。"
             "每层 decode 写回 16 页，导入档额外以 2.632 GB/s/卡均匀抵达。"
-            "主对照使用 die 阻塞，写完成时间从到达计。",
-            table(("阻塞", "策略", "含导入", "8 层读 (ms)", "读增量 (ms)", "写 p95 (µs)", "写最大 (µs)",
-                   "HBM 缓冲 (KiB)"),
-                  ((r["blocking"], r["policy"], r["prefill"], fmt(r["read_ms"], 3), fmt(r["read_extra_ms"], 3),
-                    fmt(r["write_p95_us"]), fmt(r["write_max_us"]), fmt(r["hbm_buffer_kib"], 1)) for r in data)),
+            "主对照使用 die 阻塞，写完成时间从到达计。导入率各组相同，读得越久就会收到越多导入页。",
+            table(("阻塞", "策略", "含导入", "写入页数", "8 层读 (ms)", "读增量 (ms)", "读写全完 (ms)",
+                   "写 p95 (µs)", "写最大 (µs)", "HBM 缓冲 (KiB)"),
+                  ((r["blocking"], r["policy"], r["prefill"], r["writes"], fmt(r["read_ms"], 3), fmt(r["read_extra_ms"], 3),
+                    fmt(r["all_work_ms"], 3), fmt(r["write_p95_us"]), fmt(r["write_max_us"]), fmt(r["hbm_buffer_kib"], 1))
+                   for r in data)),
             mlink(stage, "summary.csv", "连续读写对照")]
     return "\n\n".join(body)
 
 
 def retry_report(stage, source, dest):
-    source = source / "cases"
+    source = Path((source / "cases-current").read_text().strip())
     archive(source, dest)
     data = json.loads((source / "summary.json").read_text())
     tr = rows(source / "tr-variation.csv")
-    assert [r["p"] for r in data] == [0, 1e-4, 1e-3, .01]
+    original = next(r for r in rows(HERE.parent / "preflight/reproduction.csv")
+                    if r["GB/s cap"] == "1024" and r["submit"] == "refill")
+    assert abs(data[0]["modeled_hbf_ms"] - float(original["HBF ms"])) < .001
+    assert [r["p"] for r in data if r["mode"] == "same-address"] == [0, 1e-4, 1e-3, .01]
+    assert [r["p"] for r in data if r["mode"] == "cold-same-plane"] == [1e-4, 1e-3, .01]
     ratios = [float(r["uniform_mean_us"])/float(r["fixed_4us"])-1 for r in tr]
-    body = ["1024 GB/s/栈、128K、B8、Grade 2。七层抽样，原读完成后对同地址发起重试。"
-            "tR 蒙特卡洛按各 plane 实际页数独立抽样 3–5 µs，每段用最慢 plane。",
-            table(("重试概率", "样本重读页", "全模型 HBF 读增量 (ms)", *[m + " 增量 (ms)" for m in MODES]),
-                 ((f'{r["p"]:g}', r["retry_pages"], fmt(r["modeled_hbf_ms"]-data[0]["modeled_hbf_ms"], 6),
+    labels = {"same-address": "同地址", "cold-same-plane": "同 plane 冷页"}
+    body = ["1024 GB/s/栈、128K、B8、Grade 2。七层抽样，原读完成后按概率重发。"
+            "同地址重发可能命中设备读缓冲。每个概率再用同一批样本、在同一 plane 读一个未访问的已驻留页，"
+            "确保产生额外 NAND 感测，用于估计绕过缓存时的资源开销。冷页沿用模型的固定 tR，"
+            "重试参考值 1.75×tR 没有注入事件。零重试组与 A3 的设备计时一致。"
+            "tR 蒙特卡洛是解析估计，按各 plane 实际页数独立抽样 3–5 µs，每段用最慢 plane。",
+            table(("重发方式", "重试概率", "样本重读页", "缓冲命中", "实际感测", "全模型 HBF 读增量 (ms)",
+                   *[m + " 增量 (ms)" for m in MODES]),
+                 ((labels[r["mode"]], f'{r["p"]:g}', r["retry_pages"], r["retry_buffer_hits"], r["retry_media_reads"],
+                   fmt(r["modeled_hbf_ms"]-data[0]["modeled_hbf_ms"], 6),
                    *(fmt(r["delta_ms_by_mode"][m], 6) for m in MODES)) for r in data)),
             f"相对固定 4 µs，均匀 tR 的最慢 plane 段均值增量为 {min(ratios)*100:.2f}%–{max(ratios)*100:.2f}%。"
             + mlink(stage, "tr-variation.csv", "逐层 Monte Carlo")]
+
     return "\n\n".join(body)
 
 

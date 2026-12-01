@@ -60,7 +60,7 @@ class Mixer:
         self.sequence = 0
         self.events = Counter()
 
-    def issue(self, op, pages, ready):
+    def issue(self, op, pages, ready, *, allow_read_buffer_hits=False):
         gap = math.ceil(max(0.0, ready - self.origin) * 10**6) / 10**6
         ids = [f"r{self.sequence}/{j}" for j in range(len(pages))]
         tail = f" bytes={PAGE} issue_ns={gap:.6f} duration_ns=0 deps=- stack=-\n"
@@ -82,10 +82,11 @@ class Mixer:
         finish = [float(r["finish_ns"]) for r in obs]
         assert min(finish) > self.origin and abs(max(finish) - response["finish_ns"]) < 1e-7
         delta = extract_hbf_delta(response)
-        assert delta["page_reads"] == (len(pages) if op == "R" else 0)
+        hits = delta["read_buffer_hits"]
+        assert allow_read_buffer_hits or hits == 0, delta
+        assert delta["page_reads"] + hits == (len(pages) if op == "R" else 0), delta
         assert delta["page_programs"] == (len(pages) if op == "W" else 0)
-        assert delta["read_buffer_hits"] == 0
-        for key in ("page_reads", "page_programs", "block_erases"):
+        for key in ("page_reads", "page_programs", "block_erases", "read_buffer_hits"):
             self.events[key] += delta[key]
         return finish
 
