@@ -38,7 +38,7 @@ OPTS = SystemOptions(attach="replace", hbm_stacks=4, timing="aic", overlap="seri
 SPLIT = resolve_weight_split(MODEL, OPTS.weights, weight_hbf_layers=LAYERS_ON_HBF)
 
 
-def run(rate, batch, label="dense", keep=1.0, sample=False, *, submit="refill",
+def run(rate, batch, label="dense", keep=1.0, sample=False, sample_exact=False, *, submit="refill",
         inflight_pages=None, refill_pages=None, context=CONTEXT, speed_grade=2,
         topology="ocp-16x64", read_ns=None, planes=None):
     overrides = {k: v for k, v in (("read_ns", read_ns), ("planes", planes)) if v is not None}
@@ -48,8 +48,8 @@ def run(rate, batch, label="dense", keep=1.0, sample=False, *, submit="refill",
     # sink_recent keeps full BF16 KV resident while reading a fixed page-aligned window and sink.
     mode = "dense" if keep == 1 else "sink_recent"
     accesses = list(generate(cfg, layout, mode, fraction=keep, count=16))
-    selected_layers = {0, LAYERS_ON_HBF} if sample else set(range(MODEL.layers))
-    if sample:
+    selected_layers = {0, LAYERS_ON_HBF} if sample or sample_exact else set(range(MODEL.layers))
+    if sample or sample_exact:
         accesses = [access for access in accesses if access.layer in selected_layers]
     meta, stream = iter_trace(cfg, layout, accesses, stream_reads=True)
     meta, stream = attach_read_weights(cfg, meta, stream, MODEL, weights=OPTS.weights,
@@ -82,7 +82,8 @@ def run(rate, batch, label="dense", keep=1.0, sample=False, *, submit="refill",
             rows[chunk.layer] = row
             yield chunk
 
-    tag = f"{'pilot' if sample else label}-{rate}-b{batch}"
+    tag_prefix = "pilot-exact" if sample_exact else ("pilot" if sample else label)
+    tag = f"{tag_prefix}-{rate}-b{batch}"
     if context != CONTEXT or topology != "ocp-16x64" or speed_grade != 2 or read_ns is not None:
         tag += f"-{context // 1024}k-{topology}-g{speed_grade}-tr{cfg.read_ns:g}"
     if submit == "fence":
@@ -145,12 +146,19 @@ def run(rate, batch, label="dense", keep=1.0, sample=False, *, submit="refill",
         print(tag, [(r["batch"], round(r["pilot_tpot_ms"], 2)) for r in report[:10]], flush=True)
         return
 
+    if sample_exact:
+        for layer in range(MODEL.layers):
+            if layer not in timing:
+                ref = 0 if layer < LAYERS_ON_HBF else LAYERS_ON_HBF
+                rows[layer] = dict(rows[ref], layer=layer)
+                timing[layer] = timing[ref]
     result, tpot_band, hbm_band = evaluate_band(
         [rows[layer] for layer in range(MODEL.layers)], MODEL, GPU, OPTS, meta_system,
         {(0, layer): time for layer, time in timing.items()}, 0)
     summary = result.steps[0]
     assert result.context["aic_commit"], "AIC tables must be available"
-    assert abs(summary["hbf_read_est_ns"] - h_steps[0]["hbfsim_ns"]) < 1
+    if not sample_exact:
+        assert abs(summary["hbf_read_est_ns"] - h_steps[0]["hbfsim_ns"]) < 1
     with (out / "system_steps.csv").open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(summary))
         writer.writeheader()
@@ -159,10 +167,12 @@ def run(rate, batch, label="dense", keep=1.0, sample=False, *, submit="refill",
         "aic": {key: value for key, value in result.context.items() if key.startswith("aic_")},
         "hbm_required_gb": result.context["hbm_required_gb"], "result": summary,
         "tpot_band_ms": tpot_band, "hbm_fit_by_mode": hbm_band,
+        "sample_exact": sample_exact, "replayed_read_ns": h_steps[0]["hbfsim_ns"],
         "hbf_read_pages": stats["total_read_pages"], "kv_read_pages": stats["cls_counts"]["kv"],
         "weight_read_pages": stats["cls_counts"]["weight"],
     })
     print(tag, f"TPOT={summary['tpot_hbf_est_ns']/1e6:.4f}ms", flush=True)
+    return out
 
 
 if __name__ == "__main__":
@@ -170,7 +180,9 @@ if __name__ == "__main__":
     parser.add_argument("rate", type=int)
     parser.add_argument("batch", type=int)
     parser.add_argument("keep", type=float, nargs="?", default=1)
-    parser.add_argument("--sample", action="store_true")
+    sampling = parser.add_mutually_exclusive_group()
+    sampling.add_argument("--sample", action="store_true")
+    sampling.add_argument("--sample-exact", action="store_true")
     parser.add_argument("--context", type=int, default=CONTEXT)
     parser.add_argument("--speed-grade", type=int, default=2)
     parser.add_argument("--topology", default="ocp-16x64")

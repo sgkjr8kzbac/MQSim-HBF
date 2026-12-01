@@ -1,0 +1,3 @@
+step,layer,subbatches,read_pages,write_pages,hbfsim_ns,media_page_reads,read_buffer_hits,read_buffer_misses,page_programs,block_erases
+0,0,67,548864,0,373704.42382755823,548864,0,548864,0,0
+0,36,16,131072,0,91206.93357426784,131072,0,131072,0,0

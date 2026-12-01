@@ -1,0 +1,146 @@
+{
+  "case": "pilot-exact-1536-b8-128k-16x4-g2-tr2731",
+  "mode": "dense",
+  "requested_recent_fraction": 1.0,
+  "context": 131072,
+  "subbatch_pages": 8192,
+  "device": {
+    "channels": 16,
+    "chips": 4,
+    "dies": 1,
+    "planes": 16,
+    "page_bytes": 4096,
+    "sector_bytes": 512,
+    "pages_per_block": 256,
+    "blocks_per_plane": 512,
+    "read_ns": 2731,
+    "program_ns": 100000,
+    "erase_ns": 1000000,
+    "op_ratio": 0.07,
+    "gc_threshold": 0.05,
+    "aggregate_gb_s": 1536,
+    "transfer_rate": 1000,
+    "pcie_lane_gb_s": 256,
+    "pcie_lanes": 16,
+    "queue_depth": 65535,
+    "queue_fetch": 65535,
+    "batch_pages": 8192,
+    "interval_ns": 100000000,
+    "cmd_ns": 290,
+    "rb_ns": 20,
+    "host_ns": 1,
+    "suspend": "NONE",
+    "suspend_ns": 100000,
+    "suspend_threshold_ns": 100000,
+    "scheduler": "PRIORITY_OUT_OF_ORDER",
+    "onfi": null,
+    "plane_rule": null,
+    "dbsy_ns": null,
+    "coalesce_ns": null,
+    "read_plane_ns": null,
+    "cache_read": false,
+    "address_map": "cwdp",
+    "stacks": 4,
+    "stack_interleave": "page"
+  },
+  "hbf_usable_pages": 499289600,
+  "hbf_resident_pages": 99008504,
+  "hbf_high_page": 99975168,
+  "weights": {
+    "mode": "split",
+    "model": "llama-3.1-70b",
+    "base_local": 21233664,
+    "total_pages": 15040512,
+    "per_stack_pages": 3760128,
+    "total_hbf_bytes": 61605937152.0,
+    "decode_hbf_bytes": 61605937152.0,
+    "hbf_frac": 0.43659711075441415,
+    "hbm_frac": 0.5634028892455859,
+    "include_lm_head": true,
+    "resident": [
+      [
+        84934656,
+        99975168
+      ]
+    ]
+  },
+  "system": {
+    "kv_bytes_per_request": 42949672960,
+    "hbm_tier_bytes_per_request": 0,
+    "model": "llama-3.1-70b",
+    "gpu": "b200",
+    "batch": 8,
+    "analysis_batch": 8,
+    "stacks": 4,
+    "all_stacks": true,
+    "weights_in_trace": true,
+    "hbf_timing": "hbfsim",
+    "kv_format": "bf16",
+    "selection": "static",
+    "context": 131072
+  },
+  "submit": "refill",
+  "speed_grade": 2,
+  "aic": {
+    "aic_commit": "6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39",
+    "aic_framework": "vllm",
+    "aic_version": "0.24.0",
+    "aic_gpu": "b200_sxm",
+    "aic_hbm_bw_scale": 0.5,
+    "aic_fallbacks": [
+      "weights=split: HBF-resident linear layers use roofline compute/HBM split (AIC GEMM tables assume all weights reside in HBM)"
+    ]
+  },
+  "hbm_required_gb": 85.508739072,
+  "result": {
+    "step": 0,
+    "tpot_hbf_est_ns": 198933813.9573454,
+    "tpot_hbf_bound_ns": 198766445.51086524,
+    "tpot_hbm_ns": 140755474.83341056,
+    "tokens_per_s_hbf": 40.21438005363597,
+    "tokens_per_s_hbf_bound": 40.248241997981964,
+    "tokens_per_s_hbm": 56.83615510848372,
+    "hbf_over_hbm": 1.4133291383002409,
+    "hbf_over_hbm_bound": 1.4121400659271894,
+    "gpu_ns": 132498588.17753191,
+    "hbf_read_est_ns": 66435225.779813476,
+    "hbf_read_bound_ns": 66267857.33333333,
+    "hbf_wait_share": 0.3349735195885971,
+    "hbf_wait_share_bound": 0.3344118366448682,
+    "hbm_fits": false,
+    "hbm_fits_hbf": true
+  },
+  "tpot_band_ms": {
+    "serial-staged": 198.9338139573454,
+    "prefetch1-staged": 133.48362159502028,
+    "serial-stream": 91.55963155734541
+  },
+  "hbm_fit_by_mode": {
+    "serial-staged": {
+      "hbf_fits_hbm": true,
+      "hbm_fit_message": "",
+      "effective_hbm_gb": 90.0,
+      "hbm_staging_gb": 6.006243328,
+      "hbm_required_gb": 85.508739072
+    },
+    "prefetch1-staged": {
+      "hbf_fits_hbm": false,
+      "hbm_fit_message": "HBM capacity exceeded on b200 (attach=replace, 4 HBM + 4 HBF stacks): requires 91.51 GB > 90.00 GB available (weights=79.50 GB, activations=0.0037 GB, staging=12.0125 GB, pinned_kv=0.0000 GB). Recommendation: move model weights to HBF (weights='hbf' / R14) or allocate more HBM stacks.",
+      "effective_hbm_gb": 90.0,
+      "hbm_staging_gb": 12.012486656,
+      "hbm_required_gb": 91.5149824
+    },
+    "serial-stream": {
+      "hbf_fits_hbm": true,
+      "hbm_fit_message": "",
+      "effective_hbm_gb": 90.0,
+      "hbm_staging_gb": 0.0,
+      "hbm_required_gb": 79.502495744
+    }
+  },
+  "sample_exact": true,
+  "replayed_read_ns": 1689205.3975338438,
+  "hbf_read_pages": 2514944,
+  "kv_read_pages": 2097152,
+  "weight_read_pages": 417792
+}
