@@ -29,11 +29,13 @@ class StepTime:
 
 @dataclass(frozen=True)
 class ReadPlacement:
-    """Per-layer page load at the source partitions and additional shared-link page traffic."""
+    """Per-layer sensed pages, host bursts, and extra traffic forwarded across stacks."""
 
     partition_pages: np.ndarray
     remote_pages: np.ndarray
     stacks: int
+    stack_burst_bytes: np.ndarray
+    remote_burst_bytes: np.ndarray
 
     def stack_pages(self):
         return self.partition_pages.reshape(len(self.partition_pages), self.stacks, -1).sum(axis=2)

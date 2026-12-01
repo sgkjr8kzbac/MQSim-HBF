@@ -4,6 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..frontend.pages import BURST_BYTES
+
 GIB = 2 ** 30
 DAY = 86400.0
 CAUSES = ("prefill", "decode", "refresh_rd", "refresh_ret", "compaction", "replay", "wave", "padding")
@@ -13,11 +15,27 @@ F1 = {"layer_ns": 4000.0, "round_ns": 4406.0}  # design-B F1 fit: ocp, HBF comma
 HBF_FLAGS = ["--topology", "ocp", "--read-plane-ns", "0", "--coalesce-ns", "1", "--cache-read"]
 
 
-def shared_read_pages(lo, hi, stored_lo, stored_hi, first, tpp):
-    """Count complete stored prefix pages touched by the current attention window."""
-    first_page = np.maximum(stored_lo // tpp, first // tpp)
-    last_page = stored_hi // tpp
-    return np.maximum(0, np.minimum(last_page, -(-hi // tpp)) - np.maximum(first_page, lo // tpp))
+def row_burst_bytes(tokens, tpp, token_bytes):
+    """Host burst bytes for a row packed across complete pages and a final partial page."""
+    full, rem = np.divmod(tokens, tpp)
+    bursts_per_page = -(-(tpp * token_bytes) // BURST_BYTES)
+    return (full * bursts_per_page - (-(rem * token_bytes) // BURST_BYTES)) * BURST_BYTES
+
+
+def shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, token_bytes):
+    """Media pages and host burst bytes read from the completed pages of a shared extent."""
+    start_page = np.maximum(np.maximum(stored_lo // tpp, first // tpp), lo // tpp)
+    stop_page = np.minimum(stored_hi // tpp, -(-hi // tpp))
+    pages = np.where(hi > lo, np.maximum(0, stop_page - start_page), 0)
+    # A window can begin or end inside a shared page. Match the host's burst
+    # granularity at each edge while leaving the media count at whole pages.
+    first_offset = np.maximum(0, lo - start_page * tpp)
+    last_limit = np.minimum(tpp, hi - (stop_page - 1) * tpp)
+    first_skipped = first_offset * token_bytes // BURST_BYTES
+    last_used = -(-(last_limit * token_bytes) // BURST_BYTES)
+    bursts_per_page = -(-(tpp * token_bytes) // BURST_BYTES)
+    bursts = (pages - 1) * bursts_per_page + last_used - first_skipped
+    return pages, np.where(pages > 0, bursts * BURST_BYTES, 0)
 
 
 class Geometry:
@@ -136,14 +154,22 @@ class Geometry:
         """Pages one layer senses per step (ceil), summed over requests, scaled per role."""
         return float(self.per_request_row_pages(ctx, role_share).sum())
 
-    def shared_prefix_read_pages(self, ctx, first, end):
-        """Return pages sensed for each shared prefix extent, with one uniform layer row."""
+    def per_request_burst_bytes(self, ctx):
+        """Host bytes by layer and request, with one representative row for uniform layers."""
+        return (self.heads * sum(row_burst_bytes(self._tokens(spec, ctx), tpp, spec.token_bytes)
+                                 for spec, tpp in zip(self.hbf, self.tpp)))[None, :]
+
+    def shared_prefix_read_load(self, ctx, first, end):
+        """Sensed pages and host burst bytes by shared extent, with one uniform layer row."""
         pages = np.zeros(len(ctx), dtype=float)
+        bursts = np.zeros_like(pages)
         for spec, tpp in zip(self.hbf, self.tpp):
             lo, hi = self.window(spec, ctx)
             stored_lo, stored_hi = self.window(spec, end)
-            pages += self.heads * shared_read_pages(lo, hi, stored_lo, stored_hi, first, tpp)
-        return pages[None, :]
+            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, spec.token_bytes)
+            pages += self.heads * sensed
+            bursts += self.heads * wire
+        return pages[None, :], bursts[None, :]
 
     def hbm_bytes(self, ctx):
         """HBM-tier KV bytes of one request with ``ctx`` tokens (e.g. KIVI's full-precision residual)."""
@@ -167,10 +193,7 @@ class Geometry:
             tok_sum = float(np.sum(tokens))
             if spec.tier == "hbf":
                 tpp = self.page_bytes // spec.token_bytes
-                full_burst = -(-(tpp * spec.token_bytes) // 64) * 64
-                full = tokens // tpp
-                rem = tokens - full * tpp
-                burst += float(np.sum(full * full_burst + -(-(rem * spec.token_bytes) // 64) * 64))
+                burst += float(np.sum(row_burst_bytes(tokens, tpp, spec.token_bytes)))
             else:
                 hbm += tok_sum * spec.token_bytes
             if spec.attended_dims:

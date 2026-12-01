@@ -134,9 +134,11 @@ class Clock(StepClock):
                  "attended_elements": "elements", "hbf_elements": "elements", "dequant_ops": "dequant"}
         placed_loads = (None if read_placement is None else
                         read_placement.rounds(self.banks, self.balance, share))
-        page_bytes = geo.page_bytes if read_placement is not None else 0
-        burst_scale = r.get("burst", 1.0)
-        bytes_per_scaled_page = page_bytes * burst_scale / share if share else 0.0
+        if read_placement is not None:
+            burst_scale = r.get("burst", 1.0)
+            stack_bytes = read_placement.stack_burst_bytes * burst_scale
+            max_stack_bytes = stack_bytes.max(axis=1)
+            shared = stack_bytes.sum(axis=1) * multiplier + read_placement.remote_burst_bytes * burst_scale
         def round_and_share(pages):
             rounds, maximum, total = stack_read_load(
                 pages, partitions, partition_banks, req_stacks, stack_policy,
@@ -164,16 +166,11 @@ class Clock(StepClock):
             )
             link_sig = tuple(round(s, 3) for s in max_share_l) if has_link else ()
             if placed_loads is not None:
-                layer_rounds, maxima, totals = map(tuple, zip(*placed_loads))
-                max_share_l = tuple(ms / total if total else 0.0 for ms, total in zip(maxima, totals))
+                layer_rounds, _, totals = map(tuple, zip(*placed_loads))
                 layer_pages = np.array(totals, dtype=float)
-                base_bytes = np.array([d["burst_bytes"] for d in layer_demands])
-                removed = (per_req_layers.sum(axis=1) - layer_pages) * bytes_per_scaled_page
-                physical = np.maximum(0.0, base_bytes - removed)
-                shared = physical * multiplier + read_placement.remote_pages * (page_bytes * burst_scale)
                 for demand, link_bytes in zip(layer_demands, shared):
                     demand["kv_link_bytes"] = float(link_bytes / multiplier)
-                link_sig = tuple(zip(max_share_l, totals, physical.tolist(), shared.tolist()))
+                link_sig = (totals, tuple(max_stack_bytes), tuple(shared))
             key = ("L", all_stacks, b, layer_rounds, d_sig, link_sig)
             hit = self.cache.get(key)
             if hit is not None:
@@ -185,9 +182,9 @@ class Clock(StepClock):
                     continue
                 est = self.layer_ns + self.round_ns * r_l
                 if has_link:
-                    wire_bytes = layer_demands[l]["burst_bytes"] if placed_loads is None else physical[l]
+                    wire_bytes = layer_demands[l]["burst_bytes"]
+                    st_b = wire_bytes * max_share_l[l] if placed_loads is None else max_stack_bytes[l]
                     tot_b = wire_bytes * multiplier if placed_loads is None else shared[l]
-                    st_b = wire_bytes * max_share_l[l]
                     est = max(est, stack_link_floor_ns(
                         st_b, tot_b, ucie_grade=self.ucie_grade, host_channels=self.host_channels,
                         shared_link_gb_s=self.shared_link_gb_s,
@@ -215,28 +212,24 @@ class Clock(StepClock):
         d = geo.demand(hbf_ctx, None if hbm_tokens is None else hbm_tokens)
         d = {key: value * r.get(scale[key], 1.0) for key, value in d.items()}
         link_sig = (round(max_share, 4),) if has_link else ()
-        physical = d["burst_bytes"]
-        shared = physical * multiplier
+        st_b = d["burst_bytes"] * max_share
+        tot_b = d["burst_bytes"] * multiplier
         if placed_loads is not None:
-            rounds, maximum, pages = placed_loads[0]
-            max_share = maximum / pages if pages else 0.0
-            removed = (float(per_req.sum()) - pages) * bytes_per_scaled_page
-            physical = max(0.0, physical - removed)
-            shared = physical * multiplier + float(read_placement.remote_pages[0]) * page_bytes * burst_scale
-            link_sig = (pages, physical, shared, max_share)
+            rounds, _, pages = placed_loads[0]
+            st_b, tot_b = max_stack_bytes[0], shared[0]
+            link_sig = (pages, st_b, tot_b)
         key = (all_stacks, b, rounds) + tuple(int(round(math.log1p(d[k]) * 200)) for k in sorted(d)) + link_sig
         hit = self.cache.get(key)
         if hit is not None:
             return hit
         est = self.layer_ns + self.round_ns * rounds if rounds else 0.0
         if rounds and has_link:
-            st_b = physical * max_share
             est = max(est, stack_link_floor_ns(
-                st_b, shared, ucie_grade=self.ucie_grade, host_channels=self.host_channels,
+                st_b, tot_b, ucie_grade=self.ucie_grade, host_channels=self.host_channels,
                 shared_link_gb_s=self.shared_link_gb_s,
             ))
         if placed_loads is not None:
-            d["kv_link_bytes"] = shared / multiplier
+            d["kv_link_bytes"] = tot_b / multiplier
         rows = [{"step": 0, "layer": layer, "est_ns": est, "bound_ns": rounds * self.read_ns} | d
                 for layer in range(self.model.layers)]
         row, layers = self._evaluate(rows, b, all_stacks)

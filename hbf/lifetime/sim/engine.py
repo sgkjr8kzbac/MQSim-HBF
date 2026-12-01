@@ -306,35 +306,42 @@ class Simulator(_StorageMixin, _OpsMixin):
         parts = self.sl_part[on]
         source = self.e_part[entry]
         ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
-        prefix = self.geo.shared_prefix_read_pages(ctx[reader], first, end)
-        full = (self.geo.per_request_layer_row_pages(ctx) if hasattr(self.geo, "per_request_layer_row_pages")
-                else self.geo.per_request_row_pages(ctx)[None, :])
+        prefix_pages, prefix_bursts = self.geo.shared_prefix_read_load(ctx[reader], first, end)
+        full_pages = (self.geo.per_request_layer_row_pages(ctx) if hasattr(self.geo, "per_request_layer_row_pages")
+                      else self.geo.per_request_row_pages(ctx)[None, :])
         # Striped entries occupy the same partition of every stack.
         nparts = self.intra_parts if self.striped_stacks else self.parts
-        partition_pages = np.empty((len(full), nparts))
-        remote_pages = np.empty(len(full))
         destinations = parts[reader] // self.intra_parts
         remote = destinations != source // self.intra_parts
         if coalesced:
             _, local_idx, local_inv = np.unique(entry, return_index=True, return_inverse=True)
             _, remote_inv = np.unique(entry[remote] * self.n_stacks + destinations[remote], return_inverse=True)
-        for layer, (total, pages) in enumerate(zip(full, prefix)):
-            private = np.maximum(0, total - np.bincount(reader, weights=pages, minlength=len(on)))
-            loads = np.bincount(parts, weights=private, minlength=nparts)
-            if coalesced:
-                sensed = np.zeros(len(local_idx))
-                forwarded = np.zeros(int(remote_inv.max()) + 1 if remote_inv.size else 0)
-                np.maximum.at(sensed, local_inv, pages)
-                np.maximum.at(forwarded, remote_inv, pages[remote])
-                loads += np.bincount(source[local_idx], weights=sensed, minlength=nparts)
-                remote_pages[layer] = forwarded.sum()
-            else:
-                loads += np.bincount(source, weights=pages, minlength=nparts)
-                remote_pages[layer] = pages[remote].sum()
-            partition_pages[layer] = loads
-        if self.striped_stacks:
-            partition_pages = np.tile(partition_pages / self.n_stacks, (1, self.n_stacks))
-        return ReadPlacement(partition_pages, remote_pages, self.n_stacks)
+
+        def place(full, prefix):
+            partition_loads = np.empty((len(full), nparts))
+            remote_loads = np.empty(len(full))
+            for layer, (total, shared) in enumerate(zip(full, prefix, strict=True)):
+                private = np.maximum(0, total - np.bincount(reader, weights=shared, minlength=len(on)))
+                loads = np.bincount(parts, weights=private, minlength=nparts)
+                if coalesced:
+                    sensed = np.zeros(len(local_idx))
+                    forwarded = np.zeros(int(remote_inv.max()) + 1 if remote_inv.size else 0)
+                    np.maximum.at(sensed, local_inv, shared)
+                    np.maximum.at(forwarded, remote_inv, shared[remote])
+                    loads += np.bincount(source[local_idx], weights=sensed, minlength=nparts)
+                    remote_loads[layer] = forwarded.sum()
+                else:
+                    loads += np.bincount(source, weights=shared, minlength=nparts)
+                    remote_loads[layer] = shared[remote].sum()
+                partition_loads[layer] = loads
+            if self.striped_stacks:
+                partition_loads = np.tile(partition_loads / self.n_stacks, (1, self.n_stacks))
+            return partition_loads, remote_loads
+
+        partition_pages, remote_pages = place(full_pages, prefix_pages)
+        partition_bursts, remote_bursts = place(self.geo.per_request_burst_bytes(ctx), prefix_bursts)
+        stack_bursts = partition_bursts.reshape(len(partition_bursts), self.n_stacks, self.intra_parts).sum(axis=2)
+        return ReadPlacement(partition_pages, remote_pages, self.n_stacks, stack_bursts, remote_bursts)
 
     def _stack_imbalance(self, on, read_placement=None):
         """Instantaneous max/mean HBF read-load ratio across all N stacks for the running set."""

@@ -520,6 +520,36 @@ def test_stack_scoped_prefix_coalescing_reaches_both_clocks(stacks, stack_policy
     assert sim._clock_step().tpot_ns == pytest.approx(direct_tpot)
 
 
+@pytest.mark.parametrize(("stacks", "prefix_scope", "source_copies", "forwards"), [
+    (1, "stack", 1, 0),
+    (4, "stack", 4, 0),
+    (4, "global", 1, 3),
+])
+def test_prefix_link_timing_uses_mla_payload_bytes(stacks, prefix_scope, source_copies, forwards):
+    from hbf.ext.system.clock import Clock
+    from hbf.ext.system.evaluate import SystemOptions
+    from hbf.ext.system.gpu import load_gpu
+    from hbf.lifetime.sim import Simulator
+
+    model = load_model("deepseek-v2-lite")
+    geo, _ = geometry_for(model, "mla", context=3075)
+    workload = scripted([
+        {"arrival": 0, "input": 3, "output": 2, "prefix": 0, "prefix_tokens": 3072}
+        for _ in range(8)
+    ], max_batch=8)
+    clock = Clock(model, load_gpu("b200"), geo, stacks=stacks, kv_format="mla",
+                  options=SystemOptions(attach="cascade", shared_link_gb_s=1))
+    sim = Simulator(geo, clock, workload, Device(capacity_gib=16), SimOptions(
+        stacks=stacks, stack_policy="per_request", prefix_reads="coalesced", prefix_scope=prefix_scope,
+    ))
+    sim._admit_pending()
+    assert sim.n_running == 8
+    step = sim._clock_step()
+    # MLA has 1,152 B/token, so three tokens fit a page and the link moves 3,456 B.
+    assert step.read_pages == 8 + source_copies * 1024
+    assert step.h_ns == pytest.approx((8 + (source_copies + forwards) * 1024) * 3456)
+
+
 @pytest.mark.parametrize("partition", ("channel", "die"))
 def test_shared_prefix_reads_use_source_partition_within_one_stack(partition):
     from hbf.lifetime.clock import ReadTimeClock

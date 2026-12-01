@@ -25,7 +25,7 @@ from dataclasses import dataclass, field, replace
 from ...frontend.kv.layouts import Layout, decode_region
 from ...frontend.kv.placement import _clamp_window, _peak_live_owners, _striped_gap
 from ...frontend.kv.tensors import TensorSpec
-from ...lifetime.geometry import shared_read_pages
+from ...lifetime.geometry import row_burst_bytes, shared_read_load
 
 PRESETS = ("hybrid", "ssm", "cla", "yoco", "duo", "pyramid")
 DEFAULTS = {
@@ -919,17 +919,30 @@ class KVGeometry:
         """HBF pages sensed per layer in one step (ceil), summed over requests, shape ``(layers,)``."""
         return self.per_request_layer_row_pages(ctx, role_share).sum(axis=1)
 
-    def shared_prefix_read_pages(self, ctx, first, end):
-        """Return sensed pages for each shared prefix extent and consumer layer."""
+    def per_request_burst_bytes(self, ctx):
+        """Host burst bytes per (layer, request) in one decode step."""
+        np = __import__("numpy")
+        bursts = np.zeros((self.layers, len(ctx)), dtype=float)
+        for entry in self._hbf_entries:
+            lo, hi = _combined_bounds(entry.spec.window, entry.group_window, ctx)
+            wire = entry.heads * row_burst_bytes(hi - lo, entry.tpp, entry.spec.token_bytes)
+            for layer in entry.layers if entry.reuse == "hbf" else entry.stored_layers:
+                bursts[layer] += wire
+        return bursts
+
+    def shared_prefix_read_load(self, ctx, first, end):
+        """Sensed pages and host burst bytes for each shared extent and consumer layer."""
         np = __import__("numpy")
         pages = np.zeros((self.layers, len(ctx)), dtype=float)
+        bursts = np.zeros_like(pages)
         for entry in self._hbf_entries:
             lo, hi = _combined_bounds(entry.spec.window, entry.group_window, ctx)
             stored_lo, stored_hi = _combined_bounds(entry.spec.window, entry.group_window, end)
-            sensed = entry.heads * shared_read_pages(lo, hi, stored_lo, stored_hi, first, entry.tpp)
+            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, first, entry.tpp, entry.spec.token_bytes)
             for layer in entry.layers if entry.reuse == "hbf" else entry.stored_layers:
-                pages[layer] += sensed
-        return pages
+                pages[layer] += entry.heads * sensed
+                bursts[layer] += entry.heads * wire
+        return pages, bursts
 
     def per_request_row_pages(self, ctx, role_share=None):
         """Mean HBF pages sensed per layer for each request in ``ctx``."""
@@ -983,10 +996,7 @@ class KVGeometry:
                 tok_sum = float(np.sum(tokens))
                 on_hbf = e.tier == "hbf" and not (l in e.consumer_layers and e.reuse == "hbm")
                 if on_hbf:
-                    full_burst = -(-(e.tpp * e.spec.token_bytes) // 64) * 64
-                    full = tokens // e.tpp
-                    rem = tokens - full * e.tpp
-                    burst += e.heads * float(np.sum(full * full_burst + -(-(rem * e.spec.token_bytes) // 64) * 64))
+                    burst += e.heads * float(np.sum(row_burst_bytes(tokens, e.tpp, e.spec.token_bytes)))
                     if e.spec.role == "data":
                         hbf_elements += e.heads * tok_sum * e.spec.logical
                     if extra_sum:
