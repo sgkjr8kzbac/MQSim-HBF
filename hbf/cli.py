@@ -269,7 +269,9 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
                                                                                          contexts)
         so = system["options"]
         system_meta = stored | {
-            "model": system["model"].name, "gpu": system["gpu"].name, "batch": system["batch"],
+            "model": system["model"].name, "gpu": system["gpu"].name,
+            "model_spec": asdict(system["model"]), "gpu_spec": asdict(system["gpu"]),
+            "batch": system["batch"],
             "stacks": system["stacks"], "analysis_batch": system["analysis_batch"], "selection": system["selection"],
             "kv_format": kv_format.name if kv_format else "tensors" if tensors else "bf16",
             "overlap": so.overlap, "kv_consume": so.kv_consume} | system_option_extras(

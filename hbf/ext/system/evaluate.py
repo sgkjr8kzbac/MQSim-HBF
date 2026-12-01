@@ -1302,25 +1302,33 @@ def main(argv=None):
         system["weights_in_trace"] = True
         system.setdefault("weights", meta["weights"].get("mode", "hbf"))
     event_timing = system.get("hbf_timing") == "hbfsim"
-    recorded_model = system.get("model")
+    recorded_model = system.get("model_spec", system.get("model"))
+    model_input = args.model if args.model is not None else recorded_model
+    gpu_input = args.gpu if args.gpu is not None else system.get("gpu_spec", system.get("gpu"))
     if event_timing:
         recorded = {"weights": "hbm"} | system
         for key in ("batch", "stacks", "selection", "weights", "weight_hbf_frac", "weight_hbf_layers"):
             requested = getattr(args, key)
             if requested is not None and requested != recorded.get(key):
                 parser.error(f"--{key.replace('_', '-')} must match the recorded HBFSim run")
-    for key in ("model", "gpu", "batch", "stacks", "selection"):
+    for key in ("batch", "stacks", "selection"):
         if getattr(args, key) is not None:
             system[key] = getattr(args, key)
-    for key in ("model", "gpu"):
-        if system.get(key) is None:
+    for key, value in (("model", model_input), ("gpu", gpu_input)):
+        if value is None:
             parser.error(f"--{key} is required: meta.json has no system.{key}")
     if system.get("batch") is None:
         parser.error("--batch is required: meta.json has no system.batch")
     try:
-        model, gpu = load_model(system["model"]), load_gpu(system["gpu"])
-        if event_timing and model.name != recorded_model:
-            raise ValueError("--model must match the recorded HBFSim run")
+        model, gpu = load_model(model_input), load_gpu(gpu_input)
+        if event_timing and args.model is not None:
+            try:
+                matches = model == load_model(recorded_model)
+            except ValueError:
+                # Older runs can record an unknown custom name without its settings.
+                matches = model.name == recorded_model
+            if not matches:
+                raise ValueError("--model must match the recorded HBFSim run")
         shape = meta.get("shape")
         if system.get("analysis_batch") is None and shape:
             # A run without system metadata analysed shape.kv_heads / model KV heads requests per stack.

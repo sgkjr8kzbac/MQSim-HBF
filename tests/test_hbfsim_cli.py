@@ -295,6 +295,28 @@ def test_native_event_timing_four_stacks(hbfsim_bin_or_skip, tmp_path, grade, to
     assert replayed.steps[0]["tpot_hbf_est_ns"] == pytest.approx(float(row["tpot_hbf_est_ns"]))
 
 
+def test_native_event_replay_uses_resolved_model_and_gpu(hbfsim_bin_or_skip, tmp_path, capsys):
+    from hbf.ext.system import main as system_main
+
+    output = tmp_path / "original"
+    model = '{"preset":"llama-3.1-8b","weight_bits":8}'
+    gpu = '{"preset":"b200","name":"test-gpu","memory_eff":0.65}'
+    _main_run([
+        "--backend", "hbfsim", "--hbfsim-event-timing", "--model", model, "--gpu", gpu,
+        "--context", "32", "--blocks-per-plane", "8", "--output", str(output),
+    ])
+
+    replayed = tmp_path / "replayed"
+    result = system_main([str(output), "--output", str(replayed)])
+    assert result.context["model"].weight_bits == 8
+    assert result.context["base_gpu"].memory_eff == 0.65
+    for filename in ("system_steps.csv", "system_layers.csv"):
+        assert (replayed / filename).read_bytes() == (output / filename).read_bytes()
+    with pytest.raises(SystemExit):
+        system_main([str(output), "--model", "llama-3.1-8b", "--output", str(replayed)])
+    assert "--model must match the recorded HBFSim run" in capsys.readouterr().err
+
+
 def test_hbfsim_write_order_read_first_in_simulator_and_raw_fallback(hbfsim_bin_or_skip, tmp_path):
     """R16.4: host-side read_first speeds up mixed sub-batch reads under die-blocking and falls back on RAW."""
     cfg = load(
