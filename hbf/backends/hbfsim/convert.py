@@ -18,6 +18,7 @@ import numpy as np
 
 from ...device.address import device_lpa, place, split_stack
 from ...device.config import topology_name
+from ...frontend.pages import group_subbatches
 
 READ_BYTES_MODES = ("burst", "useful", "page")
 
@@ -415,38 +416,6 @@ def _request_bytes_array(
     return np.where(ops == "R", val, np.int32(page_bytes))
 
 
-def _group_subbatches(sbs: np.ndarray) -> tuple[list[int], list[slice | np.ndarray]]:
-    """Group ``sbs`` indices in first-appearance order, returning slices on the contiguous fast path."""
-    n = len(sbs)
-    if n == 0:
-        return [], []
-    changes = np.flatnonzero(sbs[1:] != sbs[:-1]) + 1
-    starts = np.empty(len(changes) + 1, dtype=np.int64)
-    starts[0] = 0
-    starts[1:] = changes
-    ends = np.empty(len(changes) + 1, dtype=np.int64)
-    ends[:-1] = changes
-    ends[-1] = n
-    run_ids = sbs[starts]
-    if len(run_ids) == 1 or len(run_ids) == len(np.unique(run_ids)):
-        return run_ids.tolist(), [slice(int(s), int(e)) for s, e in zip(starts.tolist(), ends.tolist())]
-    # Non-contiguous subbatch IDs: group stably in exact first-appearance order.
-    uniq, first_idx, inv = np.unique(sbs, return_index=True, return_inverse=True)
-    order_pos = np.argsort(first_idx)
-    ordered_ids = uniq[order_pos].tolist()
-    rank = np.empty_like(order_pos)
-    rank[order_pos] = np.arange(len(order_pos))
-    keys = rank[inv]
-    perm = np.argsort(keys, kind="stable")
-    counts = np.bincount(keys, minlength=len(ordered_ids))
-    pos = 0
-    groups: list[slice | np.ndarray] = []
-    for cnt in counts.tolist():
-        groups.append(perm[pos : pos + cnt])
-        pos += cnt
-    return ordered_ids, groups
-
-
 def convert_trace(
     cfg,
     trace,
@@ -537,7 +506,7 @@ def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read
         addrs = physical_coords_array(cfg, lpas, geom=conversion.geometry)[-1]
         nbytes = _request_bytes_array(ops, useful, burst, cfg.page_bytes, read_bytes)
 
-        sb_ids, slices = _group_subbatches(sbs)
+        sb_ids, slices = group_subbatches(sbs)
         for sb, sel in zip(sb_ids, slices):
             yield ConvertedBatch(
                 step=chunk.step,

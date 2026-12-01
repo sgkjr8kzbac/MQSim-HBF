@@ -363,6 +363,7 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
     columns that the system model reads, and each step's largest per-block read count.
     """
     from ...device.address import block_ids, check_host_channels, place
+    from ...frontend.pages import group_subbatches
     np = _numpy()
     for group in groups:
         check_group(cfg, group)
@@ -385,7 +386,10 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
                 current, reads = layer.step, np.zeros(cfg.total_units * cfg.blocks_per_plane, dtype=np.int64)
             reads += np.bincount(block_ids(cfg, placed), minlength=len(reads))
         count = len(layer)
-        parts = [slice(start, start + limit) for start in range(0, count, limit)]
+        if layer.subbatch is None:
+            parts = [slice(start, start + limit) for start in range(0, count, limit)]
+        else:
+            _, parts = group_subbatches(layer.subbatch)
         if count:
             ch_idx = (placed.stack * cfg.channels + placed.channel
                       if cfg.stacks > 1 and placed.stack is not None else placed.channel)

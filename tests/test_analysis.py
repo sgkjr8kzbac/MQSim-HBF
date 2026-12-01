@@ -142,6 +142,29 @@ def test_batch_rounds_add_up_sub_batches():
     assert row["batch_rounds"] == sum(per_batch) > row["rounds"]
 
 
+def test_rounds_trace_timing_respects_explicit_and_interleaved_subbatches():
+    import numpy as np
+
+    from hbf.backends.rounds.analysis import analyze_trace
+    from hbf.backends.rounds.timing import estimate_ns
+    from hbf.device.address import place
+    from hbf.frontend.addrtrace import page_chunk
+
+    cfg = load("ocp", batch_pages=8, blocks_per_plane=16)
+    chunk = page_chunk(
+        cfg, 0, 0, np.arange(5), np.array(["R", "D", "R", "R", "R"]), "kv",
+        subbatch=np.array([7, 7, 2, 7, 2]),
+    )
+    (layer,), (step,) = analyze_trace(cfg, [chunk])
+    # Release LPA 1 generates no device command. The remaining reads fit under
+    # the numerical page cap, but the trace explicitly fences two sub-batches.
+    expected = sum(estimate_ns(cfg, place(cfg, lpas), 1) for lpas in ([0, 3], [2, 4]))
+    assert layer["pages"] == 4
+    assert layer["subbatches"] == layer["batch_rounds"] == 2
+    assert layer["est_batches_ns"] == step["est_batches_ns"] == expected
+    assert layer["est_ns"] < expected
+
+
 def test_first_touch_offsets_without_writes():
     cfg = tiny()
     # Without a write, MQSim gives each plane's pages compact offsets in first-read order.

@@ -54,6 +54,7 @@ class LayerChunk:
 
     def read_pages(self):
         """Return a ``LayerPages`` view of the read (op == 'R') records in this chunk."""
+        subbatch = self.subbatch if len(self.subbatch) else None
         if len(self.lpa) and (self.op == "R").all():
             lpa, useful, burst, runs = self.lpa, self.useful_bytes, self.burst_bytes, self.burst_runs
         else:
@@ -62,12 +63,14 @@ class LayerChunk:
             useful = self.useful_bytes[mask]
             burst = self.burst_bytes[mask]
             runs = self.burst_runs[mask]
+            if subbatch is not None:
+                subbatch = subbatch[mask]
         return LayerPages(
             self.step, self.layer, lpa, np.zeros(len(lpa), dtype=np.int64),
             useful, burst, runs,
             hbm_bytes=self.hbm_bytes, attended_tokens=self.attended_tokens,
             tensor_tokens=self.tensor_tokens, dequant_ops=self.dequant_ops,
-            attended_elements=self.attended_elements, hbf_elements=self.hbf_elements,
+            attended_elements=self.attended_elements, hbf_elements=self.hbf_elements, subbatch=subbatch,
         )
 
 
