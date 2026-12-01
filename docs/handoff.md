@@ -794,6 +794,7 @@ HBF_AIC_TABLES_DIR=<缓存目录>/tables python -m pytest -q tests/test_aic.py
 | [docs/research/literature.md](research/literature.md) | 9 篇论文调研：各论文的设计、模拟方法、参数、与我们的对照、五项实验建议条件 |
 | [docs/research/aiconfigurator.md](research/aiconfigurator.md) | AIConfigurator 调研和接入方案 |
 | [docs/research/params.md](research/params.md) | 器件参数假设和来源 |
+| [docs/spec-unmodeled.md](spec-unmodeled.md) | 规范提到、但三个后端没有建模的行为（读重试、热节流、tR 波动、攒批计时器、临时封锁等）：规范原文、出处、我们的处理、对时间的影响和敏感度测试参考 |
 | [docs/traces.md](traces.md) | 请求级和 token 级轨迹格式、Mooncake 获取方式 |
 | [docs/cli-migration.md](cli-migration.md) | 旧命令行到新子命令的对照 |
 | [docs/local-runs.md](local-runs.md) | 本地批量运行清单（分支流程和测试预期已更新；各任务的扫描网格仍是第 2 阶段的） |
