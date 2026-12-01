@@ -317,7 +317,7 @@ python "$d/exploring-fig3-70b/summarize.py" /path/to/new/b3-run /path/to/new/sum
 
 瓶颈按配置上限与实测读带宽判定。TSV 有效上限扣除每页 OOB 和命令地址开销。固定 101.25 GB/s/die 的 ECC 才对应约 1.62 TB/s 原始带宽，现有配置生成器会随通道原始带宽抬升 ECC。
 
-2.048 µs 档的 Grade 2 UCIe 与共享 TSV 的配置有效上限均为 1,536 GB/s/栈。观察到的带宽低于两者，整层计时只能确认 NAND 的 2,048 GB/s 上限在它们之上。两条链路各自的饱和程度仍未分辨。
+2.048 µs 的配置中，Grade 2 UCIe 与共享 TSV 的有效上限均为 1,536 GB/s/栈。在 B31、第 36 层用相同地址只调高 TSV，实际读带宽从 1115.6 增至 1524.2 GB/s/栈。只升 UCIe 至 Grade 3 时为 1115.7 GB/s/栈，两者都升则为 2023.2 GB/s/栈。因此默认配置先受共享 TSV 限制，放开 TSV 才看到 Grade 2 UCIe 的上限。[单层隔离对照](revised/2/media-isolation.csv)
 
 512 GB/s 的两种限速方法都用 B16。随机选页在设备侧采用逐请求均匀抽取的 K/V 配对页。
 
@@ -333,6 +333,8 @@ python "$d/exploring-fig3-70b/summarize.py" /path/to/new/b3-run /path/to/new/sum
 [B16 同档对照](revised/2/same-bandwidth.csv)
 
 从仓库根目录运行优先实验脚本，参数为 2 和新的运行目录。[复现入口](revised/run.sh)
+
+单层隔离对照可用 `python "$d/revised/media_isolation.py" /path/to/new/link-check` 复现。
 
 墙钟耗时 2.2 分钟。
 
@@ -362,11 +364,13 @@ python "$d/exploring-fig3-70b/summarize.py" /path/to/new/b3-run /path/to/new/sum
 
 瓶颈按配置上限与实测读带宽判定。TSV 有效上限扣除每页 OOB 和命令地址开销。固定 101.25 GB/s/die 的 ECC 才对应约 1.62 TB/s 原始带宽，现有配置生成器会随通道原始带宽抬升 ECC。
 
-Grade 3 的本次配置将 ECC 设为 202.50 GB/s/die，有效 ECC 上限约 3072 GB/s/栈，因此先到顶的是 TSV。
+Grade 3 的本次配置将 ECC 设为 202.50 GB/s/die，有效 ECC 上限约 3072 GB/s/栈，因此先到顶的是 TSV。B34 的第 36 层仅调高 TSV 后，实测带宽从 1231.7 增至 2033.9 GB/s/栈，接近保留的 2,048 GB/s 逻辑 SRAM 配置。[单层隔离对照](revised/3/media-isolation.csv)
 
 相对原版 B200 的吞吐变化为 Grade 2 / 2.731 µs serial-staged -37.2% / prefetch1-staged +1.2% / serial-stream +78.4%。Grade 3 / 1.365 µs serial-staged -42.2% / prefetch1-staged +1.1% / serial-stream +42.1%。Grade 1 / 4.096 µs serial-staged -75.2% / prefetch1-staged -46.0% / serial-stream -65.3%。
 
 从仓库根目录运行优先实验脚本，参数为 3 和新的运行目录。[复现入口](revised/run.sh)
+
+单层隔离对照可用 `python "$d/revised/media_isolation.py" /path/to/new/link-check --batch 34 --rate 3072 --read-ns 1365 --grade3-only` 复现。
 
 墙钟耗时 3.3 分钟。
 
@@ -526,5 +530,7 @@ Grade 3 的本次配置将 ECC 设为 202.50 GB/s/die，有效 ECC 上限约 307
 | 32K / 384 | serial-stream | -0.2 |
 
 从仓库根目录运行优先实验脚本，参数为 5a 和新的运行目录。[复现入口](revised/run.sh)
+
+1024 GB/s/栈的 serial-stream 相对原版 B200 的吞吐优势从 128K 的 +15.9% 收窄到 32K 的 +5.7%，16K 已落后 9.5%。更短的上下文让原版 B200 能装下更多请求。
 
 墙钟耗时 3.5 分钟。
