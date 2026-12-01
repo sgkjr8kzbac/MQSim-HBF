@@ -39,7 +39,8 @@ class _FixedStepClock(StepClock):
     def describe(self):
         return {"clock": "fixed", "step_s": self.step_s, "layers": self.layers}
 
-    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None):
+    def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
+             *, req_stacks=None, stack_policy=None, read_placement=None):
         if not len(contexts):
             return None
         tpot_ns = self.step_s * 1e9

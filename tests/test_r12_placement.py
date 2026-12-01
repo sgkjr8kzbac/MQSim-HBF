@@ -470,9 +470,83 @@ def test_r12_5_transfers_share_link_and_stop_at_trace_horizon(prefill_geometry):
 
 
 @pytest.mark.parametrize("prefix_mode", ("group", "block"))
+@pytest.mark.parametrize("kv_spec", (None, "hybrid:pattern=LG,window=1024,local_tier=hbm"))
+@pytest.mark.parametrize(("stacks", "stack_policy", "prefix_reads", "copies"), [
+    (1, None, "coalesced", 1),
+    (4, None, "once", 1),
+    (4, "striped", "coalesced", 1),
+    (4, "per_request", "coalesced", 4),
+])
+def test_stack_scoped_prefix_coalescing_reaches_both_clocks(stacks, stack_policy, prefix_reads, copies,
+                                                         prefix_mode, kv_spec):
+    from hbf.ext.system.clock import Clock
+    from hbf.ext.system.evaluate import SystemOptions
+    from hbf.ext.system.gpu import load_gpu
+    from hbf.lifetime.clock import ReadTimeClock
+    from hbf.lifetime.sim import Simulator
+
+    model = load_model("llama-3.1-8b")
+    geo, _ = geometry_for(model, "bf16", kv_spec=kv_spec, context=4608)
+    device = Device(topology="ocp", capacity_gib=16)
+    workload = scripted([
+        {"arrival": 0, "input": 512, "output": 2, "prefix": 0, "prefix_tokens": 4096}
+        for _ in range(8)
+    ], max_batch=8)
+    opts = SimOptions(stacks=stacks, stack_policy=stack_policy, prefix_mode=prefix_mode, prefix_reads=prefix_reads)
+    cap = 1.0
+    core = ReadTimeClock(geo, model.layers, stacks=stacks, shared_link_gb_s=cap)
+    gpu = load_gpu("b200")
+    direct = Clock(model, gpu, geo, options=SystemOptions(attach="cascade"), stacks=stacks, shared_link_gb_s=cap)
+    cascade = Clock(model, gpu, geo, options=SystemOptions(attach="cascade", shared_link_gb_s=cap), stacks=stacks)
+    sim = Simulator(geo, core, workload, device, opts)
+    sim._admit_pending()
+    assert sim.n_running == 8
+    # BF16 fits 16 tokens per page for each K and V head. In the hybrid
+    # configuration, alternate layers read only their HBM window.
+    pages = (8 * 512 + copies * 4096) * 2 * model.kv_heads / 16
+    hbf_layer_fraction = 1.0 if kv_spec is None else 0.5
+    physical_stacks = stacks if stack_policy else 1
+    expected_ns = pages * (stacks // physical_stacks) * geo.page_bytes / cap
+    for clock in (core, direct, cascade):
+        sim.clock = clock
+        step = sim._clock_step()
+        assert step.read_pages == pytest.approx(pages * hbf_layer_fraction)
+        assert step.rounds == math.ceil(pages / (physical_stacks * device.banks))
+        assert step.h_ns == pytest.approx(expected_ns * hbf_layer_fraction)
+
+    sim.clock = direct
+    direct_tpot = sim._clock_step().tpot_ns
+    sim.clock = cascade
+    assert sim._clock_step().tpot_ns == pytest.approx(direct_tpot)
+
+
+@pytest.mark.parametrize("partition", ("channel", "die"))
+def test_shared_prefix_reads_use_source_partition_within_one_stack(partition):
+    from hbf.lifetime.clock import ReadTimeClock
+    from hbf.lifetime.sim import Simulator
+
+    geo = Geometry(1, 8, parse_format("bf16", 128).tensors)
+    device = Device(topology="ocp", capacity_gib=16, partition=partition)
+    workload = scripted([
+        {"arrival": 0, "input": 512, "output": 2, "prefix": 0, "prefix_tokens": 4096}
+        for _ in range(2)
+    ], max_batch=2)
+    clock = ReadTimeClock(geo, geo.layers, banks=device.banks)
+    sim = Simulator(geo, clock, workload, device, SimOptions())
+    sim._admit_pending()
+    slots = np.flatnonzero(sim.sl_on)
+    assert sim.sl_part[slots].tolist() == [0, 1]
+    private, prefix = geo.per_request_row_pages(np.array([512, 4096]))
+    step = sim._clock_step()
+    assert step.read_pages == 2 * (private + prefix)
+    assert step.rounds == math.ceil((private + 2 * prefix) / device.segment_banks)
+
+
+@pytest.mark.parametrize("prefix_mode", ("group", "block"))
 @pytest.mark.parametrize("prefix_reads,reads_at_source", (("per_request", 4), ("coalesced", 1)))
 def test_global_prefix_reads_use_source_stack_and_shared_link(prefix_mode, prefix_reads, reads_at_source):
     from hbf.ext.system.clock import Clock
+    from hbf.ext.system.evaluate import SystemOptions
     from hbf.ext.system.gpu import load_gpu
     from hbf.lifetime.clock import ReadTimeClock
     from hbf.lifetime.sim import Simulator
@@ -491,10 +565,10 @@ def test_global_prefix_reads_use_source_stack_and_shared_link(prefix_mode, prefi
     sim._admit_pending()
     slots = np.flatnonzero(sim.sl_on)
     assert sorted(sim.sl_part[slots]) == [0, 1, 2, 3]
-    placement = sim._global_prefix_placement(slots)
+    placement = sim._prefix_read_placement(slots)
     private, prefix = geo.per_request_row_pages(np.array([512, 4096]))
     expected_loads = np.array([private + reads_at_source * prefix, private, private, private])
-    assert placement.stack_pages(4)[0] == pytest.approx(expected_loads)
+    assert placement.stack_pages()[0] == pytest.approx(expected_loads)
     assert placement.remote_pages[0] == pytest.approx(3 * prefix)
     remote_slot = slots[sim.sl_part[slots] == 1]
     read_stacks = set()
@@ -504,12 +578,18 @@ def test_global_prefix_reads_use_source_stack_and_shared_link(prefix_mode, prefi
     assert sim._clock_step().rounds == rounds
 
     cap = 1.0  # GB/s makes the shared-link floor dominate the rounds model.
-    for clock in (ReadTimeClock(geo, model.layers, stacks=4, shared_link_gb_s=cap),
-                  Clock(model, load_gpu("b200"), geo, stacks=4, shared_link_gb_s=cap)):
+    gpu = load_gpu("b200")
+    direct = Clock(model, gpu, geo, options=SystemOptions(attach="cascade"), stacks=4, shared_link_gb_s=cap)
+    cascade = Clock(model, gpu, geo, options=SystemOptions(attach="cascade", shared_link_gb_s=cap), stacks=4)
+    for clock in (ReadTimeClock(geo, model.layers, stacks=4, shared_link_gb_s=cap), direct, cascade):
         sim.clock = clock
         step = sim._clock_step()
         assert step.rounds == rounds
         assert step.h_ns == pytest.approx((expected_loads.sum() + 3 * prefix) * geo.page_bytes / cap)
+    sim.clock = direct
+    direct_tpot = sim._clock_step().tpot_ns
+    sim.clock = cascade
+    assert sim._clock_step().tpot_ns == pytest.approx(direct_tpot)
 
 
 @pytest.mark.parametrize(("mode", "rate"), [

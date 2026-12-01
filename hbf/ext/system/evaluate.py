@@ -31,7 +31,7 @@ SELECTIONS = ("static", "dynamic")
 TIMINGS = ("roofline", "aic")
 ATTACHS = ("cascade", "replace", "hbf_only")
 ROW_KEYS = ("step", "layer", "est_ns", "bound_ns", "burst_bytes", "hbm_bytes", "attended_tokens", "dequant_ops",
-            "attended_elements")
+            "attended_elements", "kv_link_bytes")
 REQUIRED_ROW_KEYS = ("step", "layer", "bound_ns", "burst_bytes", "attended_tokens")
 
 
@@ -464,6 +464,7 @@ def _steps(layer_rows, layers):
             "est_ns": _number(raw.get("est_ns"), "est_ns", optional=True),
             "bound_ns": _number(raw["bound_ns"], "bound_ns"),
             "burst_bytes": _number(raw["burst_bytes"], "burst_bytes"),
+            "kv_link_bytes": _number(raw.get("kv_link_bytes"), "kv_link_bytes", optional=True),
             "hbm_bytes": _number(raw.get("hbm_bytes") or 0, "hbm_bytes"),
             "attended_tokens": _number(raw["attended_tokens"], "attended_tokens"),
             "dequant_ops": _number(raw.get("dequant_ops") or 0, "dequant_ops"),
@@ -853,8 +854,12 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
                 "attn_flops": attn_flops,
             })
             # Shared link: KV of the whole batch, plus the layer's resident weights when the trace holds them.
-            link_bytes_l = kv_burst_l * scale + (weight_split.layer_hbf_bytes[layer]
-                                                 if (weights_in_trace and has_hbf_weights) else 0.0)
+            # A lifetime clock can supply physical KV traffic per analyzed batch,
+            # including reuse and forwarding, separately from logical attention demand.
+            kv_link_bytes = row["kv_link_bytes"]
+            link_bytes_l = (kv_burst_l if kv_link_bytes is None else kv_link_bytes) * scale
+            if weights_in_trace and has_hbf_weights:
+                link_bytes_l += weight_split.layer_hbf_bytes[layer]
             est = row["est_ns"] if event_layer_times is None else event_layer_times[step, layer]
             kv_est, kv_bound = _apply_shared_link_floor(
                 est, row["bound_ns"], link_bytes_l, pkg.shared_link_gb_s,

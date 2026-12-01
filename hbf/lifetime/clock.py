@@ -33,15 +33,16 @@ class ReadPlacement:
 
     partition_pages: np.ndarray
     remote_pages: np.ndarray
+    stacks: int
 
-    def stack_pages(self, stacks):
-        return self.partition_pages.reshape(len(self.partition_pages), stacks, -1).sum(axis=2)
+    def stack_pages(self):
+        return self.partition_pages.reshape(len(self.partition_pages), self.stacks, -1).sum(axis=2)
 
-    def rounds(self, banks, stacks, balance, share):
+    def rounds(self, banks, balance, share):
         loads = self.partition_pages
-        banks_per_part = banks // (loads.shape[1] // stacks)
+        banks_per_part = banks // (loads.shape[1] // self.stacks)
         rounds = np.ceil(balance * share * loads.max(axis=1) / banks_per_part - 1e-9).astype(int)
-        maximum = self.stack_pages(stacks).max(axis=1) * share
+        maximum = self.stack_pages().max(axis=1) * share
         return list(zip(rounds.tolist(), maximum.tolist(), (loads.sum(axis=1) * share).tolist()))
 
 
@@ -143,7 +144,7 @@ class ReadTimeClock(StepClock):
         geo = self.geometry
         share = self.ratios.get("pages", 1.0)
         if read_placement is not None:
-            res = read_placement.rounds(self.banks, self.stacks, self.balance, share)
+            res = read_placement.rounds(self.banks, self.balance, share)
             if len(res) == 1:
                 res *= self.layers
             layer_rounds, max_stack_l, total_l = map(tuple, zip(*res))
@@ -178,25 +179,28 @@ class ReadTimeClock(StepClock):
         )
         hetero = hasattr(self.geometry, "layer_row_pages")
         has_link = self.ucie_grade is not None or self.shared_link_gb_s is not None
-        link_sig = (round(max(max_stack_l), 3), round(max(total_l), 3)) if has_link else ()
-        remote = (0.0,) * self.layers
-        if read_placement is not None and has_link:
-            remote = np.broadcast_to(read_placement.remote_pages, (self.layers,)) * self.ratios.get("pages", 1.0)
-            link_sig = tuple(zip(max_stack_l, total_l, remote.tolist()))
+        link_sig = ()
+        if has_link:
+            # The legacy clock sees one stack's share of the batch.
+            multiplier = self.stacks if req_stacks is None and stack_policy is None else 1
+            shared_pages = np.array(total_l) * multiplier
+            if read_placement is not None:
+                shared_pages += read_placement.remote_pages * self.ratios.get("pages", 1.0)
+            link_sig = (max_stack_l, tuple(shared_pages))
         key = (b, layer_rounds, round(mean_pages, 6), link_sig)
         hit = self.cache.get(key)
         if hit is not None:
             return hit
         page_bytes = getattr(self.geometry, "page_bytes", 4096)
         h = []
-        for r_l, ms_l, tot_l, remote_l in zip(layer_rounds, max_stack_l, total_l, remote):
+        for l, r_l in enumerate(layer_rounds):
             if not r_l:
                 h.append(0.0)
                 continue
             est = self.layer_ns + self.round_ns * r_l
             if has_link:
                 est = max(est, stack_link_floor_ns(
-                    ms_l * page_bytes, (tot_l + remote_l) * page_bytes,
+                    max_stack_l[l] * page_bytes, shared_pages[l] * page_bytes,
                     ucie_grade=self.ucie_grade, host_channels=self.host_channels,
                     shared_link_gb_s=self.shared_link_gb_s,
                 ))
