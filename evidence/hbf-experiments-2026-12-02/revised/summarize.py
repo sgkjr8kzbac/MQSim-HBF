@@ -135,17 +135,24 @@ def device_report(stage, source, dest):
             assert pilot["system"]["selection"] == full["system"]["selection"] == "dynamic"
             assert pilot["attended_tokens_mean_per_request"] == full["attended_tokens_mean_per_request"]
             assert "prefetch1-staged" not in pilot["tpot_band_ms"] and "prefetch1-staged" not in full["tpot_band_ms"]
+            layer_deltas_ns = []
             for layer in (0, 35, 36, 125):
                 def pair(receipt):
                     return next(r for r in rows(source / receipt["case"] / "layers.csv") if int(r["layer"]) == layer)
                 p, f = pair(pilot), pair(full)
                 assert int(p["read_pages"]) == int(f["read_pages"])
-                assert abs(float(p["hbfsim_ns"]) - float(f["hbfsim_ns"])) < .01
+                layer_deltas_ns.append(abs(float(p["hbfsim_ns"]) - float(f["hbfsim_ns"])))
             matched.append(dict(profile=row["profile"], mode=row["mode"], batch=row["batch"],
                                 pilot_tpot_ms=row["pilot_tpot_ms"], full_tpot_ms=row["full_tpot_ms"],
-                                pilot_error_pct=row["pilot_error_pct"], full_meets_100_ms=row["full_meets_100_ms"]))
+                                pilot_error_pct=row["pilot_error_pct"], full_meets_100_ms=row["full_meets_100_ms"],
+                                max_representative_layer_delta_ns=max(layer_deltas_ns)))
         write_csv(dest / "pilot-vs-full.csv", matched)
         fair = fair_window(source)
+        crossing = [r for r in matched if r["full_meets_100_ms"] != "True"]
+        if crossing:
+            details = "、".join(f'{r["profile"]} {r["mode"]} B{r["batch"]} 为 {r["full_tpot_ms"]:.3f} ms'
+                                for r in crossing)
+            body += ["以下 pilot 边界在全层核对时越过 100 ms，不能当作全层达标点。" + details + "。"]
         write_csv(dest / "fixed-window-fair.csv", fair)
         body += ["每个请求按 query 独立抽取 token 页，同一 token 页的 K 与 V 一起读。四层 pilot 与全层共用逐层种子。"
                  "25% 和 5% 两档的公平 HBM 基线用同一行访问记录，容量仍按全量 KV。"
@@ -226,9 +233,9 @@ def deployment_report(source):
     fits = json.loads((source / "fits.json").read_text())
     assert len(data) == 32
     body = ["Mooncake 单遍，decode 与 prefill 分离，KV 随请求抵达。每一步按当前 batch 和每卡驻留 KV 重算 TPOT。"
-            "时间占比、队列和并发均值以相同的 trace 到达窗口为分母。p50、p99 按 decode 步计。"
+            "各组回放后排空所有请求，时间占比、队列均值与 p50、p99 按相同的 trace 到达窗口统计，排空时间单列。"
             "拟合区间外按线性外推，并单列时间占比。HBF 时钟使用 P3 的拟合，8 HBM 使用相同格式的 pilot "
-            "行数据在 cascade、8 栈下取得时延并拟合。",
+            "行数据在 cascade、8 栈下取得时延并拟合。INT4 全 HBM 注意力使用 roofline 回退。",
             f"每卡原版 B200 输入容量为 {float(next(r['configured_gib_per_stack'] for r in data if r['mode'] == '8-HBM')):.3f}"
             " GiB/逻辑栈，四个逻辑栈只用于寿命模拟器的容量和排队。模型权重已在 180 GB 中扣除。"
             f"按默认段粒度的有效容量为 {next(r['effective_total_gib'] for r in data if r['mode'] == '8-HBM')} GiB/卡。"

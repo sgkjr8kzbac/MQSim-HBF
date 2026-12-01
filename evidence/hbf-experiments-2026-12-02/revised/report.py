@@ -128,6 +128,9 @@ def correct_fixed_window(text):
         break
     else:
         raise ValueError("Could not locate P2 fixed-window row")
+    text = text.replace(
+        "P3 的低到达率单遍中，最热块约只擦 2–3 次，离散计数会推高按天外推的 max_pec_per_day。",
+        "P3 低到达率的部分压缩案例在单遍中最热块只擦 2–3 次，按天外推的 max_pec_per_day 易受离散计数影响。")
     text = text.replace("全 HBM BF16 对照使用稠密注意力。",
                         "该行的全 HBM BF16 对照读相同近期窗口和 sink。"
                         "[公平基线明细](revised/4/fixed-window-fair.csv)")
