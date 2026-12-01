@@ -7,7 +7,7 @@
 | A | 构建、接口迁移、405B 复现门槛 | 1–2 小时 | 9.7 分钟 |
 | B1 | rounds、上游计时、段级寿命回归 | 1–3 小时 | 12.4 分钟 |
 | B2 | 70B 三档事件计时 | 0.5–1.5 小时 | 17.9 分钟 |
-| B3 | 70B Fig. 3 和后端抽查 | 1–3 小时 | 已运行 85.6 分钟，部分完成 |
+| B3 | 70B Fig. 3 和后端抽查 | 1–3 小时 | 暂停前 85.6 分钟，续跑 7.7 分钟 |
 | B4 | 405B BF16 主网格 | 2–5 小时 | 待跑 |
 | B5 | KV 格式和近期窗口 | 1–3 小时 | 待跑 |
 | B6 | TPOT 与容量 | 2–4 小时 | 待跑 |
@@ -228,26 +228,37 @@ P1 的 BF16 pilot 最大相对差为 0.000000%。拟合系数、训练区间和�
 
 ## B3 70B 复刻 Exploring HBF Fig. 3
 
-**部分完成，暂停于 1024 GB/s、batch 22 的全层回放。** 12 月 1 日 12:35（北京时间）结束该进程。保存了 32 个全层结果，包含旧版八个稠密点、两个近期窗口点及新边界点。1024 GB/s 已完成至 batch 21 的上探与 serial-staged 边界。剩余两种口径的边界和同地址 MQSim 对照待补。暂停前用时 85.6 分钟。
+32K、BF16、4 HBM + 4 HBF。保留旧实验的单卡并行设置。边界逐点全层验证，采用各模式自己的 HBM 容量检查。
 
-| NAND 上限 (GB/s/栈) | TPOT 口径 | 最大达标 batch | 达标 TPOT (ms) | 下一个 batch TPOT (ms) | 空余 HBF (GiB) |
-|---:|---|---:|---:|---:|---:|
-| 384 | serial-staged | 3 | 96.899 | 107.345 | 1815.26 |
-| 384 | prefetch1-staged | 6 | 95.501 | 100.623 | 1783.26 |
-| 384 | serial-stream | 4 | 93.923 | 100.474 | 1803.26 |
-| 512 | serial-staged | 5 | 98.486 | 107.184 | 1795.26 |
-| 512 | prefetch1-staged | 10 | 97.826 | 102.314 | 1743.26 |
-| 512 | serial-stream | 8 | 97.694 | 103.293 | 1763.26 |
-| 768 | serial-staged | 7 | 93.620 | 100.529 | 1775.26 |
-| 768 | prefetch1-staged | 15 | 97.449 | 100.782 | 1695.26 |
-| 768 | serial-stream | 15 | 98.981 | 102.402 | 1695.26 |
-| 1024 | serial-staged | 9 | 94.933 | 100.731 | 1755.26 |
+| NAND (GB/s/栈) | 旧 serial-staged B | serial-staged B · GiB 剩余 | prefetch1-staged B · GiB 剩余 | serial-stream B · GiB 剩余 |
+| --- | ---: | ---: | ---: | ---: |
+| 384 | 2 | 3 · 1815.26 | 6 · 1783.26 | 4 · 1803.26 |
+| 512 | 3 | 5 · 1795.26 | 10 · 1743.26 | 8 · 1763.26 |
+| 768 | 5 | 7 · 1775.26 | 15 · 1695.26 | 15 · 1695.26 |
+| 1024 | 6 | 9 · 1755.26 | 18 · 1663.26 | 21 · 1635.26 |
 
-[逐点新旧对照及全层回放结果](exploring-fig3-70b/partial/cases.csv) · [前三档边界](exploring-fig3-70b/partial/boundaries.csv)
+| 旧点 | 旧读 (ms) | 新读 (ms) | 旧 TPOT (ms) | serial-staged (ms) | prefetch1-staged (ms) | serial-stream (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| dense-1024-b6 | 48.50 | 31.38 | 93.60 | 76.48 | 58.46 | 56.35 |
+| dense-1024-b7 | 52.63 | 34.01 | 101.19 | 82.56 | 61.57 | 59.08 |
+| dense-384-b2 | 65.73 | 54.63 | 97.50 | 86.41 | 75.50 | 79.69 |
+| dense-384-b3 | 74.23 | 61.63 | 109.50 | 96.90 | 80.67 | 86.83 |
+| dense-512-b3 | 58.96 | 46.36 | 94.23 | 81.63 | 68.22 | 71.56 |
+| dense-512-b4 | 65.70 | 51.60 | 104.43 | 90.33 | 72.53 | 76.91 |
+| dense-768-b5 | 53.69 | 38.08 | 95.33 | 79.72 | 62.30 | 62.94 |
+| dense-768-b6 | 58.68 | 41.57 | 103.78 | 86.67 | 65.80 | 66.54 |
+| recent0750-1024-b7 | 49.21 | 33.94 | 91.91 | 76.63 | 58.24 | 59.00 |
+| recent0950-1024-b7 | 52.20 | 33.94 | 99.59 | 81.33 | 60.89 | 59.00 |
+
+同地址单栈抽查对 MQSim 和 HBFSim 都用 fence。原始四栈第 0 层的 refill 为 624.67 µs，rounds 的整层估算为 665.88 µs。
+
+[八个单栈抽查子批](exploring-fig3-70b/results/comparison.csv) · [整层估算](exploring-fig3-70b/results/full-layer.csv)
+
+[全量测点](exploring-fig3-70b/results/cases.csv) · [边界与下一整数](exploring-fig3-70b/results/boundaries.csv)
 
 ```sh
 bash "$d/exploring-fig3-70b/run.sh" /path/to/new/b3-run
-python "$d/exploring-fig3-70b/summarize.py" /path/to/b3-run/results /path/to/new/summary --partial
+python "$d/exploring-fig3-70b/summarize.py" /path/to/new/b3-run /path/to/new/summary
 ```
 
-B4–B9、C1–C7 待完成。
+待完成 B4、B5、B6、B7、B8、B9、C1、C2、C3、C4、C5、C6、C7。

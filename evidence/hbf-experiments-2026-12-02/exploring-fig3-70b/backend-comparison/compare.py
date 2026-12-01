@@ -1,12 +1,17 @@
 """Replay the same fully resident single-stack samples on both device engines."""
 from dataclasses import replace
+import argparse
+import subprocess
+import sys
 import csv
 import json
 from pathlib import Path
 
 import numpy as np
 
-from experiment import BIN, CONTEXT, MODEL, OPTS, SUBBATCH, WORK
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from experiment import BIN, CONTEXT, MODEL, OPTS, SUBBATCH
+from hbf.backends.rounds.analysis import analyze_trace
 from hbf.backends.hbfsim.run import simulate_trace
 from hbf.backends.mqsim.build import build
 from hbf.backends.mqsim.run import simulate
@@ -20,7 +25,13 @@ from hbf.frontend.pages import Batch, Request
 from hbf.frontend.trace.synthetic import generate
 from hbf.frontend.weights import attach_read_weights
 
-ROOT = Path(__file__).resolve().parent
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("output", type=Path)
+args = parser.parse_args()
+ROOT = args.output
+ROOT.mkdir(parents=True)
+OLD = "origin/tmp/hbf-experiments-2026-12-01"
+OLD_STUDY = "evidence/hbf-experiments-2026-12-01/exploring-fig3-70b.kCTIDW"
 NAND_GBPS = 1024
 BATCH = 6
 cfg = load("ocp-16x64", stacks=4, stack_interleave="page", aggregate_gb_s=NAND_GBPS,
@@ -57,16 +68,31 @@ writes = [Batch(-1, -1, i // single.batch_pages, 0,
 scheduled = [replace(batch, arrival_ns=i * single.interval_ns)
              for i, batch in enumerate(writes + reads)]
 
-with (WORK / "dense-1024-b6" / "batches.csv").open() as handle:
-    original = {int(row["subbatch"]): float(row["hbfsim_ns"])
-                for row in csv.DictReader(handle) if int(row["layer"]) == 0}
-hbf_path, mq_path = ROOT / "hbfsim", ROOT / "mqsim"
-if not (hbf_path / "batches.csv").is_file():
-    simulate_trace(single, single_trace, hbf_path, binary=BIN, streaming=True,
-                   speed_grade=2, die_blocking=True, initial_free_blocks_erased=True, submit="fence")
-if not (mq_path / "batches.csv").is_file():
-    simulate(single, scheduled, mq_path, build(), physical=True,
-             hbfw1=True, hbfw3=True, timeout=45)
+old_csv = subprocess.check_output(
+    ["git", "show", f"{OLD}:{OLD_STUDY}/dense-1024-b6/batches.csv"], text=True)
+original = {int(row["subbatch"]): float(row["hbfsim_ns"])
+            for row in csv.DictReader(old_csv.splitlines()) if int(row["layer"]) == 0}
+hbf_path, mq_path = ROOT / "hbfsim-fence", ROOT / "mqsim"
+simulate_trace(single, single_trace, hbf_path, binary=BIN, streaming=True,
+               speed_grade=2, die_blocking=True, initial_free_blocks_erased=True, submit="fence")
+simulate(single, scheduled, mq_path, build(), physical=True,
+         hbfw1=True, hbfw3=True, timeout=120)
+
+# The spot-check is eight sample sub-batches. For the two whole-layer metrics,
+# preserve all addresses and the same four-stack address order as the paper rig.
+whole = AddressTrace(meta, [layer])
+_, refill_layers, _, _ = simulate_trace(
+    cfg, whole, ROOT / "hbfsim-refill-full", binary=BIN, streaming=True,
+    speed_grade=2, die_blocking=True, initial_free_blocks_erased=True, submit="refill")
+rounds_layers, _ = analyze_trace(cfg, [layer])
+rounds_row = next(r for r in rounds_layers if r["layer"] == 0 and r["group"] == 1)
+with (ROOT / "full-layer.csv").open("x", newline="") as handle:
+    writer = csv.DictWriter(handle, fieldnames=["layer", "pages", "hbfsim_refill_ns", "rounds_est_ns"],
+                            lineterminator="\n")
+    writer.writeheader()
+    writer.writerow({"layer": 0, "pages": len(layer),
+                     "hbfsim_refill_ns": refill_layers[0]["hbfsim_ns"],
+                     "rounds_est_ns": rounds_row["est_ns"]})
 hstats = json.loads((hbf_path / "statistics.json").read_text())
 mq_stats = json.loads((mq_path / "statistics.json").read_text())
 assert hstats["total_read_pages"] == len(reads) * 2048
@@ -96,7 +122,7 @@ for subbatch in sorted(ids):
                  "hbfsim_original_four_stack_ns": original[subbatch],
                  "mqsim_over_hbfsim": float(mq_row["mqsim_ns"]) / float(hbf_row["hbfsim_ns"])})
 with (ROOT / "comparison.csv").open("w", newline="") as handle:
-    writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+    writer = csv.DictWriter(handle, fieldnames=list(rows[0]), lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
 print("prefill pages", len(lpas), "hardware sampled", single.geometry, flush=True)
