@@ -835,7 +835,7 @@ class ObservedSimulator(Simulator):
     def _admit(self, req):
         pre_tok = (req.prefix_tokens or self.workload.prefix_tokens) if req.prefix >= 0 else 0
         start_ctx = pre_tok + req.history + req.input
-        pre_exists = (req.prefix >= 0 and req.prefix in self.prefix_entry)
+        pre_exists = req.prefix >= 0 and (req.prefix, pre_tok) in self.prefix_entry
         sess_exists = (req.session >= 0 and req.session in self.session_entry)
         pf_toks = req.input + (0 if pre_exists else pre_tok) + (0 if sess_exists else req.history)
 

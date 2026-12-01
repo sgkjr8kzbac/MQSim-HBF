@@ -365,8 +365,8 @@ def test_lifetime_sim_multistack_per_request_vs_striped():
     ))
     assert sim_shash.result["completed"] == 8
     # Multi-turn session 42 created exactly 1 copy of prefix 5; single-turn prefix 0 spread across >1 stack.
-    p5_stacks = [k[0] for k in sim_shash.prefix_entry if k[1] == 5]
-    p0_stacks = [k[0] for k in sim_shash.prefix_entry if k[1] == 0]
+    p5_stacks = [stack for stack, key in sim_shash.prefix_entry if key == (5, 2048)]
+    p0_stacks = [stack for stack, key in sim_shash.prefix_entry if key == (0, 512)]
     assert len(p5_stacks) == 1
     assert len(p0_stacks) >= 2
 
