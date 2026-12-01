@@ -14,7 +14,7 @@ from hbf.backends.hbfsim.run import simulate_trace
 from hbf.cli import request_bytes
 from hbf.device.config import load
 from hbf.ext.system.aic import load_aic_tables
-from hbf.ext.system.evaluate import SystemOptions
+from hbf.ext.system.evaluate import SystemOptions, evaluate
 from hbf.ext.system.gpu import load_gpu
 from hbf.frontend.addrtrace import AddressTrace, iter_trace, validate
 from hbf.frontend.kv.formats import parse_format
@@ -78,7 +78,7 @@ def case_name(rate, ctx, batch, fmt, keep=1, pilot=False, subbatch=SUBBATCH):
 
 def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
         submit="refill", inflight_pages=None, refill_pages=None, topology="ocp-16x64",
-        speed_grade=2, read_ns=None, selection_mode=None):
+        speed_grade=2, read_ns=None, selection_mode=None, sample_layers=None, priority_metrics=False):
     start = time.monotonic()
     context = ctx * 1024
     cfg = load(topology, stacks=4, stack_interleave="page", aggregate_gb_s=rate,
@@ -87,7 +87,12 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
     layout = StripedContiguous(cfg, Shape(MODEL.layers, batch * MODEL.kv_heads, MODEL.head_dim, context),
                                tensors=kv_format.tensors)
     mode = selection_mode or ("dense" if keep == 1 else "sink_recent")
-    selected = SAMPLE_LAYERS if pilot else set(range(MODEL.layers))
+    if sample_layers and not pilot:
+        raise ValueError("--sample-layers requires --pilot")
+    selected = set(sample_layers or SAMPLE_LAYERS) if pilot else set(range(MODEL.layers))
+    if not selected <= set(range(MODEL.layers)) or (pilot and not (any(l < HBF_LAYERS for l in selected)
+                                                                and any(l >= HBF_LAYERS for l in selected))):
+        raise ValueError("Pilot sampling requires both weight+KV and KV-only layers")
     accesses = [a for a in generate(cfg, layout, mode, fraction=keep, count=16) if a.layer in selected]
     meta, stream = iter_trace(cfg, layout, accesses, stream_reads=True)
     meta, stream = attach_read_weights(cfg, meta, stream, MODEL, weights=OPTS.weights,
@@ -133,6 +138,8 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
         tag += f"-{topology}-g{speed_grade}-tr{cfg.read_ns:g}-{mode}"
     if inflight_pages is not None or refill_pages is not None:
         tag += f"-i{inflight_pages}-r{refill_pages}"
+    if sample_layers:
+        tag += "-l" + "_".join(str(layer) for layer in sorted(selected))
     if submit == "fence":
         tag += "-fence"
     out = WORK / tag
@@ -158,13 +165,14 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
     for layer, hbf_ns in event_time.items():
         assert hbf_ns + 0.02 >= rows[layer]["bound_ns"]
     if pilot:
-        # Approximate only: average two measured layers each of weight+KV and KV-only.
-        hbf_times = [sum(event_time[i] for i in selected if (i < HBF_LAYERS) == category) / 2
-                     for category in (False, True)]
+        # Approximate only: average measured layers separately by weight placement.
+        by_class = [[event_time[i] for i in selected if (i < HBF_LAYERS) == category]
+                    for category in (False, True)]
+        hbf_times = [sum(times) / len(times) for times in by_class]
         for i in range(MODEL.layers):
             if i not in event_time:
                 event_time[i] = hbf_times[i < HBF_LAYERS]
-                ref = 0 if i < HBF_LAYERS else HBF_LAYERS
+                ref = min(k for k in selected if (k < HBF_LAYERS) == (i < HBF_LAYERS))
                 rows[i] = rows[ref] | {"layer": i}
     meta_system = stored | {
         "model": MODEL.name, "gpu": GPU.name, "batch": batch, "analysis_batch": batch, "stacks": cfg.stacks,
@@ -172,9 +180,20 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
         "selection": "static", "context": context,
     }
     comm_ms = communication(batch)
+    layer_rows = [rows[i] for i in range(MODEL.layers)]
+    events = {(0, layer): ns for layer, ns in event_time.items()}
+    details = {} if priority_metrics else None
     result, tpot_band, hbm_band = evaluate_band(
-        [rows[i] for i in range(MODEL.layers)], MODEL, GPU, OPTS, meta_system,
-        {(0, layer): ns for layer, ns in event_time.items()}, comm_ms)
+        layer_rows, MODEL, GPU, OPTS, meta_system, events, comm_ms, details=details)
+    if priority_metrics:
+        original_b200 = evaluate(
+            layer_rows, MODEL, GPU,
+            replace(OPTS, attach="cascade", hbm_stacks=8, strict_hbm_fit=False),
+            meta_system, event_layer_times=events,
+        )
+        details["all_hbm8_ms"] = original_b200.steps[0]["tpot_hbm_ns"] / 1e6 + comm_ms
+        details["all_hbm8_aic_fallbacks"] = original_b200.context.get("aic_fallbacks", [])
+
     row = result.steps[0]
     assert result.context["aic_commit"]
     if not pilot:
@@ -206,6 +225,7 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
         "weight_read_pages": stats["cls_counts"]["weight"],
         "dequant_ms_full": sum(r["dequant_ns"] for r in result.layers) / 1e6,
         "wall_s": time.monotonic() - start,
+        **(details or {}),
     })
     print(tag, f"TPOT={result_ns/1e6:.4f}ms", f"wall={time.monotonic()-start:.1f}s", flush=True)
 
@@ -213,11 +233,13 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("rate", type=int)
-    parser.add_argument("ctx", type=int, choices=(32, 64, 128))
+    parser.add_argument("ctx", type=int, choices=(16, 32, 64, 128))
     parser.add_argument("batch", type=int)
     parser.add_argument("fmt", choices=FORMATS)
     parser.add_argument("--keep", type=float, default=1)
     parser.add_argument("--pilot", action="store_true")
+    parser.add_argument("--priority-metrics", action="store_true")
+    parser.add_argument("--sample-layers", nargs="+", type=int)
     parser.add_argument("--subbatch", type=int, default=SUBBATCH)
     add_submit_options(parser)
     parser.add_argument("--topology", default="ocp-16x64")

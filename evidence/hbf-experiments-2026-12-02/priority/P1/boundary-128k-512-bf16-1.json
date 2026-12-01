@@ -1,0 +1,17 @@
+{
+  "serial-staged": {
+    "batch": 7,
+    "point": "pilot-128k-512-b7-bf16",
+    "next": "pilot-128k-512-b8-bf16"
+  },
+  "prefetch1-staged": {
+    "batch": 16,
+    "point": "pilot-128k-512-b16-bf16",
+    "next": "pilot-128k-512-b17-bf16"
+  },
+  "serial-stream": {
+    "batch": 12,
+    "point": "pilot-128k-512-b12-bf16",
+    "next": "pilot-128k-512-b13-bf16"
+  }
+}
