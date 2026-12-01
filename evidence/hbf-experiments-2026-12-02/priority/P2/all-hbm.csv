@@ -1,0 +1,4 @@
+context_k,format,batch,tpot_ms,node_token_s,aic_fallbacks,hbm4_same_batch_ms
+128,fp8,18,39.740038738224186,452.9436953640057,weights=split: HBF-resident linear layers use roofline compute/HBM split (AIC GEMM tables assume all weights reside in HBM),71.81375783286114
+128,int4,34,41.226491152907926,824.7124372989914,"weights=split: HBF-resident linear layers use roofline compute/HBM split (AIC GEMM tables assume all weights reside in HBM); generation_attention: kv_format='int4' unsupported in AIC table, fallback to roofline",67.53179958959608
+128,bf16,9,37.03990864599522,242.98116083429073,weights=split: HBF-resident linear layers use roofline compute/HBM split (AIC GEMM tables assume all weights reside in HBM),66.982685139689
