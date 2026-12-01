@@ -60,7 +60,8 @@ def device_bottleneck(profile, measured, source):
     array = dies * int(cfg["hbf-planes-per-die"]) * n / float(cfg["hbf-read-ns"])
     ceilings = {"NAND 通道": int(profile["rate_gb_s_stack"]), "阵列": array, "UCIe": hbio,
                 "TSV": tsv, "ECC": dies * gcc * n / wire}
-    name = min(ceilings, key=ceilings.get)
+    minimum = min(ceilings.values())
+    name = " / ".join(key for key, value in ceilings.items() if value - minimum <= 1)
     return dict(profile=profile["profile"], measured_gb_s_stack=measured, predicted_limiter=name,
                 ecc_raw_per_die=gcc, ecc_payload_per_stack=ceilings["ECC"], tsv_payload_per_stack=tsv,
                 ucie_per_stack=hbio, nand_payload_per_stack=ceilings["NAND 通道"],
@@ -120,7 +121,10 @@ def device_report(stage, source, dest):
             second = rows(source / "same-bandwidth.csv")
             second = [{k: float(v) if k in ("hbf_read_ms", "actual_hbf_gb_s_stack", *MODES) and v else v
                        for k, v in r.items()} for r in second]
-            body += ["512 GB/s 的两种限速方法都用 B16。随机选页在设备侧采用逐请求均匀抽取的 K/V 配对页。",
+            body += ["2.048 µs 档的 Grade 2 UCIe 与共享 TSV 的配置有效上限均为 1,536 GB/s/栈。"
+                     "观察到的带宽低于两者，整层计时只能确认 NAND 的 2,048 GB/s 上限在它们之上。"
+                     "两条链路各自的饱和程度仍未分辨。",
+                     "512 GB/s 的两种限速方法都用 B16。随机选页在设备侧采用逐请求均匀抽取的 K/V 配对页。",
                      render_comparison(second), mlink(stage, "same-bandwidth.csv", "B16 同档对照")]
     if stage == "4":
         checks = [r for r in data if r.get("full_tpot_ms", "")]
