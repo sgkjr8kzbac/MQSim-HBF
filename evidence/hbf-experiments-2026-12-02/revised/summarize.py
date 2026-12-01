@@ -223,8 +223,17 @@ def capacity_report(stage, source):
                        (("frontier.csv", "容量全表"), ("validation.csv", "三点独立核对"),
                         ("capacity-vs-tpot.png", "容量曲线"), ("capacity-vs-tpot.pdf", "曲线 PDF")))]
     if failures:
-        body += ["以下全域线性拟合未过 1% 验收，表中保留拟合估计和验证状态。"
+        body += ["以下全域线性 TPOT 拟合未过 1% 验收。"
                  + "、".join(f"{rate} GB/s {mode} {error:.2f}%" for rate, mode, error in failures) + "。"]
+    second = source / "device-system-validation.csv"
+    if second.is_file():
+        body += ["对失败的口径，改用同六点拟合每层 HBF 读时间，再通过原系统时间线计算 TPOT。"
+                 "容量表仅在这种方法通过同一组三点验收时改用该预测，保留原线性预测单独对照。",
+                 table(("GB/s/栈", "口径", "B", "预测 / 实测 (ms)", "相对误差"),
+                       ((r["rate"],r["mode"],r["batch"],f'{fmt(r["estimate_ms"],3)} / {fmt(r["measured_ms"],3)}',
+                         f'{fmt(r["error_pct"],3)}%') for r in rows(second))),
+                 mlink(stage, "linear-frontier.csv", "原线性 TPOT 容量估计") + " · "
+                 + mlink(stage, "device-system-validation.csv", "分解模型核对")]
     return "\n\n".join(body)
 
 
@@ -316,6 +325,11 @@ def main():
     args = parser.parse_args()
     dest = HERE / args.stage
     dest.mkdir(exist_ok=True)
+    if args.stage == "5":
+        from capacity import validated_frontier
+        if validated_frontier(args.source):
+            from datetime import datetime
+            (args.source / "end").write_text(datetime.now().astimezone().isoformat(timespec="seconds") + "\n")
     archive(args.source, dest)
     if args.stage in ("2", "3", "4", "5a"):
         body = device_report(args.stage, args.source, dest)
