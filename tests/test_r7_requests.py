@@ -93,6 +93,29 @@ def test_requests_csv_roundtrip_3_4_and_5_columns(tmp_path):
         read_requests_csv(bad_tok)
 
 
+def test_request_csv_explicit_zero_prefix_overrides_workload_default(tmp_path):
+    records = [
+        RequestRecord(0, 256, 8, prefix_id=0, prefix_tokens=0),
+        RequestRecord(1, 256, 8, prefix_id=0),
+    ]
+    path = write_requests_csv(tmp_path / "prefix-zero.csv", records)
+    loaded = read_requests_csv(path)
+    assert loaded == records
+    first, second = Stream(workload_from_requests(loaded, prefix_tokens=64, loop=False)).arrived(1)
+    assert (first.prefix, first.input) == (-1, 256)
+    assert (second.prefix, second.prefix_tokens, second.input) == (0, 64, 192)
+
+
+def test_trace_summary_counts_hits_only_for_matching_nonempty_prefixes():
+    records = [RequestRecord(i, 256, 8, prefix_id=0, prefix_tokens=length)
+               for i, length in enumerate((64, 128, 128, 0))]
+    summary = summarize_requests(records)
+    assert summary["prefix_groups"] == workload_from_requests(records).prefix_groups == 2
+    assert summary["prefix_share"] == 0.75
+    assert summary["causal_hit_rate"] == 0.25
+    assert summary["causal_cached_token_share"] == 0.125
+
+
 def test_import_mooncake_jsonl_prefix_modes_and_windowing(tmp_path):
     """Mooncake JSONL importer shifts timestamps, groups hash_ids prefixes, and supports slicing."""
     jsonl = _write_mooncake_fixture(tmp_path / "mooncake.jsonl")

@@ -542,7 +542,7 @@ def read_requests_csv(path):
                 else:
                     prefix_id = int(pid_raw)
                 ptok_raw = row["prefix_tokens"].strip() if has_ptok and row.get("prefix_tokens") is not None else ""
-                if ptok_raw in ("", "0"):
+                if not ptok_raw:
                     prefix_tokens = None
                 else:
                     prefix_tokens = int(ptok_raw)
@@ -806,22 +806,21 @@ def summarize_requests(records):
     prompts = np.array([r.prompt_tokens for r in records], dtype=np.int64)
     outputs = np.array([r.output_tokens for r in records], dtype=np.int64)
     span_s = float(arrivals[-1] - arrivals[0])
-    seen = set()
     hit_reqs = 0
     hit_tokens = 0
     shared_reqs = 0
     ptok_list = []
     groups = set()
     for r in records:
-        if r.prefix_id is not None:
-            groups.add(r.prefix_id)
+        if r.prefix_id is not None and r.prefix_tokens != 0:
+            key = (r.prefix_id, r.prefix_tokens)
             shared_reqs += 1
             pt = r.prefix_tokens or 0
             ptok_list.append(pt)
-            if r.prefix_id in seen:
+            if key in groups:
                 hit_reqs += 1
                 hit_tokens += pt
-            seen.add(r.prefix_id)
+            groups.add(key)
     total_prompt = int(prompts.sum())
     return {
         "count": len(records),
@@ -850,9 +849,9 @@ def workload_from_requests(records, *, name="requests", prefix_tokens=None, reta
                            source="", seed=1):
     """Build a scripted ``Workload`` from ``RequestRecord`` objects.
 
-    Each record with ``prefix_id is not None`` splits its ``prompt_tokens`` into a shared prefix
-    of ``pt = min(record.prefix_tokens or prefix_tokens or 0, prompt_tokens)`` tokens plus
-    ``input = prompt_tokens - pt`` uncached prompt tokens. Shared prefix entries are kept idle for
+    Each record with ``prefix_id is not None`` splits its prompt into a shared prefix, capped at
+    ``prompt_tokens``, and an uncached suffix. A missing prefix length uses the workload default.
+    An explicit zero means the entire prompt is uncached. Shared prefix entries are kept idle for
     ``retain_s`` seconds after their last active reader completes; private suffixes use
     ``request_retain_s`` (default 0.0). Grouped caching only shares prefixes with matching IDs
     and token lengths. The block cache can infer partial matches from supplied block hashes.
@@ -871,7 +870,7 @@ def workload_from_requests(records, *, name="requests", prefix_tokens=None, reta
     script = []
     uncached_inputs = []
     outputs = []
-    used_prefix_ids = set()
+    used_prefix_groups = set()
     used_prefix_tokens = []
     for rec in records:
         pt = 0
@@ -881,7 +880,7 @@ def workload_from_requests(records, *, name="requests", prefix_tokens=None, reta
             pt = min(int(raw_pt), rec.prompt_tokens)
             if pt > 0:
                 pid = rec.prefix_id
-                used_prefix_ids.add(pid)
+                used_prefix_groups.add((pid, pt))
                 used_prefix_tokens.append(pt)
         own_in = rec.prompt_tokens - pt
         item = {
@@ -917,7 +916,7 @@ def workload_from_requests(records, *, name="requests", prefix_tokens=None, reta
     mean_rate = len(records) / rate_span if rate_span > 0 else None
     mean_in = max(1, round(float(np.mean(uncached_inputs))))
     mean_out = max(1, round(float(np.mean(outputs))))
-    n_groups = len(used_prefix_ids)
+    n_groups = len(used_prefix_groups)
     mean_pt = max(1, round(float(np.mean(used_prefix_tokens)))) if used_prefix_tokens else 0
     share = len(used_prefix_tokens) / len(records) if used_prefix_tokens else 0.0
 
