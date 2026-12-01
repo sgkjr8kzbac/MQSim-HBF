@@ -341,7 +341,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         prefill_layout, protocol, system, kv_format, requests, check_writes, kv_spec,
         effective_backend,
         hbfsim_die_blocking=hbfsim_die_blocking if is_hbfsim else None,
-        hbfsim_event_timing=hbfsim_event_timing, hbfsim_speed_grade=hbfsim_speed_grade,
+        hbfsim_event_timing=hbfsim_event_timing,
+        hbfsim_speed_grade=hbfsim_geom.speed_grade if is_hbfsim else None,
         hbfsim_submit=(hbfsim_submit, hbfsim_inflight_pages, hbfsim_refill_pages) if is_hbfsim else None,
     ))
     meta_doc = {
@@ -582,7 +583,8 @@ def build_run_parser(prog="python -m hbf run"):
     parser.add_argument("--hbfsim-event-timing", action="store_true",
                         help="HBFSim only: stream reads on all HBF stacks and use event latency for system TPOT")
     parser.add_argument("--hbfsim-speed-grade", type=int, choices=(1, 2, 3),
-                        help="HBFSim only: override the UCIe speed grade independently of NAND channel bandwidth")
+                        help="HBFSim only: UCIe speed grade (default 1 with up to eight host channels, else 2), "
+                             "independent of NAND channel bandwidth")
     parser.add_argument("--hbfsim-submit", choices=("refill", "fence"), default=None,
                         help="HBFSim only: host read submission. refill (default) keeps a page window in flight "
                              "and tops it up as reads complete; fence issues each --batch-pages sub-batch and "

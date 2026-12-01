@@ -201,13 +201,8 @@ class ConvertedTrace:
 
 
 def infer_speed_grade(cfg) -> int:
-    """Select OCP speed grade (1/2/3) closest to ``cfg.aggregate_gb_s``."""
-    gb_s = cfg.aggregate_gb_s
-    if gb_s <= 512:
-        return 1
-    if gb_s >= 2048:
-        return 3
-    return 2
+    """Default to Grade 1 for up to eight host channels, otherwise Grade 2."""
+    return 1 if cfg.host_channels <= SPEED_GRADES[1]["max_channels"] else 2
 
 
 def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:

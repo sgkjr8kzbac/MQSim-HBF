@@ -224,7 +224,7 @@ def test_hbf_run_and_check_hbfsim_end_to_end(hbfsim_bin_or_skip, tmp_path):
     assert "## HBFSim" in report
     cfg_json = json.loads((out_check / "config.json").read_text(encoding="utf-8"))
     assert cfg_json["backend"] == {
-        "name": "hbfsim", "hbfsim_die_blocking": True,
+        "name": "hbfsim", "hbfsim_die_blocking": True, "hbfsim_speed_grade": 2,
         "hbfsim_submit": "refill", "hbfsim_inflight_pages": 2048, "hbfsim_refill_pages": 256,
     }
     assert chk["submit"] == "refill" and chk["reference"] == "est_ns"
@@ -293,6 +293,26 @@ def test_native_event_timing_four_stacks(hbfsim_bin_or_skip, tmp_path, grade, to
     from hbf.ext.system import main as system_main
     replayed = system_main([str(output), "--output", str(tmp_path / "replayed")])
     assert replayed.steps[0]["tpot_hbf_est_ns"] == pytest.approx(float(row["tpot_hbf_est_ns"]))
+
+
+@pytest.mark.parametrize(("topology", "grade"), [("ocp-8ch", 1), ("ocp", 2)])
+def test_hbfsim_implicit_link_grade_is_independent_of_nand_bandwidth(topology, grade):
+    for bandwidth in (384, 512, 1024, 2048, 3072):
+        assert hbfsim_geometry(load(topology, aggregate_gb_s=bandwidth)).speed_grade == grade
+
+
+def test_native_event_timing_defaults_to_grade_two_for_slow_16_channel_nand(hbfsim_bin_or_skip, tmp_path):
+    output = tmp_path / "slow-media"
+    _main_run([
+        "--backend", "hbfsim", "--hbfsim-event-timing", "--model", "llama-3.1-8b",
+        "--topology", "ocp", "--aggregate-gb-s", "512", "--context", "32",
+        "--blocks-per-plane", "8", "--output", str(output),
+    ])
+    statistics = json.loads((output / "statistics.json").read_text())
+    assert statistics["geometry"]["speed_grade"] == 2
+    config = json.loads((output / "config.json").read_text())
+    assert config["backend"]["hbfsim_speed_grade"] == 2
+    assert config["device"]["aggregate_gb_s"] == 512
 
 
 def test_native_event_replay_uses_resolved_model_and_gpu(hbfsim_bin_or_skip, tmp_path, capsys):

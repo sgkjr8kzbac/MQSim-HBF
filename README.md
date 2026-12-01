@@ -186,6 +186,8 @@ python3 -m hbf check --backend hbfsim --layers 2 --context 131072
 
 `--hbfsim-speed-grade 1|2|3` 按 OCP HBF v0.7.0 表 4 设置 UCIe 主机接口。三档的单栈峰值分别为 0.384、1.536 和 3.072 TB/s，满配主机通道数分别为 8、16 和 16。`--aggregate-gb-s` 和 `--read-ns` 分别控制栈内 NAND 通道总带宽和页读时延。下面的 `ocp` 例子采用规范 §4.6 图 4 的地址映射，以及仓库默认的 1,024 GB/s 栈内带宽和 4,096 ns 页读时延。只切换到 Grade 3 时，介质参数仍按这组默认值取值。Grade 1 可用 `--topology ocp-8ch --hbfsim-speed-grade 1`，该预设的 bank 数和容量均为 `ocp` 的一半，默认栈内带宽为 512 GB/s。
 
+省略 `--hbfsim-speed-grade` 时，最多 8 个主机通道默认 Grade 1，更多主机通道默认 Grade 2。扫 NAND 带宽时主机档位保持固定，运行配置会记录实际采用的档位。复现旧运行时，可从其 `meta.json` 的 `geometry.speed_grade` 取值显式传入。
+
 评估 Grade 2 的更快介质情景时，可用 `--aggregate-gb-s 1536 --read-ns 2048`。这组取值给 1,024 个 bank 留出足够的理想阵列读速率，实际模拟吞吐仍由设备流水线和请求分批决定。使用 `--timing aic` 时，HBM 驻留权重的算子查 AIC 表，对应 HBF 权重的 GPU 计算采用解析估算。
 
 ```bash
