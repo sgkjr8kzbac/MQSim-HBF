@@ -254,6 +254,11 @@ def run(stage, out, workers):
     jobs = [(p, p if stage == "4" else (Profile(f"{p.context}K baseline", 1024, p.context)
              if stage == "5a" and p.rate != 1024 else None), stage == "4") for p in profiles]
     with ProcessPoolExecutor(max_workers=workers) as pool:
+        if stage == "5a":
+            # Prepare common HBM receipts once before the per-rate workers read them.
+            baselines = [Profile(f"{ctx}K baseline", 1024, ctx) for ctx in (16, 32)]
+            baseline_jobs = [(p, hbm_limit(p.context, p.fmt)) for p in baselines]
+            list(pool.map(comparison, baseline_jobs))
         future = [pool.submit(boundary_rows, job) for job in jobs]
         # Run extra accesses in the parent after the boundary jobs so an overlapping B16 is reusable.
         rows = [row for job in future for row in job.result()]

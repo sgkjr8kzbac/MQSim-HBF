@@ -1,0 +1,4 @@
+profile,measured_gb_s_stack,predicted_limiter,ecc_raw_per_die,ecc_payload_per_stack,tsv_payload_per_stack,ucie_per_stack,nand_payload_per_stack,array_payload_per_stack,case
+Grade 2 / 2.731 µs,1520.0442639305875,阵列,101.25,1536.0,1536.0,1536,1536,1535.8125228853899,pilot-128k-1536-b43-bf16-ocp-16x64-g2-tr2731-dense
+Grade 3 / 1.365 µs,1229.8415762483116,TSV,202.5,3072.0,1536.0,3072,3072,3072.750183150183,pilot-128k-3072-b34-bf16-ocp-16x64-g3-tr1365-dense
+Grade 1 / 4.096 µs,380.738824725826,NAND 通道,101.25,3072.0,1536.0,384,384,512.0,pilot-128k-384-b13-bf16-ocp-8ch-g1-tr4096-dense

@@ -1,6 +1,5 @@
 """Turn verified revised experiment output into compact tables and replay receipts."""
 import argparse
-import csv
 import json
 from pathlib import Path
 
@@ -56,8 +55,8 @@ def device_bottleneck(profile, measured, source):
     gcc = float(cfg["hbf-ecc-decode-raw-bw"])
     grade = int(profile["grade"])
     hbio = {1: 384, 2: 1536, 3: 3072}[grade]
-    # HBFSim's documented default command/address wire length is 8 bytes.
-    tsv = float(cfg["hbf-tsv-bw"]) * n / (wire + 8)
+    # HBFSim command/address bytes are included in the shared TSV service.
+    tsv = float(cfg["hbf-tsv-bw"]) * n / (wire + 64)
     array = dies * int(cfg["hbf-planes-per-die"]) * n / float(cfg["hbf-read-ns"])
     ceilings = {"NAND 通道": int(profile["rate_gb_s_stack"]), "阵列": array, "UCIe": hbio,
                 "TSV": tsv, "ECC": dies * gcc * n / wire}
@@ -103,7 +102,7 @@ def device_report(stage, source, dest):
                        ((r["profile"], fmt(r["measured_gb_s_stack"]), r["predicted_limiter"],
                          " / ".join(fmt(r[k], 0) for k in ("ucie_per_stack", "tsv_payload_per_stack", "ecc_payload_per_stack")))
                         for r in limits)),
-                 "TOP 限制按解析的配置上限与实测读带宽判定。TSV 有效上限扣除每页 OOB 和命令地址开销。"
+                 "瓶颈按配置上限与实测读带宽判定。TSV 有效上限扣除每页 OOB 和命令地址开销。"
                  "固定 101.25 GB/s/die 的 ECC 才对应约 1.62 TB/s 原始带宽，"
                  "现有配置生成器会随通道原始带宽抬升 ECC。"]
         if stage == "3":
@@ -155,8 +154,9 @@ def device_report(stage, source, dest):
                  table(("固定窗口径", "B", "TPOT (ms)", "吞吐 (token/s)", "相对公平 HBM"),
                        ((r["mode"], r["batch"], fmt(r["tpot_ms"]), fmt(r["node_tok_s"], 1), f'{r["vs_b200_pct"]:+.1f}%')
                         for r in fair)),
-                 "固定窗口可预取时，测得 " + f"{fair[1]['node_tok_s']:.1f} token/s"
-                 "。动态 25% 只能用两种串行口径，其边界吞吐与同读量 HBM 的差值见首表。",
+                 "固定窗口可预取时达到 " + f"{fair[1]['node_tok_s']:.1f} token/s；"
+                 "动态 25% 两种串行口径为 " + " / ".join(f"{r['node_tok_s']:.1f}" for r in data
+                      if r["profile"] == "动态选页 25%" and r.get("node_tok_s")) + " token/s。",
                  mlink(stage, "pilot-vs-full.csv", "逐边界全层核对")]
     if stage == "5a":
         body += ["每个 decode 步的 TP8 通信与 LM head 占比由计时器直接给出。"
@@ -166,9 +166,136 @@ def device_report(stage, source, dest):
                        ((r["profile"], r["mode"], fmt(r["tp8_pct"], 1), fmt(r["lm_head_pct"], 1),
                          fmt(r["linear_compute_floor_pct"], 1), fmt(r["linear_model_pct"], 1))
                         for r in data if r["batch"])),
-                 "按同一档位和口径，将相对 B200 的吞吐差与 P1 128K 对照即可量化短上下文的变化。"
                  "16K 和 32K 的全 HBM 容量上限均按全量 KV 和每卡 180 GB 减权重计算。"]
+        prior = {(r["rate_gb_s_stack"], r["mode"]): float(r["vs_b200_pct"])
+                 for r in rows(HERE.parent / "priority/P1/boundaries.csv") if r["context_k"] == "128"}
+        body += ["相对 B200 的吞吐差从 P1 的 128K 变到短上下文时，变化量如下。"
+                 "正值表示 HBF 的相对表现提高。",
+                 table(("配置", "口径", "128K → 短上下文的变化 (百分点)"),
+                       ((r["profile"], r["mode"], f'{r["vs_b200_pct"] - prior[r["rate_gb_s_stack"],r["mode"]]:+.1f}')
+                        for r in data if r.get("batch")))]
     return "\n\n".join(body)
+
+
+def capacity_report(stage, source):
+    fits = rows(source / "fits.csv")
+    checks = rows(source / "validation.csv")
+    frontiers = rows(source / "frontier.csv")
+    limits = {(r["rate"], r["mode"]): [] for r in fits}
+    for r in checks:
+        limits[r["rate"], r["mode"]].append(float(r["error_pct"]))
+    failures = [(rate, mode, max(values)) for (rate, mode), values in limits.items() if max(values) > 1]
+
+    def cell(row):
+        if row["batch"] == "0":
+            return "无达标 batch"
+        fits_hbm = "是" if row["prefetch_hbm_fits"] == "True" else "否"
+        return f'B{row["batch"]} / {fmt(row["node_tok_s"], 1)} / {fmt(row["occupied_pct"])}% / {fits_hbm}'
+
+    by_target = {}
+    for r in frontiers[:-1]:
+        by_target.setdefault((r["rate"], r["target_ms"]), {})[r["mode"]] = r
+    final = frontiers[-1]
+    display = [[rate, target, *(cell(by_mode[m]) for m in MODES)]
+               for (rate, target), by_mode in by_target.items()]
+    display.append(["原版 B200", f'{fmt(final["tpot_ms"], 1)} ms',
+                    f'B{final["batch"]} / {fmt(final["node_tok_s"], 0)} token/s', "—", "—"])
+    body = ["405B 128K BF16。每档用 B8、24、56、96、152、200 六个 pilot 拟合，独立保留 B16、78、188 验证。"
+            "固定上下文下 KV GiB 与 batch 成正比，拟合矩阵秩为 2。两个斜率列为最小范数表示，"
+            "在 128K 上能辨识的是合并后的每请求斜率。容量包含驻留权重及 KV，同时检查 HBM 工作区。",
+            table(("GB/s/栈", "口径", "截距 (ms)", "合并斜率 (ms/请求)", "拟合最大残差 (ms)", "独立验证最大误差"),
+                  ((r["rate"], r["mode"], fmt(r["intercept_ms"]), fmt(r["combined_slope_ms_per_request"]),
+                    fmt(r["max_residual_ms"], 3), f'{max(limits[r["rate"],r["mode"]]):.3f}%') for r in fits)),
+            "每个单元格为最大 batch / 节点吞吐（token/s）/ HBF 驻留占比 / prefetch1 的 HBM 是否放得下。",
+            table(("GB/s/栈", "TPOT (ms)", *MODES), display),
+            " · ".join(mlink(stage, name, label) for name, label in
+                       (("frontier.csv", "容量全表"), ("validation.csv", "三点独立核对"),
+                        ("capacity-vs-tpot.png", "容量曲线"), ("capacity-vs-tpot.pdf", "曲线 PDF")))]
+    if failures:
+        body += ["以下全域线性拟合未过 1% 验收，表中保留拟合估计和验证状态。"
+                 + "、".join(f"{rate} GB/s {mode} {error:.2f}%" for rate, mode, error in failures) + "。"]
+    return "\n\n".join(body)
+
+
+def deployment_report(source):
+    data = rows(source / "deployment.csv")
+    fits = json.loads((source / "fits.json").read_text())
+    assert len(data) == 32
+    body = ["Mooncake 单遍，decode 与 prefill 分离，KV 随请求抵达。每一步按当前 batch 和每卡驻留 KV 重算 TPOT。"
+            "时间占比、队列和并发均值以相同的 trace 到达窗口为分母。p50、p99 按 decode 步计。"
+            "拟合区间外按线性外推，并单列时间占比。HBF 时钟使用 P3 的拟合，8 HBM 使用相同格式的 pilot "
+            "行数据在 cascade、8 栈下取得时延并拟合。",
+            f"每卡原版 B200 输入容量为 {float(next(r['configured_gib_per_stack'] for r in data if r['mode'] == '8-HBM')):.3f}"
+            " GiB/逻辑栈，四个逻辑栈只用于寿命模拟器的容量和排队。模型权重已在 180 GB 中扣除。"
+            f"按默认段粒度的有效容量为 {next(r['effective_total_gib'] for r in data if r['mode'] == '8-HBM')} GiB/卡。"
+            "容量紧张时采用相同的 packed 分配器和 FIFO admission。",
+            table(("KV", "口径", "到达率", "p50 / p99 (ms)", ">100 ms 时间", "队列峰值 / 均值 / 末值",
+                   "平均并发", "拟合区外时间"),
+                 ((r["format"].upper(), r["mode"], f'{float(r["rate"]):g}×',
+                   f'{fmt(r["p50_ms"])} / {fmt(r["p99_ms"])}', f'{fmt(r["over100_pct"])}%',
+                   f'{r["peak_queued"]} / {fmt(r["mean_queued"])} / {r["end_queued"]}', fmt(r["mean_running"]),
+                   f'{fmt(r["outside_fit_pct"])}%') for r in data)),
+            mlink("5b", "deployment.csv", "32 组部署全数据") + " · " + mlink("5b", "fits.json", "时钟系数和训练范围")]
+    body += ["按 p99 不超过 100 ms 且到达窗口结束时无队列的标准，各口径在所测到达率中的最高倍数如下。",
+             table(("KV", "口径", "最高达标到达率", "较高负载表现"),
+                   ((fmt_name, mode, f"{max(passed):g}×" if passed else "所测档均未达标",
+                     f"4× p99 {fmt(last['p99_ms'])} ms，结束排队 {last['end_queued']}，峰值 {last['peak_queued']}")
+                    for fmt_name in ("bf16", "int4") for mode in (*MODES, "8-HBM")
+                    for group in [[r for r in data if r["format"] == fmt_name and r["mode"] == mode]]
+                    for passed in [[float(r["rate"]) for r in group
+                                    if float(r["p99_ms"]) <= 100 and int(r["end_queued"]) == 0]]
+                    for last in [next(r for r in group if float(r["rate"]) == 4)])),
+             "8 HBM 的排队由驻留容量和分配器制约。HBF 的 p99 超线反映 decode 带宽与算力时钟，"
+             "排队和外推比例可以从同一行判断。"]
+    return "\n\n".join(body)
+
+
+def mixed_report(stage, source, dest):
+    data = rows(source / "cases/summary.csv")
+    assert len(data) >= 7
+    for name in ("summary.csv",):
+        (dest / name).write_text((source / "cases" / name).read_text())
+    body = ["128K，1024 GB/s/栈，B8。连续回放第 32–39 层，层间没有 GPU 计算空隙。"
+            "每层 decode 写回 16 页，导入档额外以 2.632 GB/s/卡均匀抵达。"
+            "主对照使用 die 阻塞，写完成时间从到达计。",
+            table(("阻塞", "策略", "含导入", "8 层读 (ms)", "读增量 (ms)", "写 p95 (µs)", "写最大 (µs)",
+                   "HBM 缓冲 (KiB)"),
+                  ((r["blocking"], r["policy"], r["prefill"], fmt(r["read_ms"], 3), fmt(r["read_extra_ms"], 3),
+                    fmt(r["write_p95_us"]), fmt(r["write_max_us"]), fmt(r["hbm_buffer_kib"], 1)) for r in data)),
+            mlink(stage, "summary.csv", "连续读写对照")]
+    return "\n\n".join(body)
+
+
+def retry_report(stage, source, dest):
+    source = source / "cases"
+    archive(source, dest)
+    data = json.loads((source / "summary.json").read_text())
+    tr = rows(source / "tr-variation.csv")
+    assert [r["p"] for r in data] == [0, 1e-4, 1e-3, .01]
+    ratios = [float(r["uniform_mean_us"])/float(r["fixed_4us"])-1 for r in tr]
+    body = ["1024 GB/s/栈、128K、B8、Grade 2。七层抽样，原读完成后对同地址发起重试。"
+            "tR 蒙特卡洛按各 plane 实际页数独立抽样 3–5 µs，每段用最慢 plane。",
+            table(("重试概率", "样本重读页", "全模型 HBF 读增量 (ms)", *[m + " 增量 (ms)" for m in MODES]),
+                 ((f'{r["p"]:g}', r["retry_pages"], fmt(r["modeled_hbf_ms"]-data[0]["modeled_hbf_ms"], 6),
+                   *(fmt(r["delta_ms_by_mode"][m], 6) for m in MODES)) for r in data)),
+            f"相对固定 4 µs，均匀 tR 的最慢 plane 段均值增量为 {min(ratios)*100:.2f}%–{max(ratios)*100:.2f}%。"
+            + mlink(stage, "tr-variation.csv", "逐层 Monte Carlo")]
+    return "\n\n".join(body)
+
+
+def window_report(stage, source):
+    data = rows(source / "windows.csv")
+    assert len(data) == 6
+    r1, r2, r4, r8 = [float(r["physical_read_gb_s_stack"]) for r in data[:4]]
+    return "\n\n".join([
+        "1024 GB/s/栈、128K、B8。设备计时抽取 0、17、35、36、63、92、125 层。"
+        "全模型 TPOT 按权重放置外推，8192 页窗口及 1024 页阈值只跑一次。",
+        table(("在途页/plane", "补发阈值 (页)", "实测读 GB/s/栈", *[m + " (ms)" for m in MODES]),
+              ((r["window_pages_per_plane"], r["threshold_pages"], fmt(r["physical_read_gb_s_stack"]),
+                *(fmt(r[m]) for m in MODES)) for r in data)),
+        f"窗口从每 plane 2 页降为 1 页，实测带宽下降 {100*(1-r1/r2):.2f}%。"
+        f"增到 4 / 8 页时相对 2 页变化 {100*(r4/r2-1):+.2f}% / {100*(r8/r2-1):+.2f}%。",
+        mlink(stage, "windows.csv", "窗口和阈值全表")])
 
 
 def main():
@@ -181,8 +308,22 @@ def main():
     archive(args.source, dest)
     if args.stage in ("2", "3", "4", "5a"):
         body = device_report(args.stage, args.source, dest)
+    elif args.stage == "5":
+        body = capacity_report(args.stage, args.source)
+    elif args.stage == "5b":
+        body = deployment_report(args.source)
+    elif args.stage == "6":
+        body = mixed_report(args.stage, args.source, dest)
+    elif args.stage == "7":
+        body = retry_report(args.stage, args.source, dest)
+    elif args.stage == "8":
+        body = window_report(args.stage, args.source)
+    elif args.stage == "9":
+        from optional import render
+        body = render(args.source, dest)
     else:
         raise ValueError(args.stage)
+    body += f"\n\n从仓库根目录运行优先实验脚本，参数为 {args.stage} 和新的运行目录。[复现入口](revised/run.sh)"
     (args.source / "body.md").write_text(body + "\n")
 
 

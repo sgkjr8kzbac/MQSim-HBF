@@ -97,7 +97,7 @@ def long_life(source, dest):
     write_csv(dest / "wear.csv", data)
     return "\n\n".join([
         "同节点寿命补充将 0.2552281× 重复 6 遍、0.1276140× 重复 3 遍，两组均约 23.2 模拟小时。"
-        "P3 的低到达率单遍中，最热块约只擦 2–3 次，离散计数会推高按天外推的 max_pec_per_day。"
+        "P3 低到达率的部分压缩案例在单遍中最热块只擦 2–3 次，max_pec_per_day 易受少量擦除的离散计数影响而偏高。"
         "0.255× 是 GPU 全部时间用于 prefill 的供给上限。固定步长沿用 P3 的 100 ms。",
         table(("到达率", "KV", "模拟小时", "平均 P/E/天", "最热 P/E/天", "最热擦除次数",
                "100k 平均年数", "100k 最热年数", "P3 单遍最热年数", "旧 1× 长回放最热年数"),
@@ -113,12 +113,41 @@ def long_life(source, dest):
     ])
 
 
+def correct_fixed_window(text):
+    fair = rows(HERE / "4/fixed-window-fair.csv")
+    metrics = {r["mode"]: r for r in fair}
+    for line in text.splitlines():
+        if not line.startswith("| 128K / 1024 / BF16 / 近期 25% |"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        for i, mode in enumerate(("serial-staged", "prefetch1-staged", "serial-stream"), 1):
+            cells[i] = re.sub(r"\([+-][0-9.]+%\)", f'({float(metrics[mode]["vs_b200_pct"]):+.1f}%)', cells[i], count=1)
+        ref = fair[0]
+        cells[-1] = f'B{ref["baseline_batch"]} · {float(ref["baseline_ms"]):.2f} · {float(ref["baseline_tok_s"]):.1f}'
+        text = text.replace(line, "| " + " | ".join(cells) + " |", 1)
+        break
+    else:
+        raise ValueError("Could not locate P2 fixed-window row")
+    text = text.replace("全 HBM BF16 对照使用稠密注意力。",
+                        "该行的全 HBM BF16 对照读相同近期窗口和 sink。"
+                        "[公平基线明细](revised/4/fixed-window-fair.csv)")
+    p2 = HERE.parent / "priority/P2/boundaries.csv"
+    points = rows(p2)
+    for point in points:
+        if point["keep"] == "0.25":
+            point["vs_b200_pct"] = metrics[point["mode"]]["vs_b200_pct"]
+    write_csv(p2, points)
+    return text
+
+
 def publish(stage, source):
     start, end = (datetime.fromisoformat((source / f).read_text().strip()) for f in ("start", "end"))
     minutes = (end - start).total_seconds() / 60
     status = int((source / "exit").read_text())
     state = f"{minutes:.1f} 分钟" + ("，有缺项" if status else "")
     text = prepare(README.read_text())
+    if stage == "4":
+        text = correct_fixed_window(text)
     text, count = re.subn(rf"^(\| {stage} \|.*\|) 待跑 \|$", rf"\1 {state} |", text, flags=re.M)
     assert count == 1
     if stage == "1":
