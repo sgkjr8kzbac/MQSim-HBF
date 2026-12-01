@@ -1,6 +1,5 @@
 """Parse MQSim completions, XML statistics, and aggregate per-layer/step rows."""
 import csv
-from collections import defaultdict
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
@@ -56,7 +55,7 @@ def flash_stats(path):
     return stats
 
 
-def aggregate(cfg, group, keys):
+def aggregate(cfg, group, keys, *, layer_rows=None):
     result = {**keys, "mqsim_ns": sum(row["mqsim_ns"] for _, row in group),
               **metrics(cfg, (req for batch, _ in group for req in batch.requests))}
     result["mq_est_unsplit_ns"] = result["mq_est_ns"]
@@ -66,13 +65,9 @@ def aggregate(cfg, group, keys):
     result["ideal_ns"] = sum(row["ideal_ns"] for _, row in group)
     result["estimate_gap_ns"] = None if result["mq_est_ns"] is None else result["mq_est_ns"] - result["ideal_ns"]
     result["mqsim_over_est"] = result["mqsim_ns"] / result["mq_est_ns"] if result["mq_est_ns"] else None
-    if "layer" not in keys:
+    if layer_rows is not None:
         # Each layer runs serially in the reconstructed step. Keep unsplit bounds additive.
-        layers = defaultdict(list)
-        for batch, row in group:
-            layers[batch.layer].append((batch, row))
-        per_layer = [metrics(cfg, (req for batch, _ in items for req in batch.requests)) for items in layers.values()]
-        estimates = [layer["mq_est_ns"] for layer in per_layer]
+        estimates = [layer["mq_est_unsplit_ns"] for layer in layer_rows]
         result["mq_est_unsplit_ns"] = None if None in estimates else sum(estimates)
-        result["ideal_unsplit_ns"] = sum(layer["ideal_ns"] for layer in per_layer)
+        result["ideal_unsplit_ns"] = sum(layer["ideal_unsplit_ns"] for layer in layer_rows)
     return result

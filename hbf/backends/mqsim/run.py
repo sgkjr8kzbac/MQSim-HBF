@@ -200,7 +200,11 @@ def simulate(cfg, batches, directory, binary, *, physical=False, suspension=Fals
         groups[batch.step, batch.layer].append((batch, row))
         by_step[batch.step].append((batch, row))
     layers = [aggregate(cfg, group, {"step": step, "layer": layer}) for (step, layer), group in groups.items()]
-    steps = [aggregate(cfg, group, {"step": step}) for step, group in by_step.items()]
+    layers_by_step = defaultdict(list)
+    for row in layers:
+        layers_by_step[row["step"]].append(row)
+    steps = [aggregate(cfg, group, {"step": step}, layer_rows=layers_by_step[step])
+             for step, group in by_step.items()]
     write_table(directory / "batches.csv", rows)
     write_table(directory / "layers.csv", layers)
     write_table(directory / "steps.csv", steps)

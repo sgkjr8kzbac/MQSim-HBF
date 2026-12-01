@@ -61,20 +61,15 @@ def unwritten_reads(cfg, batches):
     return count
 
 
-def load_counts(cfg, requests):
+def metrics(cfg, requests):
     units, channels = Counter(), Counter()
+    useful = 0
     for req in requests:
         if req.op == "R":
             units[cfg.unit(req.lpa)] += 1
             channels[cfg.device_lpa(req.lpa) % cfg.channels] += 1
-    return units, channels
-
-
-def metrics(cfg, requests):
-    requests = tuple(requests)
-    units, channels = load_counts(cfg, requests)
+            useful += req.useful_bytes
     reads = sum(units.values())
-    useful = sum(req.useful_bytes for req in requests if req.op == "R")
     unit_max = max(units.values(), default=0)
     channel_max = max(channels.values(), default=0)
     byte_count = reads * cfg.page_bytes
