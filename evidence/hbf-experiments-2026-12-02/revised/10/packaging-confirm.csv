@@ -1,0 +1,2 @@
+label,context_k,mode,batch,pilot_tpot_ms,full_tpot_ms,rel_error_pct
+cascade 8+4 (独立链路),128,serial-stream,35,98.57059101116843,98.57059101118224,-1.4011014570769476e-11
