@@ -6,7 +6,7 @@
 |---|---|---:|---:|
 | A | 构建、接口迁移、405B 复现门槛 | 1–2 小时 | 9.7 分钟 |
 | B1 | rounds、上游计时、段级寿命回归 | 1–3 小时 | 12.4 分钟 |
-| B2 | 70B 三档事件计时 | 0.5–1.5 小时 | 待跑 |
+| B2 | 70B 三档事件计时 | 0.5–1.5 小时 | 17.9 分钟 |
 | B3 | 70B Fig. 3 和后端抽查 | 1–3 小时 | 待跑 |
 | B4 | 405B BF16 主网格 | 2–5 小时 | 待跑 |
 | B5 | KV 格式和近期窗口 | 1–3 小时 | 待跑 |
@@ -71,4 +71,21 @@ bash "$d/regression/endurance.sh" /path/to/new/endurance-run /path/to/conversati
 python "$d/regression/check_life.py" /path/to/new/endurance-run /path/to/new/summary
 ```
 
-B2–B9、C1–C7 待完成。
+## B2 70B 三档 UCIe
+
+Llama 3.1 70B、128K、B4、4 HBM + 4 HBF。沿用旧实验单 GPU 设置，权重前 36 层在 HBF。Grade 1 对齐旧配置的 8 通道 × 8 die × 16 plane，其余两档为 16 通道 × 4 die × 16 plane。每档新 fence 的 HBF 读耗时和 serial-staged TPOT 均精确复现旧值。三档的 prefetch1-staged 均通过 HBM 检查，双缓冲占 7.19 GiB。
+
+| UCIe 档位 | 每栈实际物理读旧 → 新 (GB/s) | HBF 读旧 → 新 (ms) | 旧 serial-staged TPOT (ms) | 新 serial-staged (ms) | 新 prefetch1-staged (ms) | 新 serial-stream (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| 1 | 316.38 → 382.64 | 184.43 → 152.50 | 263.43 | 231.49 | 154.32 | 177.81 |
+| 2 | 650.65 → 1013.58 | 89.68 → 57.57 | 168.68 | 136.56 | 89.56 | 82.88 |
+| 3 | 651.75 → 1013.63 | 89.53 → 57.57 | 168.52 | 136.56 | 89.56 | 82.87 |
+
+补发下把子批上限从 8,192 调到 65,536 页，第 0、36 层的读时延始终为 951.985、529.493 µs。快介质对照用 tR 2.048 µs 和 1,536 GB/s 的栈内通道，两层分别达到 1,520.05、1,518.89 GB/s/栈。把预留从 7% 调到 0% 时，两层计时完全一致。[三档对照](hbfsim-event-timing/results/comparison.csv) · [子批检查](hbfsim-event-timing/results/batch-summary.csv) · [快介质对照](hbfsim-event-timing/results/config-summary.csv)
+
+```sh
+bash "$d/hbfsim-event-timing/run.sh" /path/to/new/b2-run
+python "$d/hbfsim-event-timing/summarize.py" /path/to/new/b2-run /path/to/new/summary
+```
+
+B3–B9、C1–C7 待完成。

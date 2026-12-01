@@ -40,9 +40,10 @@ SPLIT = resolve_weight_split(MODEL, OPTS.weights, weight_hbf_layers=LAYERS_ON_HB
 
 def run(rate, batch, label="dense", keep=1.0, sample=False, *, submit="refill",
         inflight_pages=None, refill_pages=None, context=CONTEXT, speed_grade=2,
-        topology="ocp-16x64", read_ns=None):
+        topology="ocp-16x64", read_ns=None, planes=None):
+    overrides = {k: v for k, v in (("read_ns", read_ns), ("planes", planes)) if v is not None}
     cfg = load(topology, stacks=4, stack_interleave="page", aggregate_gb_s=rate,
-               batch_pages=SUBBATCH, **({"read_ns": read_ns} if read_ns is not None else {}))
+               batch_pages=SUBBATCH, **overrides)
     layout = StripedContiguous(cfg, Shape(MODEL.layers, batch * MODEL.kv_heads, MODEL.head_dim, context))
     # sink_recent keeps full BF16 KV resident while reading a fixed page-aligned window and sink.
     mode = "dense" if keep == 1 else "sink_recent"
@@ -174,6 +175,7 @@ if __name__ == "__main__":
     parser.add_argument("--speed-grade", type=int, default=2)
     parser.add_argument("--topology", default="ocp-16x64")
     parser.add_argument("--read-ns", type=float)
+    parser.add_argument("--planes", type=int)
     add_submit_options(parser)
     args = parser.parse_args()
     label = f"recent{round(args.keep*1000):04}" if args.keep != 1 else "dense"
