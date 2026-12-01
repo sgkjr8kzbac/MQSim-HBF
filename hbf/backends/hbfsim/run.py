@@ -702,15 +702,13 @@ def simulate_batches(
             read_pages = len(batch) - write_pages
 
             block_idx = batch.addr // block_stride_bytes
-            if read_pages == len(batch):
-                bc = np.bincount(block_idx)
-                reads_by_block[: bc.size] += bc
+            # Count repeated block indices without allocating a histogram up to the
+            # highest physical block on every sub-batch.
+            if not write_pages:
+                np.add.at(reads_by_block, block_idx, 1)
             else:
-                if read_pages:
-                    bc = np.bincount(block_idx[~is_write])
-                    reads_by_block[: bc.size] += bc
-                bc_w = np.bincount(block_idx[is_write])
-                progs_by_block[: bc_w.size] += bc_w
+                np.add.at(reads_by_block, block_idx[~is_write], 1)
+                np.add.at(progs_by_block, block_idx[is_write], 1)
 
             if window is not None:
                 if not write_pages:  # reads join the current phase
