@@ -16,6 +16,8 @@ def evaluate_band(rows, model, gpu, opts, meta, events, communication_ms, *, det
         "prefetch1-staged": replace(opts, overlap="prefetch:1"),
         "serial-stream": replace(opts, kv_consume="stream"),
     }
+    if meta.get("selection") == "dynamic":
+        del variants["prefetch1-staged"]
     results = {}
     capacity = {}
     for label, options in variants.items():
@@ -33,6 +35,13 @@ def evaluate_band(rows, model, gpu, opts, meta, events, communication_ms, *, det
     if details is not None:
         details["hbf_wait_ms_by_mode"] = {
             label: sum(layer["wait_est_ns"] or 0 for layer in result.layers) / 1e6
+            for label, result in results.items()
+        }
+        details["lm_head_ms_by_mode"] = {
+            label: result.context["lm_head_ns"] / 1e6 for label, result in results.items()
+        }
+        details["linear_ms_by_mode"] = {
+            label: sum(layer["pre_ns"] + layer["post_ns"] for layer in result.layers) / 1e6
             for label, result in results.items()
         }
     tpot = {label: result.steps[0]["tpot_hbf_est_ns"] / 1e6 + communication_ms

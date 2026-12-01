@@ -1,0 +1,3 @@
+profile,measured_gb_s_stack,predicted_limiter,ecc_raw_per_die,ecc_payload_per_stack,tsv_payload_per_stack,ucie_per_stack,nand_payload_per_stack,array_payload_per_stack,case
+2.048 µs / 2048,1113.4054466825178,UCIe,135.0,2048.0,1555.8743068391866,1536,2048,2048.0,pilot-128k-2048-b31-bf16-ocp-16x64-g2-tr2048-dense
+8.192 µs / 512,502.4299382292151,NAND 通道,101.25,1536.0,1555.8743068391866,1536,512,512.0,pilot-128k-512-b16-bf16-ocp-16x64-g2-tr8192-dense

@@ -16,11 +16,11 @@ from hbf.device.config import load
 from hbf.ext.system.aic import load_aic_tables
 from hbf.ext.system.evaluate import SystemOptions, evaluate
 from hbf.ext.system.gpu import load_gpu
-from hbf.frontend.addrtrace import AddressTrace, iter_trace, validate
+from hbf.frontend.addrtrace import AddressTrace, iter_trace, page_chunk, validate
 from hbf.frontend.kv.formats import parse_format
 from hbf.frontend.kv.layouts import StripedContiguous
 from hbf.frontend.kv.tensors import Shape
-from hbf.frontend.trace.synthetic import generate
+from hbf.frontend.trace.synthetic import generate, share
 from hbf.frontend.weights import attach_read_weights, resolve_weight_split
 from hbf.models import ModelSpec
 from hbf.util import dump
@@ -76,6 +76,35 @@ def case_name(rate, ctx, batch, fmt, keep=1, pilot=False, subbatch=SUBBATCH):
     return f"pilot-{key}" if pilot else key
 
 
+def uniform_page_chunks(cfg, layout, selected, fraction):
+    """Uniformly sample token pages per request and read the matching K and V pages.
+
+    Use the same per-layer seed in a pilot and a full replay. Lower one layer at a time
+    so full-model random runs do not materialize millions of Access objects.
+    """
+    assert len(layout.tensors) == 2 and not layout.hbm_tensors
+    blocks = layout.blocks(0)
+    tpp = layout.tokens_per_page[0]
+    assert blocks == layout.blocks(1) and tpp == layout.tokens_per_page[1]
+    assert blocks * tpp == layout.shape.context
+    count = share(blocks, fraction)
+    for layer in sorted(selected):
+        rng = np.random.default_rng([1, layer])
+        picked = np.concatenate([rng.choice(blocks, count, replace=False)
+                                 for _ in range(layout.shape.kv_heads)])
+        heads = np.repeat(np.arange(layout.shape.kv_heads), count)
+        lpas = np.sort(np.concatenate([layout.lpa_array(layer, heads, tensor, picked)
+                                       for tensor in range(2)]))
+        assert len(lpas) == 2 * count * layout.shape.kv_heads
+        tokens = count * layout.shape.kv_heads * tpp
+        chunk = page_chunk(cfg, 0, layer, lpas, "R", "kv")
+        chunk.attended_tokens = tokens
+        chunk.tensor_tokens = {t.name: tokens for t in layout.tensors}
+        chunk.attended_elements = tokens * sum(t.attended_dims for t in layout.tensors)
+        chunk.hbf_elements = tokens * sum(t.logical for t in layout.tensors)
+        yield chunk
+
+
 def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
         submit="refill", inflight_pages=None, refill_pages=None, topology="ocp-16x64",
         speed_grade=2, read_ns=None, selection_mode=None, sample_layers=None, priority_metrics=False):
@@ -93,8 +122,12 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
     if not selected <= set(range(MODEL.layers)) or (pilot and not (any(l < HBF_LAYERS for l in selected)
                                                                 and any(l >= HBF_LAYERS for l in selected))):
         raise ValueError("Pilot sampling requires both weight+KV and KV-only layers")
-    accesses = [a for a in generate(cfg, layout, mode, fraction=keep, count=16) if a.layer in selected]
-    meta, stream = iter_trace(cfg, layout, accesses, stream_reads=True)
+    if mode == "uniform_pages" and fmt == "bf16":
+        meta, _ = iter_trace(cfg, layout, (), stream_reads=True)
+        stream = uniform_page_chunks(cfg, layout, selected, keep)
+    else:
+        accesses = [a for a in generate(cfg, layout, mode, fraction=keep, count=16) if a.layer in selected]
+        meta, stream = iter_trace(cfg, layout, accesses, stream_reads=True)
     meta, stream = attach_read_weights(cfg, meta, stream, MODEL, weights=OPTS.weights,
                                        weight_hbf_layers=HBF_LAYERS)
     stored = request_bytes(cfg, layout, MODEL.kv_heads)
@@ -177,7 +210,7 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
     meta_system = stored | {
         "model": MODEL.name, "gpu": GPU.name, "batch": batch, "analysis_batch": batch, "stacks": cfg.stacks,
         "all_stacks": True, "weights_in_trace": True, "hbf_timing": "hbfsim", "kv_format": fmt,
-        "selection": "static", "context": context,
+        "selection": "dynamic" if mode == "uniform_pages" else "static", "context": context,
     }
     comm_ms = communication(batch)
     layer_rows = [rows[i] for i in range(MODEL.layers)]
@@ -190,6 +223,12 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
             layer_rows, MODEL, GPU,
             replace(OPTS, attach="cascade", hbm_stacks=8, strict_hbm_fit=False),
             meta_system, event_layer_times=events,
+        )
+        details["linear_compute_floor_ms"] = 2 * batch * sum(
+            MODEL.layer_pre_params(layer) + MODEL.layer_post_active_params(layer)
+            for layer in range(MODEL.layers)) / GPU.flops * 1e3
+        details["attended_tokens_mean_per_request"] = (
+            sum(row["attended_tokens"] for row in layer_rows) / (batch * MODEL.kv_heads * MODEL.layers)
         )
         details["all_hbm8_ms"] = original_b200.steps[0]["tpot_hbm_ns"] / 1e6 + comm_ms
         details["all_hbm8_aic_fallbacks"] = original_b200.context.get("aic_fallbacks", [])
@@ -228,6 +267,7 @@ def run(rate, ctx, batch, fmt="bf16", keep=1, pilot=False, subbatch=SUBBATCH, *,
         **(details or {}),
     })
     print(tag, f"TPOT={result_ns/1e6:.4f}ms", f"wall={time.monotonic()-start:.1f}s", flush=True)
+    return out
 
 
 if __name__ == "__main__":
