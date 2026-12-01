@@ -1,0 +1,56 @@
+# HBF 实验复跑与扩展
+
+基线为 `origin/master` 的 `1577bf0`。设备计时使用 HBFSim 原生事件。GB/s、TB/s 按十进制，容量按 GiB、TiB。
+
+| 节 | 内容 | 开跑前预估墙钟时间 | 实际耗时 |
+|---|---|---:|---:|
+| A | 构建、接口迁移、405B 复现门槛 | 1–2 小时 | 9.7 分钟 |
+| B1 | rounds、上游计时、段级寿命回归 | 1–3 小时 | 待跑 |
+| B2 | 70B 三档事件计时 | 0.5–1.5 小时 | 待跑 |
+| B3 | 70B Fig. 3 和后端抽查 | 1–3 小时 | 待跑 |
+| B4 | 405B BF16 主网格 | 2–5 小时 | 待跑 |
+| B5 | KV 格式和近期窗口 | 1–3 小时 | 待跑 |
+| B6 | TPOT 与容量 | 2–4 小时 | 待跑 |
+| B7 | 补发与阈值扫描 | 0.5–2 小时 | 待跑 |
+| B8 | 读写混合回归 | 0.5–1.5 小时 | 待跑 |
+| B9 | KV 布局与冲突 | 0.5–2 小时 | 待跑 |
+| C1 | tR 和降带宽方式 | 1–3 小时 | 待跑 |
+| C2 | 在途页数 | 0.25–1 小时 | 待跑 |
+| C3 | 按档位配齐介质 | 1–3 小时 | 待跑 |
+| C4 | 连续多层读写 | 1–3 小时 | 待跑 |
+| C5 | 部署口径下的寿命 | 1–3 小时 | 待跑 |
+| C6 | 重读与 tR 波动 | 0.5–1.5 小时 | 待跑 |
+| C7 | 热节流可行性 | 0.25–1 小时 | 待跑 |
+
+估时以旧回放量和本机约 7.6 GiB 内存为基础，包含结果核对。执行按 A、B、C 顺序推进，墙钟上限 36 小时。
+
+## A 准备和门槛
+
+- **A1 通过。** 固定版本 HBFSim 构建成功。四个测试文件共 36 项通过，复测耗时 4.02 秒。[测试日志](preflight/tests.log)
+- **A2 通过。** 实验入口默认补发，可显式切回整批等待。补发按各读段检查启动加传输下界，三种系统口径均记录 HBM 容量与 staging。70B 回放和 405B 拟合探针已完成小规模运行核对。
+- **A3 通过。** 405B、128K、B8、BF16、Grade 2，全 126 层。每次在四栈上合计读 23,519,232 页。四个补发组合与旧 CSV 中的有效物理带宽、读时延和 serial-staged TPOT 精确一致。1024 GB/s fence 组同样精确一致。两项 TPOT 与云端近似值最多相差 0.00512%。[原始汇总](preflight/reproduction.csv) · [误差](preflight/errors.csv)
+
+| 单栈 NAND 上限 (GB/s) | 提交 | 单栈实际读 (GB/s) | HBF 读 (ms) | serial-staged (ms) | prefetch1-staged (ms) | serial-stream (ms) |
+|---:|---|---:|---:|---:|---:|---:|
+| 384 | refill | 379.39204 | 63.47970 | 115.95513 | 78.15355 | 94.81584 |
+| 512 | refill | 503.84178 | 47.80011 | 100.27554 | 70.25095 | 79.13624 |
+| 768 | refill | 749.79148 | 32.12052 | 84.59595 | 62.37332 | 63.45665 |
+| 1024 | refill | 989.42070 | 24.34121 | 76.81663 | 58.48299 | 55.67734 |
+| 1024 | fence | 649.91099 | 37.05691 | 89.53234 | 64.89796 | 68.39304 |
+
+从仓库根目录运行，Python 环境需有 pytest 和 NumPy，运行前准备 B200 的 AIC 表并设置 `HBF_AIC_TABLES_DIR`。
+
+```sh
+bash scripts/hbfsim_build.sh
+python -m pytest -q -p no:cacheprovider tests/test_hbfsim_refill.py tests/test_hbfsim_cli.py tests/test_hbfsim_stream.py tests/test_hbfsim_system.py
+export PYTHONPATH="$PWD"
+export HBF_RESULTS_DIR="$(mktemp -d)"
+d=evidence/hbf-experiments-2026-12-02
+for rate in 384 512 768 1024; do
+  python "$d/kv-study-405b/performance/performance.py" "$rate" 128 8 bf16
+done
+python "$d/kv-study-405b/performance/performance.py" 1024 128 8 bf16 --submit fence
+python "$d/preflight/check.py" "$HBF_RESULTS_DIR" "$(mktemp -d)"
+```
+
+B1–B9、C1–C7 待完成。
