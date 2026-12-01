@@ -17,6 +17,7 @@ from .build import build, sha256, version
 from .convert import (
     ConvertedTrace,
     HbfSimGeometry,
+    _TraceConversion,
     hbfsim_geometry,
     write_replay_trace,
 )
@@ -443,7 +444,7 @@ def reorder_read_first(ops: np.ndarray, addrs: np.ndarray) -> tuple[np.ndarray |
 
 def simulate_batches(
     cfg,
-    converted: ConvertedTrace,
+    converted: ConvertedTrace | _TraceConversion,
     directory: Path,
     *,
     binary: Path | None = None,
@@ -465,6 +466,9 @@ def simulate_batches(
     """
     if write_order not in (None, "fifo", "read_first"):
         raise ValueError(f"write_order must be None, 'fifo', or 'read_first', got {write_order!r}")
+    streaming = isinstance(converted, _TraceConversion)
+    if streaming and (write_replay or collect_completions):
+        raise ValueError("HBFSim streaming does not support replay trace export or collecting all completions")
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     binary = Path(binary or build(target="hbfsim")).resolve()
@@ -484,7 +488,8 @@ def simulate_batches(
     if write_replay:
         write_replay_trace(directory / "replay.trace", converted)
 
-    has_writes = any(bool(np.any(b.op == "W")) for b in converted.batches)
+    # Streaming conversion validates the read-only constraint as it consumes each layer.
+    has_writes = not streaming and any(bool(np.any(b.op == "W")) for b in converted.batches)
     if static_blocks is None:
         static_blocks = 0 if has_writes else (
             converted.resident_blocks_per_plane or geom.blocks_per_plane
@@ -663,12 +668,21 @@ def simulate_batches(
     return batch_rows, layer_rows, step_rows, stats
 
 
-def simulate_trace(cfg, trace, directory: Path, **kwargs):
-    """Convenience wrapper: convert an ``AddressTrace`` and run ``simulate_batches``."""
+def simulate_trace(cfg, trace, directory: Path, *, streaming: bool = False, **kwargs):
+    """Replay an ``AddressTrace`` in one persistent HBFSim session.
+
+    With ``streaming=True``, chunks may be a one-shot iterable. The resident
+    ranges must be known up front and the trace can only contain reads and
+    release records. Each chunk is converted and sent before requesting the
+    next chunk.
+    """
     from .convert import convert_trace
 
     speed_grade = kwargs.pop("speed_grade", None)
     read_bytes = kwargs.pop("read_bytes", "burst")
     geom = hbfsim_geometry(cfg, speed_grade=speed_grade)
-    converted = convert_trace(cfg, trace, geom=geom, read_bytes=read_bytes)
+    if streaming:
+        converted = _TraceConversion(cfg, trace, geom, None, read_bytes, read_only=True)
+    else:
+        converted = convert_trace(cfg, trace, geom=geom, read_bytes=read_bytes)
     return simulate_batches(cfg, converted, directory, **kwargs)

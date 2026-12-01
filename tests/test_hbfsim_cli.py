@@ -255,6 +255,41 @@ def test_hbf_run_and_check_hbfsim_end_to_end(hbfsim_bin_or_skip, tmp_path):
     assert float(srow["tpot_hbf_est_ns"]) > 0
 
 
+@pytest.mark.parametrize(("grade", "topology", "channels"), [(1, "8x8", 8), (2, "16x4", 16), (3, "16x4", 16)])
+def test_native_event_timing_four_stacks(hbfsim_bin_or_skip, tmp_path, grade, topology, channels):
+    output = tmp_path / "native"
+    args = config_to_run_argv({
+        "device": {"topology": topology, "planes": 16, "aggregate_gb_s": 1024, "blocks_per_plane": 8},
+        "backend": {"name": "hbfsim", "hbfsim_event_timing": True, "hbfsim_speed_grade": grade},
+        "kv": {"model": "llama-3.1-8b", "context": 128, "layout": "striped_contiguous", "format": "bf16"},
+        "placement": {"stacks": 4, "batch": 4},
+        "ext": {"system": {"gpu": "b200", "attach": "replace", "hbm_stacks": 4, "weights": "split",
+                           "weight_hbf_layers": 1, "kv_consume": "staged", "strict_hbm_fit": True}},
+    })
+    _main_run([*args, "--output", str(output)])
+
+    stats = json.loads((output / "statistics.json").read_text())
+    geometry = stats["geometry"]
+    assert (geometry["speed_grade"], geometry["stacks"], geometry["channels_per_stack"]) == (grade, 4, channels)
+    assert geometry["channels_per_stack"] * geometry["dies_per_channel"] == 64
+    assert stats["cls_counts"] == {"kv": 4 * 128 * 32, "weight": 106496}
+    with (output / "block_counts.csv").open(newline="") as stream:
+        assert {int(row["stack"]) for row in csv.DictReader(stream) if int(row["reads"])} == {0, 1, 2, 3}
+    with (output / "steps.csv").open(newline="") as stream:
+        hbf_ns = float(next(csv.DictReader(stream))["hbfsim_ns"])
+    with (output / "system_steps.csv").open(newline="") as stream:
+        row = next(csv.DictReader(stream))
+    assert float(row["hbf_read_est_ns"]) == pytest.approx(hbf_ns)
+    assert float(row["tpot_hbf_est_ns"]) == pytest.approx(float(row["gpu_ns"]) + hbf_ns)
+    meta = json.loads((output / "meta.json").read_text())["system"]
+    assert meta["hbf_timing"] == "hbfsim" and meta["all_stacks"] and meta["analysis_batch"] == 4
+    assert meta["weights_in_trace"]
+
+    from hbf.ext.system import main as system_main
+    replayed = system_main([str(output), "--output", str(tmp_path / "replayed")])
+    assert replayed.steps[0]["tpot_hbf_est_ns"] == pytest.approx(float(row["tpot_hbf_est_ns"]))
+
+
 def test_hbfsim_write_order_read_first_in_simulator_and_raw_fallback(hbfsim_bin_or_skip, tmp_path):
     """R16.4: host-side read_first speeds up mixed sub-batch reads under die-blocking and falls back on RAW."""
     cfg = load(

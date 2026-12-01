@@ -457,3 +457,23 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
                 if len(lm_lpas):
                     out_chunks.append(_weight_chunk(cfg, step, model.layers, lm_lpas))
     return AddressTrace(meta=meta, chunks=out_chunks), layout
+
+
+def attach_read_weights(cfg, meta, chunks, model, *, weights, weight_hbf_frac=None, weight_hbf_layers=None):
+    """Attach resident weights to a read-only layer stream that covers every model layer."""
+    segment_pages = cfg.units * cfg.pages_per_block
+    kv_top = _max_local_lpa(cfg, AddressTrace(meta, []))
+    base_local = -(-kv_top // segment_pages) * segment_pages
+    layout = WeightLayout(
+        cfg, model, weights=weights, weight_hbf_frac=weight_hbf_frac,
+        weight_hbf_layers=weight_hbf_layers, base_local=base_local,
+    )
+    resident = list(meta["resident"]) + [[int(lo), int(hi)] for lo, hi in layout.resident]
+
+    def with_weights():
+        for chunk in chunks:
+            yield _merge_chunk(cfg, chunk, layout.layer_lpas(chunk.layer))
+            if chunk.layer == model.layers - 1 and layout.lm_head_page_count:
+                yield _weight_chunk(cfg, chunk.step, model.layers, layout.lm_head_lpas())
+
+    return meta | {"resident": resident, "weights": layout.meta()}, with_weights()

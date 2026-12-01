@@ -180,6 +180,20 @@ bash scripts/hbfsim_build.sh
 python3 -m hbf check --backend hbfsim --layers 2 --context 131072
 ```
 
+需要用 HBFSim 的逐层设备时延计算 TPOT 时，加 `--hbfsim-event-timing`。该选项要求 `--model`，适用于采用静态地址布局的只读 decode 轨迹。它按 `--stacks` 生成原生多栈地址，每层的 KV 和 HBF 权重页以最多 `--batch-pages` 页的全局子批顺序送入同一个 HBFSim 会话，上一批完成后再发下一批。输出 `layers.csv` 和 `system_steps.csv`，`hbf system` 复算时也读取该设备时延。
+
+`--hbfsim-speed-grade 1|2|3` 按 OCP HBF v0.7.0 表 4 设置 UCIe 主机接口。三档的单栈峰值分别为 0.384、1.536 和 3.072 TB/s，满配主机通道数分别为 8、16 和 16。`--aggregate-gb-s` 和 `--read-ns` 分别控制栈内 NAND 通道总带宽和页读时延。下面的 `ocp` 例子采用规范 §4.6 图 4 的地址映射，以及仓库默认的 1,024 GB/s 栈内带宽和 4,096 ns 页读时延。只切换到 Grade 3 时，介质参数仍按这组默认值取值。Grade 1 可用 `--topology ocp-8ch --hbfsim-speed-grade 1`，该预设的 bank 数和容量均为 `ocp` 的一半，默认栈内带宽为 512 GB/s。
+
+评估 Grade 2 的更快介质情景时，可用 `--aggregate-gb-s 1536 --read-ns 2048`。这组取值给 1,024 个 bank 留出足够的理想阵列读速率，实际模拟吞吐仍由设备流水线和请求分批决定。使用 `--timing aic` 时，HBM 驻留权重的算子查 AIC 表，对应 HBF 权重的 GPU 计算采用解析估算。
+
+```bash
+python3 -m hbf run --backend hbfsim --hbfsim-event-timing --hbfsim-speed-grade 2 \
+  --topology ocp \
+  --model llama-3.1-70b --gpu b200 --timing aic --attach replace --hbm-stacks 4 \
+  --stacks 4 --batch 4 --context 131072 --format bf16 --layout striped_contiguous \
+  --weights split --weight-hbf-layers 36 --kv-consume staged --strict-hbm-fit
+```
+
 | 后端与机制 | 做法 | 来源 |
 |---|---|---|
 | **rounds** | 同一个 plane 上的读要排队，按需要几轮才读完来估算时间；包含主机协议约束（MOCS、64 B 读突发、UCIe 档位、发射顺序） | 【本项目】方法；协议约束来自【规范】§5.1.2.1 等 |

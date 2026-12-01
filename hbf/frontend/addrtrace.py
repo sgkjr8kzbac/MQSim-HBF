@@ -10,6 +10,7 @@ An address trace has three parts (docs/design/restructure.md section 3.1):
 - ``addr.json``: device config digest, layout metadata, generation config, protocol options, and
   ``resident`` LPA intervals already stored in HBF at run start.
 """
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
@@ -92,9 +93,9 @@ def page_chunk(cfg, step, layer, lpa, op, cls, *, subbatch=None, request=0):
 
 @dataclass
 class AddressTrace:
-    """Complete in-memory address trace (metadata + ordered list of ``LayerChunk``s)."""
+    """Address trace metadata and ordered layers, optionally streamed by a backend that supports it."""
     meta: dict
-    chunks: list[LayerChunk]
+    chunks: list[LayerChunk] | Iterator[LayerChunk]
 
 
 def device_digest(cfg):
@@ -320,7 +321,7 @@ def validate(cfg, trace: AddressTrace):
 
 
 def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=False, expected_steps=(),
-               protocol=None, layout_name=None, config_meta=None):
+               protocol=None, layout_name=None, config_meta=None, stream_reads=False):
     """Build ``(meta, chunk_iterator)`` streaming by ``(step, layer)`` from logical accesses.
 
     * Read-only runs without prefill set ``resident = [(layout.base, layout.base + layout.span)]``.
@@ -343,6 +344,11 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
         protocol=protocol,
         resident=resident,
     )
+
+    if stream_reads:
+        if has_writes:
+            raise ValueError("Streaming address traces require read-only accesses")
+        return meta, _iter_read_chunks(cfg, layout, accesses, expected_steps)
 
     def _chunks():
         limit = cfg.batch_pages
@@ -454,6 +460,28 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
                     yield chunk
 
     return meta, _chunks()
+
+
+def _iter_read_chunks(cfg, layout, accesses, expected_steps):
+    """Yield one decoded layer at a time, including layers with no device reads."""
+    steps = sorted(set(expected_steps) | {access.step for access in accesses if access.step >= 0})
+    pages = (page for page in iter_layer_pages(cfg, layout, accesses) if page.step >= 0)
+    current = next(pages, None)
+    for step in steps:
+        for layer in range(layout.shape.layers):
+            if current is None or (current.step, current.layer) != (step, layer):
+                yield LayerChunk(step, layer)
+                continue
+            n = len(current.lpa)
+            yield LayerChunk(
+                step, layer, subbatch=np.arange(n, dtype=np.int64) // cfg.batch_pages,
+                request=np.zeros(n, dtype=np.int64), op=np.full(n, "R", dtype="U1"), lpa=current.lpa,
+                useful_bytes=current.useful, burst_bytes=current.burst, burst_runs=current.runs,
+                cls=np.full(n, "kv", dtype="U8"), hbm_bytes=current.hbm_bytes,
+                attended_tokens=current.attended_tokens, attended_elements=current.attended_elements,
+                hbf_elements=current.hbf_elements, dequant_ops=current.dequant_ops, tensor_tokens=current.tensor_tokens,
+            )
+            current = next(pages, None)
 
 
 def write_trace(directory: Path, meta: dict, chunks):
