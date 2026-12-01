@@ -484,6 +484,12 @@ def test_lifetime_arrival_prefill_only_charges_pages_in_decode_windows(mode, rat
     assert result["m5_arrival_extra_ms"] > 2 * result["m5_average_extra_ms"]
     assert result["max_step_extra_ms"] > result["max_step_extra_average_ms"]
     assert sim.prefill_arrivals.ready_s[0] == pytest.approx(32 / 409_600)
+    # Both prefill paths have the same transfer duration and therefore the same decode schedule.
+    # The clock applies its feedback to the next quantum. Arrival-based M5 estimates the current one.
+    assert result["mean_scheduled_tpot_ms"] == pytest.approx(1.007250806676609)
+    assert result["tpot_m5_ms"] == pytest.approx(1.0348454626501504)
+    assert sim.timeseries[0]["scheduled_tpot_ms"] is None
+    assert sim.timeseries[-1]["scheduled_tpot_ms"] == pytest.approx(1)
 
 
 def test_lifetime_cli_accepts_timed_prefill_and_rejects_missing_link():

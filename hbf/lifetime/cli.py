@@ -29,7 +29,7 @@ METRICS = ("mean_batch", "mean_context", "mean_tpot_ms", "tpot_m5_ms", "max_step
     "program_gb_s", "program_bw_share", "wa", "erase_amp", "erase_wa", "refresh_to_kv", "erases_per_s", "avg_pec_per_day",
     "max_pec_per_day", "pe_per_mtok", "break_even_x", "staging_peak_mib", "pending_units_per_channel",
     "unit_open_s", "replay_buffer_mib", "legal") + (  # event simulation only (empty for --analytic)
-    "evicted_gb", "recompute_tokens", "stalls", "free_segments_min", "stranded_frac", "violations_skip",
+    "mean_scheduled_tpot_ms", "evicted_gb", "recompute_tokens", "stalls", "free_segments_min", "stranded_frac", "violations_skip",
     "violations_overlap", "violations_live_erase", "legalize_gb", "analytic_avg_pec_per_day",
     "analytic_refresh_to_kv")
 SPARSE_MODES = ("dense", "uniform_tokens", "uniform_pages", "sink_recent")

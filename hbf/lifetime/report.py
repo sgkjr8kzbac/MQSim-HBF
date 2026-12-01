@@ -137,17 +137,18 @@ def sim_report_lines(rows, config, calibrations=()):
         lines.append(f"- 负载 {w.describe()}。来源：{w.source}")
     lines += ["", "下表每行是一次模拟（一个 stack，预热之后的速率）。P/E 每天取各段 PEC 的增量：平均即 AVGPEC，"
               "最大即 MAXPEC（第 5.9.2.17–18 节）；“到 N 的天数”= N_PE / 每天 P/E。写放大 = 编程页 / 主机 KV 页；"
-              "擦除放大 = 擦除的页 / 主机 KV 页。TPOT′ 含写入干扰（M5，滞后一个量子反馈到步时），同时给出按 die（保守端）"
-              "与按 bank/plane（乐观端）的均值与单步最大额外时延。“解析”两列是同一设置下 `--analytic` 的值，用来对照。", "",
-              "| 模型 | 格式 | 负载 | ppb | X | 批 | TPOT ms | TPOT′(die) ms | 最大单步(die) ms "
+              "擦除放大 = 擦除的页 / 主机 KV 页。时钟步时是模拟实际用于推进解码的平均时间，应用上一量子的写入干扰反馈。"
+              "TPOT′ 使用当前量子的 M5 估算，同时给出按 die（保守端）与按 bank/plane（乐观端）的均值与单步最大额外时延。"
+              "“解析”两列是同一设置下 `--analytic` 的值，用来对照。", "",
+              "| 模型 | 格式 | 负载 | ppb | X | 批 | TPOT ms | 时钟步时 ms | TPOT′(die) ms | 最大单步(die) ms "
               "| TPOT′(bank) ms | 最大单步(bank) ms | KV 写 GB/s | 读扰刷新 GB/s "
               "| 保持刷新 GB/s | 搬移 GB/s | 重放 GB/s | 编程 GB/s | 刷新/KV | 写放大 | 擦除放大 | P/E 每天（平均） "
               "| P/E 每天（最大） | " + " | ".join(f"到 {sci(limit)} 天（最大）" for limit in limits)
               + " | 驱逐 GB | 解析 P/E 每天 | 解析 刷新/KV |",
-              "|" + "---|" * 3 + "---:|" * (22 + len(limits))]
+              "|" + "---|" * 3 + "---:|" * (23 + len(limits))]
     for row in rows:
         cells = [row["model"], row["format"], row["workload"], str(row["pages_per_block"]), sci(row["x"]),
-                 _fmt(row["mean_batch"]), _fmt(row["mean_tpot_ms"]),
+                 _fmt(row["mean_batch"]), _fmt(row["mean_tpot_ms"]), _fmt(row.get("mean_scheduled_tpot_ms")),
                  _fmt(row.get("tpot_m5_die_ms", row["tpot_m5_ms"])),
                  _fmt(row.get("max_step_extra_die_ms", row["max_step_extra_ms"])),
                  _fmt(row.get("tpot_m5_bank_ms", row["tpot_m5_ms"])),
@@ -164,7 +165,7 @@ def sim_report_lines(rows, config, calibrations=()):
     if first:
         lines += ["", f"每次模拟 {first['segments']} 个段（每段 {first['segment_pages']} 页），回收低水位 "
                   f"{first['low_watermark']} 段；第一行用了 {first['quanta']} 个量子、{first['wall_s']:.1f} s。"
-                  "时间序列（每 --report-s 一行：运行与排队请求、TPOT、各原因累计写入与擦除、空闲段、有效页、平均与最大 PEC、"
+                  "时间序列（运行与排队请求、TPOT、最近完成量子的时钟步时、各原因累计写入与擦除、空闲段、有效页、平均与最大 PEC、"
                   "最大读次数 / X）在 endurance_timeseries.csv，每段的 PEC、各原因擦除次数和有效页在 endurance_segments.csv。"
                   f"HBM 暂存峰值 {first['staging_peak_mib']:.1f} MiB。"]
     lines += ["", "## 与解析模型的差别", "",

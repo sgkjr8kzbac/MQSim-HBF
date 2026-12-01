@@ -641,6 +641,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         wall = time.perf_counter()
         horizon, warm = o.hours * 3600, o.warmup_h * 3600
         next_report, step, stuck = 0.0, None, 0
+        scheduled_tpot_ms = None
         if warm <= 0:
             self.warm = self._snapshot()
         self._admit_pending()
@@ -649,7 +650,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             if self.warm is None and self.t >= warm - 1e-9:
                 self.warm = self._snapshot()
             if self.t >= next_report - 1e-9:
-                self._record(step)
+                self._record(step, scheduled_tpot_ms)
                 next_report = (math.floor(self.t / o.report_s + 1e-9) + 1) * o.report_s
             on_now = self._decode_slots()
             if not len(on_now):
@@ -691,6 +692,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             self._flush_decode()
             self._housekeeping()
             if steps:
+                scheduled_tpot_ms = T * 1e3
                 self.acc["steps"] += steps
                 self.acc["decode_s"] += steps * T
                 self.acc["tpot_s"] += steps * step.tpot_ns / 1e9
@@ -718,7 +720,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             self._consume_prefill()
         if self.warm is None:
             self.warm = self._snapshot()
-        self._record(step)
+        self._record(step, scheduled_tpot_ms)
         self.wall_s = time.perf_counter() - wall
         return self.summary()
 
@@ -736,7 +738,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             }
         return snap
 
-    def _record(self, step):
+    def _record(self, step, scheduled_tpot_ms):
         page, on = self.dev.page_bytes, self._decode_slots()
         idle = float(self.e_pages[self.e_state == IDLE].sum())
         stranded_frac = 0.0
@@ -750,7 +752,8 @@ class Simulator(_StorageMixin, _OpsMixin):
         row = {"t_s": self.t, "running": self.n_running, "queued": len(self.queue),
                "sum_context": int(self.sl_ctx[on].sum()),
                "tpot_ms": step.tpot_ns / 1e6 if step else None,
-               "tpot_m5_ms": (step.tpot_ns + self.m5_extra) / 1e6 if step else None}
+               "tpot_m5_ms": (step.tpot_ns + self.m5_extra) / 1e6 if step else None,
+               "scheduled_tpot_ms": scheduled_tpot_ms}
         row |= {f"{cause}_gb": self.programs[i] * page / 1e9 for i, cause in enumerate(CAUSES)}
         row |= {f"erases_{cause}": int(self.seg_erases[i]) for i, cause in enumerate(CAUSES)}
         row |= {"block_erases": self.block_erases, "free_segments": int(self.free_count.sum()),
@@ -782,6 +785,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         row = {"workload": self.workload.name, "policy": o.policy, "partition": d.partition, "pages_per_block": ppb,
                "x": o.x, "stacks": o.stacks, "mean_batch": acc["batch_s"] / span, "mean_context": mean_ctx,
                "mean_tpot_ms": tpot * 1e3 if steps else None,
+               "mean_scheduled_tpot_ms": acc["decode_s"] / steps * 1e3 if steps else None,
                "tpot_m5_ms": (acc["tpot_s"] + acc["m5_s"]) / steps * 1e3 if steps else None,
                "max_step_extra_ms": self.max_step_extra / 1e6,
                "tpot_m5_die_ms": (acc["tpot_s"] + acc["m5_die_s"]) / steps * 1e3 if steps else None,

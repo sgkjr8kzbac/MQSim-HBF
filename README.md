@@ -394,6 +394,9 @@ overlap = "serial"
 | `--m5`、`--block-unit` | 写读干扰模型（默认 `gaps`）与阻塞单位（`die` 或 `bank`） |
 | `--gpu`、`--timing`、`--attach`、`--hbm-stacks`、`--weights` | TPOT 时钟的 GPU、计时方式、装法和权重位置（需要 `ext/system`） |
 
+寿命事件模拟的 `mean_scheduled_tpot_ms` 是解码时钟实际使用的平均步时，计入上一量子的干扰反馈。
+`tpot_m5_ms` 则用各量子的干扰估算汇总。时间序列的 `scheduled_tpot_ms` 记录最近完成量子的时钟步时。
+
 ---
 
 ## 8. 地址轨迹格式（前后端唯一接口）
