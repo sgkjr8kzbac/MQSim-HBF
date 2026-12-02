@@ -10,7 +10,7 @@ import functools
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from ...config_options import add_options, cli_option, option_overrides
@@ -20,7 +20,7 @@ from ...lifetime.clock import stack_link_floor_ns
 from ...lifetime.geometry import F1
 from ...models import load_model
 from ...util import _plain, parse_overlap, write_table
-from .aic import (DEFAULT_FRAMEWORK, DEFAULT_VERSION, load_aic_tables, model_hbm_decode_attn_ns,
+from .aic import (DEFAULT_FRAMEWORK, DEFAULT_VERSION, default_tables_dir, load_aic_tables, model_hbm_decode_attn_ns,
                   model_layer_post_ns, model_layer_pre_ns, model_lm_head_ns)
 from .gpu import GpuSpec, load_gpu
 
@@ -1400,6 +1400,41 @@ def check_shape(shape, model, analysis_batch):
                          f"with analysis batch {analysis_batch}")
 
 
+def _evaluated_system_metadata(system, result):
+    context = result.context
+    options = context["options"]
+    model, gpu = context["model"], context["base_gpu"]
+    saved = system | context["meta"] | asdict(options) | {
+        "model": model.name,
+        "gpu": gpu.name,
+        "model_spec": asdict(model),
+        "gpu_spec": asdict(gpu),
+        "hbf_stacks": context["hbf_stacks"],
+        "effective_hbm_stacks": context["hbm_stacks"],
+        "effective_hbm_gb": context["effective_hbm_gb"],
+        "effective_hbm_gb_s": context["effective_hbm_gb_s"],
+        "base_die_sram_total_mib": context["base_die_sram_mib"],
+        "hbf_fits_hbm": context["hbf_fits_hbm"],
+    }
+    for field in ("aic_commit", "aic_fallbacks", "weight_hbf_gb", "weight_hbm_gb", "weight_hbf_share"):
+        saved.pop(field, None)
+    if "weight_hbf_gb" in context:
+        saved.update(weight_hbf_gb=context["weight_hbf_gb"], weight_hbm_gb=context["weight_hbm_gb"],
+                     weight_hbf_share=context["weight_hbf_frac"])
+    if options.timing == "aic":
+        saved["aic_commit"] = context["aic_commit"]
+        if context["aic_gpu"] is not None:
+            saved.update(aic_framework=context["aic_framework"], aic_version=context["aic_version"])
+        if context["aic_fallbacks"]:
+            saved["aic_fallbacks"] = context["aic_fallbacks"]
+    tables_dir = options.aic_tables_dir
+    if tables_dir is None and options.timing == "aic":
+        tables_dir = default_tables_dir()
+    if tables_dir is not None:
+        saved["aic_tables_dir"] = str(Path(tables_dir).resolve())
+    return saved
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m hbf system",
                                      description="Re-evaluate the system model of a finished analysis run.")
@@ -1422,16 +1457,21 @@ def main(argv=None):
     if meta.get("weights") and "weights_in_trace" not in system:
         system["weights_in_trace"] = True
         system.setdefault("weights", meta["weights"].get("mode", "hbf"))
-    event_timing = system.get("hbf_timing") == "hbfsim"
-    recorded_model = system.get("model_spec", system.get("model"))
-    model_input = args.model if args.model is not None else recorded_model
+    # Keep the original device-run constraints separate from the last system evaluation.
+    replay_system = meta.get("hbf_replay_system", system)
+    event_timing = replay_system.get("hbf_timing") == "hbfsim"
+    model_input = args.model if args.model is not None else system.get("model_spec", system.get("model"))
     gpu_input = args.gpu if args.gpu is not None else system.get("gpu_spec", system.get("gpu"))
+    option_meta = system
     if event_timing:
-        recorded = {"weights": "hbm"} | system
-        for key in ("batch", "stacks", "selection", "weights", "weight_hbf_frac", "weight_hbf_layers"):
+        recorded = {"weights": "hbm"} | replay_system
+        weight_fields = ("weights", "weight_hbf_frac", "weight_hbf_layers")
+        for key in ("batch", "stacks", "selection", *weight_fields):
             requested = getattr(args, key)
             if requested is not None and requested != recorded.get(key):
                 parser.error(f"--{key.replace('_', '-')} must match the recorded HBFSim run")
+        option_meta = system | {key: recorded.get(key) for key in weight_fields}
+        system = replay_system.copy()
     for key in ("batch", "stacks", "selection"):
         if getattr(args, key) is not None:
             system[key] = getattr(args, key)
@@ -1442,14 +1482,17 @@ def main(argv=None):
         parser.error("--batch is required: meta.json has no system.batch")
     try:
         model, gpu = load_model(model_input), load_gpu(gpu_input)
-        if event_timing and args.model is not None:
-            try:
-                matches = model == load_model(recorded_model)
-            except ValueError:
-                # Older runs can record an unknown custom name without its settings.
-                matches = model.name == recorded_model
-            if not matches:
-                raise ValueError("--model must match the recorded HBFSim run")
+        if event_timing:
+            recorded_model = replay_system.get("model_spec", replay_system.get("model"))
+            if model_input != recorded_model:
+                try:
+                    matches = model == load_model(recorded_model)
+                except ValueError:
+                    # Older runs can record an unknown custom name without its settings.
+                    matches = model.name == recorded_model
+                if not matches:
+                    field = "--model" if args.model is not None else "meta.json system model"
+                    raise ValueError(f"{field} must match the recorded HBFSim run")
         shape = meta.get("shape")
         if system.get("analysis_batch") is None and shape:
             # A run without system metadata analysed shape.kv_heads / model KV heads requests per stack.
@@ -1457,7 +1500,8 @@ def main(argv=None):
                 raise ValueError(f"meta.json shape has {shape.get('kv_heads')} KV heads, not a multiple of "
                                  f"{model.name}'s {model.kv_heads}")
             system["analysis_batch"] = shape["kv_heads"] // model.kv_heads
-        opt_values = option_overrides(args, SystemOptions, system) | option_overrides(args, WeightOptions, system)
+        opt_values = (option_overrides(args, SystemOptions, option_meta)
+                      | option_overrides(args, WeightOptions, option_meta))
         options = SystemOptions(**opt_values)
         check_shape(meta.get("shape"), model, system_meta(system)["analysis_batch"])
         event_times = None
@@ -1470,56 +1514,19 @@ def main(argv=None):
         if event_timing:
             event_times = read_event_layer_times(args.run_dir / "layers.csv", layer_rows)
         result = evaluate(layer_rows, model, gpu, options, system, event_layer_times=event_times)
+        explicit = any(value is not None and value is not False
+                       for key, value in vars(args).items() if key not in ("run_dir", "output"))
+        # A plain roofline evaluation of legacy input still writes only the system reports.
+        updated = None
+        if event_timing or explicit or options != SystemOptions() or "timing" in system:
+            updated = meta | {"system": _evaluated_system_metadata(system, result)}
+            if event_timing:
+                updated.setdefault("hbf_replay_system", replay_system)
     except (OSError, ValueError, NotImplementedError) as error:
         parser.error(str(error))
     out_dir = args.output or args.run_dir
     write_outputs(result, out_dir)
-    non_default_pkg = (
-        options.attach != "cascade"
-        or options.hbm_stacks is not None
-        or options.shared_link_gb_s is not None
-        or options.weights != "hbm"
-    )
-    if event_timing or options.timing == "aic" or non_default_pkg:
-        updated = dict(meta)
-        sys_meta = dict(updated.get("system") or {})
-        if options.timing == "aic":
-            sys_meta.update({
-                "timing": "aic",
-                "aic_commit": result.context.get("aic_commit"),
-                "aic_framework": result.context.get("aic_framework"),
-                "aic_version": result.context.get("aic_version"),
-            })
-            sys_meta.pop("aic_fallbacks", None)
-            if result.context.get("aic_fallbacks"):
-                sys_meta["aic_fallbacks"] = result.context["aic_fallbacks"]
-        if non_default_pkg:
-            # Option names hold the options (a later hbf system reads them back); derived values have their own.
-            sys_meta.update({
-                "attach": options.attach,
-                "hbm_stacks": options.hbm_stacks,
-                "base_die_sram_mib": options.base_die_sram_mib,
-                "shared_link_gb_s": options.shared_link_gb_s,
-                "hbf_stacks": result.context["hbf_stacks"],
-                "effective_hbm_stacks": result.context["hbm_stacks"],
-                "effective_hbm_gb": result.context["effective_hbm_gb"],
-                "effective_hbm_gb_s": result.context["effective_hbm_gb_s"],
-                "base_die_sram_total_mib": result.context["base_die_sram_mib"],
-                "hbf_fits_hbm": result.context["hbf_fits_hbm"],
-            })
-            if options.weights != "hbm":
-                sys_meta.update({
-                    "weights": options.weights,
-                    "weight_hbf_gb": result.context["weight_hbf_gb"],
-                    "weight_hbm_gb": result.context["weight_hbm_gb"],
-                    "weight_hbf_share": result.context["weight_hbf_frac"],
-                })
-                for key in ("weight_hbf_frac", "weight_hbf_layers"):
-                    if getattr(options, key) is None:
-                        sys_meta.pop(key, None)
-                    else:
-                        sys_meta[key] = getattr(options, key)
-        updated["system"] = sys_meta
+    if updated is not None:
         (Path(out_dir) / "meta.json").write_text(json.dumps(updated, indent=2) + "\n")
     return result
 

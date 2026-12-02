@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from hbf.ext.system.evaluate import SystemOptions, evaluate, load_gpu, main, reconcile_event_layer_times
+from hbf.ext.system.evaluate import (SystemOptions, evaluate, event_replay_fingerprints, load_gpu, main,
+                                     reconcile_event_layer_times)
 from hbf.frontend.weights import resolve_weight_split
 from hbf.models import ModelSpec, load_model
 from hbf.util import write_table
@@ -89,6 +90,64 @@ def test_system_cli_replays_recorded_hbfsim_timings(tmp_path, capsys, selection)
         with pytest.raises(SystemExit):
             main([str(tmp_path), "--selection", "static", "--overlap", "prefetch:1"])
         assert "--selection must match the recorded HBFSim run" in capsys.readouterr().err
+
+
+def test_system_cli_remembers_evaluation_options_and_preserves_event_inputs(tmp_path):
+    write_table(tmp_path / "analysis_layers.csv", [row(0, layer) for layer in range(32)])
+    write_table(tmp_path / "layers.csv", [
+        {"step": 0, "layer": layer, "hbfsim_ns": 235000} for layer in range(32)
+    ])
+    recorded = META | {
+        "hbf_timing": "hbfsim", "model": "llama-3.1-8b", "gpu": "b200",
+        "timing": "aic", "aic_commit": "old-tables", "aic_fallbacks": ["old fallback"],
+    }
+    fingerprints = event_replay_fingerprints(tmp_path)
+    metadata = tmp_path / "meta.json"
+    metadata.write_text(json.dumps({
+        "system": recorded, "hbf_event_artifact_sha256": fingerprints, "submit": "refill",
+    }))
+    gpu = '{"preset":"b200","name":"replay-gpu","memory_eff":0.5}'
+    overrides = ["--gpu", gpu, "--overlap", "prefetch:1", "--kv-consume", "staged", "--timing", "roofline"]
+
+    original = metadata.read_bytes()
+    separate = tmp_path / "separate"
+    main([str(tmp_path), *overrides, "--output", str(separate)])
+    assert metadata.read_bytes() == original
+
+    first = main([str(tmp_path), *overrides])
+    saved = json.loads(metadata.read_text())
+    assert saved == json.loads((separate / "meta.json").read_text())
+    assert saved["hbf_replay_system"] == recorded
+    assert saved["hbf_event_artifact_sha256"] == event_replay_fingerprints(tmp_path) == fingerprints
+    assert saved["submit"] == "refill"
+    system = saved["system"]
+    assert system["gpu_spec"]["memory_eff"] == 0.5
+    assert system["overlap"] == "prefetch:1"
+    assert system["kv_consume"] == "staged"
+    assert system["timing"] == "roofline"
+    assert "aic_commit" not in system and "aic_fallbacks" not in system
+
+    replayed = main([str(tmp_path)])
+    assert replayed.context["options"] == first.context["options"]
+    assert replayed.context["base_gpu"] == first.context["base_gpu"]
+    assert replayed.layers == first.layers and replayed.steps == first.steps
+    assert json.loads(metadata.read_text()) == saved
+    with pytest.raises(SystemExit):
+        main([str(tmp_path), "--batch", "8"])
+
+    # The device input comes from its original record even if a copied system field is stale.
+    system["stacks"] = 2
+    system["weights"] = "hbf"
+    metadata.write_text(json.dumps(saved))
+    replayed = main([str(tmp_path)])
+    assert replayed.context["meta"]["stacks"] == META["stacks"]
+    assert replayed.context["options"].weights == "hbm"
+    assert replayed.steps == first.steps
+    updated = json.loads(metadata.read_text())
+    updated["system"]["model_spec"]["weight_bits"] = 8
+    metadata.write_text(json.dumps(updated))
+    with pytest.raises(SystemExit):
+        main([str(tmp_path)])
 
 
 @pytest.mark.parametrize("mismatch", [None, "pages", "writes", "submit", "refill_pages"])

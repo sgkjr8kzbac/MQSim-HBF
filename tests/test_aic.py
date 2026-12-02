@@ -344,7 +344,7 @@ def test_timing_sources_track_hbf_resident_weights_and_fixed_overhead(tmp_path):
         assert sum(mixes[name].values()) == pytest.approx(result.steps[0][key])
 
 
-def test_cli_records_aic_meta_and_preserves_roofline(tmp_path):
+def test_cli_records_aic_meta_and_preserves_roofline(tmp_path, monkeypatch):
     """evaluate.main --timing aic records aic_commit/framework/version in meta.json; roofline is byte-identical."""
     tdir = _build_synthetic_tables(tmp_path)
     run_dir = tmp_path / "run"
@@ -375,7 +375,9 @@ def test_cli_records_aic_meta_and_preserves_roofline(tmp_path):
 
     # AIC run records commit, framework, version in context, report, and output meta.json.
     out_aic = tmp_path / "out-aic"
-    res_aic = main([str(run_dir), "--timing", "aic", "--aic-tables-dir", str(tdir), "--output", str(out_aic)])
+    monkeypatch.chdir(tmp_path)
+    aic_args = ["--timing", "aic", "--aic-tables-dir", str(tdir.relative_to(tmp_path))]
+    res_aic = main([str(run_dir), *aic_args, "--output", str(out_aic)])
     assert res_aic.context["timing"] == "aic"
     assert res_aic.context["aic_commit"] == "6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39"
     assert res_aic.context["aic_framework"] == "vllm"
@@ -385,9 +387,17 @@ def test_cli_records_aic_meta_and_preserves_roofline(tmp_path):
     assert saved_meta["system"]["aic_commit"] == "6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39"
     assert saved_meta["system"]["aic_framework"] == "vllm"
     assert saved_meta["system"]["aic_version"] == "0.24.0"
+    assert saved_meta["system"]["aic_tables_dir"] == str(tdir)
     report = (out_aic / "system_report.md").read_text()
     assert "6cd6f9686ab7" in report
     assert "## GPU 计时来源" in report
+
+    main([str(run_dir), *aic_args])
+    monkeypatch.chdir(run_dir)
+    monkeypatch.setenv("HBF_AIC_TABLES_DIR", str(tmp_path / "missing"))
+    replayed = main([str(run_dir)])
+    assert replayed.steps == res_aic.steps
+    assert replayed.context["aic_commit"] == res_aic.context["aic_commit"]
 
 
 def test_clock_with_aic_options(tmp_path):
