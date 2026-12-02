@@ -19,7 +19,10 @@ def _phys_block(cfg, lpa):
 
 
 def counts_from_trace(cfg, trace):
-    """Count per-block ``(reads, programs, erases)`` and per-class page ops directly from an ``AddressTrace``."""
+    """Count per-block and per-class page ops for one stack, matching MQSim's block keys."""
+    if cfg.stacks != 1 or trace.meta.get("stacks", 1) != 1:
+        raise ValueError("MQSim block counts require a single-stack trace and configuration. "
+                         "Split a multi-stack trace with trace_for_stack first.")
     reads, programs, erases = Counter(), Counter(), Counter()
     written_blocks = set()
     by_class = Counter()

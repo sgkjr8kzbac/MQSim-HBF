@@ -4,8 +4,10 @@ from dataclasses import fields, replace
 import numpy as np
 import pytest
 
+from hbf.device.address import join_stack
 from hbf.device.config import load
-from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk, validate
+from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk, trace_for_stack, validate
+from hbf.verify.counts import counts_from_trace
 from hbf.verify.refresh import insert_refreshes
 
 
@@ -58,3 +60,48 @@ def test_refresh_explicit_spare_avoids_future_source_blocks(future_lpa, spare_hi
     assert out.chunks[1].lpa[out.chunks[1].op == "W"].tolist() == [destination]
     assert out.chunks[2].lpa.tolist() == [future_lpa]
     validate(cfg, out)
+
+
+@pytest.mark.parametrize("interleave", ["page", "row", "request"])
+@pytest.mark.parametrize("relocate", [False, True])
+def test_refresh_addresses_stay_in_the_affected_stack_and_block(interleave, relocate):
+    cfg = _config(stacks=2, stack_interleave=interleave)
+    other_block = join_stack(cfg, 0, 4)
+    targets = [join_stack(cfg, 0, 8), join_stack(cfg, 1, 4)]
+    src = AddressTrace(make_meta(cfg), [
+        _chunk(cfg, -1, "WWW", [other_block, *targets]),
+        *[_chunk(cfg, step, "R", [lpa]) for step, lpa in enumerate(targets)],
+    ])
+
+    out, summary = insert_refreshes(cfg, src, rd_threshold=1, relocate=relocate)
+
+    destinations = [join_stack(cfg, 0, 12), join_stack(cfg, 1, 8)] if relocate else targets
+    assert summary["refresh_events"] == 2
+    for chunk, source, dest in zip(out.chunks[1:], targets, destinations, strict=True):
+        assert chunk.lpa[chunk.op == "R"].tolist() == [source, source]
+        assert chunk.lpa[chunk.op == "D"].tolist() == [source]
+        assert chunk.lpa[chunk.op == "W"].tolist() == [dest]
+
+
+@pytest.mark.parametrize("interleave", ["page", "row", "request"])
+def test_refresh_spare_requires_a_full_block_in_the_same_stack(interleave):
+    cfg = _config(stacks=2, stack_interleave=interleave, blocks_per_plane=5, op_ratio=0.07)
+    src = AddressTrace(make_meta(cfg), [_chunk(cfg, -1, "W", [0]), _chunk(cfg, 0, "R", [0])])
+
+    with pytest.raises(ValueError, match="No spare block available"):
+        insert_refreshes(cfg, src, rd_threshold=1, relocate=True, spare_block_start=4)
+
+
+@pytest.mark.parametrize("interleave", ["page", "row", "request"])
+def test_counts_requires_slicing_multistack_traces(interleave):
+    cfg = _config(stacks=2, stack_interleave=interleave)
+    lpas = [join_stack(cfg, st, 0) for st in range(cfg.stacks)]
+    source = AddressTrace(make_meta(cfg), [_chunk(cfg, -1, "WW", lpas), _chunk(cfg, 0, "RR", lpas)])
+    single = replace(cfg, stacks=1)
+
+    for config in (cfg, single):
+        with pytest.raises(ValueError, match="trace_for_stack"):
+            counts_from_trace(config, source)
+    for st in range(cfg.stacks):
+        counts, _ = counts_from_trace(single, trace_for_stack(cfg, source, st))
+        assert counts == {(0, 0, 0, 0, 0): (1, 1, 0)}

@@ -13,7 +13,7 @@ The resulting ``AddressTrace`` is validated by ``addrtrace.validate(cfg, trace)`
 """
 import numpy as np
 
-from ..device.address import block_page
+from ..device.address import block_page, join_stack, split_stack
 from ..frontend.addrtrace import AddressTrace, LayerChunk, validate
 
 
@@ -26,7 +26,7 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
         raise ValueError("retention_ns requires positive retention_ns and step_ns")
 
     ppb = cfg.pages_per_block
-    cap = cfg.capacity_sectors // cfg.spp
+    cap = cfg.total_capacity_pages
     resident = tuple((int(lo), int(hi)) for lo, hi in trace.meta.get("resident", ()))
 
     def _in_resident(lpa):
@@ -61,6 +61,10 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
 
     next_spare = {}
 
+    def _lpa_at(unit, block, page):
+        stack, local_unit = divmod(unit, cfg.units)
+        return join_stack(cfg, stack, cfg.unit_lpa(local_unit, block * ppb + page))
+
     def _alloc_spare(unit):
         if unit not in next_spare:
             base = (spare_block_start if spare_block_start is not None
@@ -69,8 +73,13 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
         b = next_spare[unit]
         while b in used_blocks_per_unit.get(unit, ()):
             b += 1
-        # Verify the whole destination block fits in logical capacity.
-        if cfg.unit_lpa(unit, b * ppb + ppb - 1) >= cap:
+        # The last page must fit in both the intended stack and the global trace.
+        try:
+            last = _lpa_at(unit, b, ppb - 1)
+        except ValueError as error:
+            raise ValueError(f"No spare block available on unit {unit} for refresh relocation") from error
+        stack, local = split_stack(cfg, last)
+        if last >= cap or stack != unit // cfg.units or local >= cfg.stack_capacity_pages:
             raise ValueError(f"No spare block available on unit {unit} for refresh relocation")
         next_spare[unit] = b + 1
         _mark_used(unit, b)
@@ -152,7 +161,7 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
         for (u, b), rd_hit, ret_hit in triggered:
             st = blocks[u, b]
             live_pages = sorted(st["live"])
-            src_lpas = [cfg.unit_lpa(u, b * ppb + p) for p in live_pages]
+            src_lpas = [_lpa_at(u, b, p) for p in live_pages]
             summary["refresh_events"] += 1
             summary["rd_refreshes"] += int(rd_hit)
             summary["retention_refreshes"] += int(ret_hit)
@@ -162,7 +171,7 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
 
             if relocate:
                 dst_b = _alloc_spare(u)
-                dst_lpas = [cfg.unit_lpa(u, dst_b * ppb + idx) for idx in range(len(live_pages))]
+                dst_lpas = [_lpa_at(u, dst_b, idx) for idx in range(len(live_pages))]
                 _append_ops("R", "refresh", src_lpas)
                 _append_ops("W", "relocate", dst_lpas)
                 _append_ops("D", "refresh", src_lpas)
@@ -177,7 +186,7 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
                 blocks[u, dst_b] = {"live": set(range(len(live_pages))), "reads": 0, "born_ns": now_ns}
             else:
                 # In-place replay: read live pages -> release block -> write pages 0..k-1 (auto-erase on page 0).
-                dst_lpas = [cfg.unit_lpa(u, b * ppb + idx) for idx in range(len(live_pages))]
+                dst_lpas = [_lpa_at(u, b, idx) for idx in range(len(live_pages))]
                 _append_ops("R", "refresh", src_lpas)
                 _append_ops("D", "refresh", src_lpas)
                 _append_ops("W", "relocate", dst_lpas)
