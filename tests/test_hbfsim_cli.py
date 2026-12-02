@@ -18,6 +18,7 @@ from hbf.backends.hbfsim.run import (
     reorder_read_first,
     simulate_batches,
     validate_hbfsim_options,
+    write_config,
 )
 from hbf.cli import _main_run, build_run_parser, configure, resolve_backend
 from hbf.device.config import ROOT, Config, load
@@ -37,6 +38,45 @@ def hbfsim_bin_or_skip() -> Path:
 # ---------------------------------------------------------------------------
 # Binary-free unit tests (never require compiled HBFSim binary)
 # ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(("key", "value"), [
+    ("hbf-stacks", 2),
+    ("hbf-channels", 8),
+    ("hbf-dies-per-channel", 2),
+    ("hbf-planes-per-die", 32),
+    ("hbf-blocks-per-plane", 2),
+    ("hbf-pages-per-block", 32),
+    ("hbf-page-size", 2048),
+    ("hbf-speed-grade", 3),
+    ("hbf-zone-size-blocks", 2),
+    ("hbf-mapping-mode", "page"),
+    ("hbf-die-blocking", True),
+    ("hbf-initial-free-blocks-erased", True),
+])
+def test_hbfsim_cfg_rejects_conflicting_replay_overrides(tmp_path, key, value):
+    cfg = load("ocp-16x64", blocks_per_plane=4, pages_per_block=8)
+    path = tmp_path / "hbfsim.cfg"
+    with pytest.raises(ValueError, match=key):
+        write_config(cfg, path, overrides={key: value})
+    assert not path.exists()
+
+
+def test_hbfsim_cfg_keeps_timing_and_thermal_controls(tmp_path):
+    cfg = load("ocp-16x32", blocks_per_plane=4, pages_per_block=8)
+    path = tmp_path / "hbfsim.cfg"
+    geom = write_config(cfg, path, speed_grade=3, die_blocking=True, overrides={
+        "hbf-planes-per-die": 32,
+        "hbf-tsv-bw": 2048,
+        "hbf-oob-bytes": 0,
+        "hbf-thermal-enable": True,
+    })
+    settings = dict(line.split("=", 1) for line in path.read_text().splitlines()[1:])
+    assert geom.speed_grade == 3 and geom.planes_per_die == 32
+    assert float(settings["hbf-channel-bw"]) == cfg.aggregate_gb_s / geom.channels_per_stack
+    assert settings["hbf-tsv-bw"] == "2048"
+    assert settings["hbf-thermal-enable"] == "true"
+    with pytest.raises(ValueError, match="hbf-tsv-bw"):
+        write_config(cfg, path, overrides={"hbf-tsv-bw": "1024\nhbf-channels=8"})
 
 
 @pytest.mark.parametrize("extra_flag,match", [

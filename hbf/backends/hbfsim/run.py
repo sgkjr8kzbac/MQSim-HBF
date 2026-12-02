@@ -36,6 +36,12 @@ from .parse import (
 
 HBFSIM_OCP_CFG = CONFIG_DIR / "hbfsim-ocp.cfg"
 DEFAULT_OOB_BYTES = 224
+# These settings describe the converted addresses or the host's replay semantics.
+RESOLVED_REPLAY_SETTINGS = frozenset({
+    "hbf-stacks", "hbf-channels", "hbf-dies-per-channel", "hbf-planes-per-die",
+    "hbf-blocks-per-plane", "hbf-pages-per-block", "hbf-page-size", "hbf-speed-grade",
+    "hbf-mapping-mode", "hbf-zone-size-blocks", "hbf-die-blocking", "hbf-initial-free-blocks-erased",
+})
 # Frozen HBFSim fine-v1 frontend overlay (configs/overlays/hbf/frontend/fine-v1.cfg).
 FINE_V1_OVERLAY: dict[str, object] = {
     "hbf-mapping-compute-workers": 64,
@@ -67,9 +73,18 @@ def write_config(
     fine_v1: bool = False,
     overrides: dict[str, object] | None = None,
 ) -> HbfSimGeometry:
-    """Generate a raw-physical HBFSim ``.cfg`` file corresponding to ``cfg``."""
+    """Generate a matching raw-physical config with optional device timing overrides."""
     geom = hbfsim_geometry(cfg, speed_grade=speed_grade) if geom is None else geom
-    oob = int((overrides or {}).get("hbf-oob-bytes", DEFAULT_OOB_BYTES))
+    settings = {}
+    for raw_key, raw_value in (overrides or {}).items():
+        key = raw_key.strip()
+        value = str(raw_value).lower() if isinstance(raw_value, bool) else str(raw_value)
+        if not key or any(c.isspace() or c in "=#" for c in key) or "\n" in value or "\r" in value:
+            raise ValueError(f"Expected one HBFSim config setting for {raw_key!r}")
+        if key in settings:
+            raise ValueError(f"Duplicate HBFSim config override for {key!r}")
+        settings[key] = value
+    oob = int(settings.get("hbf-oob-bytes", DEFAULT_OOB_BYTES))
     # Default HBFSim ECC raw bandwidth is 101.25 GB/s; ensure ecc_decode_latency_ns covers II.
     chan_bw = _channel_raw_bw_gb_s(cfg, geom, oob) if match_core_bw else 101.25
     ecc_bw = max(101.25, chan_bw)
@@ -114,12 +129,11 @@ def write_config(
     }
     if fine_v1:
         kv.update(FINE_V1_OVERLAY)
-    if overrides:
-        for k, v in overrides.items():
-            if isinstance(v, bool):
-                kv[k] = "true" if v else "false"
-            else:
-                kv[k] = v
+    for key, value in settings.items():
+        if key in RESOLVED_REPLAY_SETTINGS and value.strip() != str(kv[key]):
+            raise ValueError(f"Cannot override {key}={value!r}: replay resolved {kv[key]!r}. "
+                             "Set the device geometry or the corresponding replay option before conversion.")
+        kv[key] = value
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     lines = ["# Auto-generated HBFSim raw-physical configuration\n"]
