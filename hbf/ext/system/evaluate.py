@@ -592,20 +592,24 @@ def _timeline_with_weights(h_kv, h_w_pre, h_w_post, pre, attn, post, overlap="se
 
 
 def _hbm_linear_ns(model, eff_gpu, batch, aic_tables, bw_scale, record_fallback):
-    """Pre- and post-attention linear time of every layer and the LM head time with all weights in HBM (ns).
+    """Return HBM linear times (ns) and which terms came from AIC.
 
     Uses the AIConfigurator GEMM tables when they are loaded (roofline for any point they lack), else roofline.
     """
+    hits = None
     if aic_tables is not None:
         hbm_pre, hbm_post = [], []
+        pre_hits, post_hits = [], []
         for layer in range(model.layers):
             p_val, p_err = model_layer_pre_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
+            pre_hits.append(p_val is not None)
             if p_val is None:
                 record_fallback(p_err)
                 p_val = linear_ns(model.layer_pre_params(layer), batch, model, eff_gpu)
             hbm_pre.append(p_val)
 
             q_val, q_err = model_layer_post_ns(aic_tables, model, layer, batch, hbm_bw_scale=bw_scale)
+            post_hits.append(q_val is not None)
             if q_val is None:
                 record_fallback(q_err)
                 q_val = linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
@@ -613,6 +617,7 @@ def _hbm_linear_ns(model, eff_gpu, batch, aic_tables, bw_scale, record_fallback)
             hbm_post.append(q_val)
 
         hbm_head, h_err = model_lm_head_ns(aic_tables, model, batch, hbm_bw_scale=bw_scale)
+        hits = (pre_hits, post_hits, (hbm_head is not None,))
         if hbm_head is None:
             record_fallback(h_err)
             hbm_head = lm_head_ns(model, eff_gpu, batch)
@@ -621,7 +626,24 @@ def _hbm_linear_ns(model, eff_gpu, batch, aic_tables, bw_scale, record_fallback)
         hbm_post = [linear_ns(model.layer_post_active_params(layer), batch, model, eff_gpu,
                               model.layer_post_touched_params(layer, batch)) for layer in range(model.layers)]
         hbm_head = lm_head_ns(model, eff_gpu, batch)
-    return hbm_pre, hbm_post, hbm_head
+    return hbm_pre, hbm_post, hbm_head, hits
+
+
+def _linear_timing_by_source(pre, post, head, table_hits, weight_split=None):
+    """Split chosen linear times between table-derived and analytical work."""
+    if table_hits is None:
+        return 0.0, sum(pre) + sum(post) + head
+    layer_fractions = weight_split.layer_hbf_frac if weight_split is not None else (0.0,) * len(pre)
+    head_fraction = weight_split.lm_head_hbf_frac if weight_split is not None else 0.0
+    table_ns = analytic_ns = 0.0
+    for times, hits, fractions in zip((pre, post, (head,)), table_hits,
+                                      (layer_fractions, layer_fractions, (head_fraction,)), strict=True):
+        for ns, hit, fraction in zip(times, hits, fractions, strict=True):
+            if hit and fraction == 0.0:
+                table_ns += ns
+            else:
+                analytic_ns += ns
+    return table_ns, analytic_ns
 
 
 def _hbf_split_linear_ns(model, eff_gpu, batch, weight_split, hbm_pre, hbm_post, hbm_head, *, use_aic,
@@ -798,7 +820,8 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
                 ver = options.aic_version or DEFAULT_VERSION
                 _record_fallback(f"tables unavailable for ({gpu.name}, {fw}, {ver}); fell back to roofline")
 
-    hbm_pre, hbm_post, hbm_head = _hbm_linear_ns(model, eff_gpu, batch, aic_tables, bw_scale, _record_fallback)
+    hbm_pre, hbm_post, hbm_head, table_hits = _hbm_linear_ns(model, eff_gpu, batch, aic_tables, bw_scale,
+                                                           _record_fallback)
 
     if not has_hbf_weights:
         pre, post, head = hbm_pre, hbm_post, hbm_head
@@ -806,6 +829,10 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
         pre, post, head = _hbf_split_linear_ns(model, eff_gpu, batch, weight_split, hbm_pre, hbm_post, hbm_head,
                                                use_aic=use_aic, weights_mode=options.weights,
                                                record_fallback=_record_fallback)
+    timing_sources = []
+    if use_aic:
+        hybrid_table, hybrid_analytic = _linear_timing_by_source(pre, post, head, table_hits, weight_split)
+        hbm_table, hbm_analytic = _linear_timing_by_source(hbm_pre, hbm_post, hbm_head, table_hits)
 
     # Analytical HBF read time of resident weights that are not in the trace (has_hbf_weights only).
     weight_hbf_time_ns = functools.partial(
@@ -928,6 +955,7 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
             else:
                 wait_share[kind] = None
         # HBM baseline: roofline uses a_l_staged; AIC looks up generation_attention table (NEVER used for HBF).
+        hbm_attn_table = hbm_attn_analytic = 0.0
         if aic_tables is not None:
             hbm_attn = []
             for layer, (row, term) in enumerate(zip(rows, terms)):
@@ -938,11 +966,24 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
                 if ha_val is None:
                     _record_fallback(ha_err)
                     ha_val = term["attn_staged_ns"]
+                    hbm_attn_analytic += ha_val
+                else:
+                    hbm_attn_table += ha_val
                 hbm_attn.append(ha_val)
             hbm_tpot = sum(p + ha + q for p, ha, q in zip(hbm_pre, hbm_attn, hbm_post)) + hbm_extra
         else:
             hbm_attn = [term["attn_staged_ns"] for term in terms]
             hbm_tpot = sum(p + term["attn_staged_ns"] + q for p, term, q in zip(hbm_pre, terms, hbm_post)) + hbm_extra
+            if use_aic:
+                hbm_attn_analytic = sum(hbm_attn)
+        if use_aic:
+            timing_sources.append({
+                "step": step,
+                "hybrid": {"aic_ns": hybrid_table, "analytic_ns": hybrid_analytic + sum(attn),
+                           "fixed_ns": layer_overhead_total},
+                "hbm": {"aic_ns": hbm_table + hbm_attn_table, "analytic_ns": hbm_analytic + hbm_attn_analytic,
+                        "fixed_ns": layer_overhead_total},
+            })
         for layer, (_, term, ha) in enumerate(zip(rows, terms, hbm_attn)):
             h_est_l = h_by_kind["est"][layer]
             if h_est_l is not None:
@@ -1025,6 +1066,7 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
         context["aic_gpu"] = aic_tables.gpu if aic_tables is not None else None
         context["aic_hbm_bw_scale"] = bw_scale
         context["aic_fallbacks"] = list(aic_fallbacks)
+        context["gpu_timing_sources"] = timing_sources
     return SystemResult(layer_out, step_out, assumptions(context), context)
 
 
@@ -1220,6 +1262,21 @@ def report_lines(result):
             f"{_ms(row['gpu_ns'])} | "
             f"{'—' if row['hbf_wait_share'] is None else format(row['hbf_wait_share'], '.3f')} | "
             f"{_fits(row['hbm_fits'])} | {_fits(row['hbm_fits_hbf'])} |")
+    if context.get("gpu_timing_sources"):
+        lines += [
+            "", "## GPU 计时来源", "",
+            "以下时间单位为 ms。查表时间包含插值或带宽缩放，解析时间包含 roofline 和混合方案的注意力阶段。"
+            "查表占比以各项重叠前的 GPU/HBM 工作时间之和为分母。", "",
+            "| Step | 方案 | AIC 查表 | 解析估算 | 固定开销 | 查表占比 |",
+            "|---:|---|---:|---:|---:|---:|",
+        ]
+        for step in context["gpu_timing_sources"]:
+            for key, label in (("hybrid", "HBF 混合方案"), ("hbm", "全 HBM")):
+                source = step[key]
+                fraction = _finite_ratio(source["aic_ns"], sum(source.values()))
+                share = "—" if fraction is None else f"{fraction:.1%}"
+                lines.append(f"| {step['step']} | {label} | {_ms(source['aic_ns'])} | "
+                             f"{_ms(source['analytic_ns'])} | {_ms(source['fixed_ns'])} | {share} |")
     lines += ["", "## 假设", ""] + [f"- {line}" for line in result.assumptions]
     return lines
 
@@ -1411,6 +1468,7 @@ def main(argv=None):
                 "aic_framework": result.context.get("aic_framework"),
                 "aic_version": result.context.get("aic_version"),
             })
+            sys_meta.pop("aic_fallbacks", None)
             if result.context.get("aic_fallbacks"):
                 sys_meta["aic_fallbacks"] = result.context["aic_fallbacks"]
         if non_default_pkg:

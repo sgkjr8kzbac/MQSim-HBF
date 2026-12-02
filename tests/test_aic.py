@@ -2,6 +2,7 @@
 import csv
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -268,6 +269,13 @@ def test_hbf_decode_attention_never_uses_generation_table(tmp_path):
             assert l5["hbm_layer_ns"] > l1["hbm_layer_ns"]
         # HBM baseline TPOT MUST increase when generation_attention table is scaled 5x.
         assert s5["tpot_hbm_ns"] > s1["tpot_hbm_ns"]
+        mix1 = res_1x.context["gpu_timing_sources"][0]
+        mix5 = res_5x.context["gpu_timing_sources"][0]
+        assert mix1["hybrid"] == mix5["hybrid"]
+        assert mix5["hbm"]["aic_ns"] > mix1["hbm"]["aic_ns"]
+        assert mix5["hbm"]["analytic_ns"] == mix1["hbm"]["analytic_ns"]
+        assert sum(mix5["hybrid"].values()) == pytest.approx(s5["gpu_ns"])
+        assert sum(mix5["hbm"].values()) == pytest.approx(s5["tpot_hbm_ns"])
 
 
 def test_prefill_aic_rate_and_fallback(tmp_path):
@@ -297,6 +305,11 @@ def test_out_of_coverage_fallbacks_and_metadata(tmp_path):
     assert miss.context["timing"] == "aic"
     assert miss.context["aic_commit"] is None
     assert len(miss.context["aic_fallbacks"]) >= 1
+    assert "gpu_timing_sources" not in roof.context
+    mix = miss.context["gpu_timing_sources"][0]
+    assert mix["hybrid"]["aic_ns"] == mix["hbm"]["aic_ns"] == 0.0
+    assert mix["hybrid"]["analytic_ns"] == pytest.approx(roof.steps[0]["gpu_ns"])
+    assert mix["hbm"]["analytic_ns"] == pytest.approx(roof.steps[0]["tpot_hbm_ns"])
 
     # 2. Unsupported kv_format="kivi2": linear layers STILL use AIC GEMM, HBM decode attn falls back to roofline.
     kivi_meta = META | {"kv_format": "kivi2"}
@@ -309,10 +322,26 @@ def test_out_of_coverage_fallbacks_and_metadata(tmp_path):
     assert res_kivi.layers[0]["hbm_layer_ns"] == pytest.approx(
         res_kivi.layers[0]["pre_ns"] + res_kivi.layers[0]["attn_staged_ns"] + res_kivi.layers[0]["post_ns"]
     )
+    kivi_mix = res_kivi.context["gpu_timing_sources"][0]
+    bf16_mix = res_bf16.context["gpu_timing_sources"][0]
+    assert 0 < kivi_mix["hbm"]["aic_ns"] < bf16_mix["hbm"]["aic_ns"]
+    assert kivi_mix["hbm"]["analytic_ns"] > bf16_mix["hbm"]["analytic_ns"]
 
     # 3. Invalid timing value raises ValueError.
     with pytest.raises(ValueError, match="timing"):
         SystemOptions(timing="invalid")
+
+
+def test_timing_sources_track_hbf_resident_weights_and_fixed_overhead(tmp_path):
+    tdir = _build_synthetic_tables(tmp_path)
+    gpu = replace(B200, layer_overhead_ns=750)
+    opts = SystemOptions(timing="aic", aic_tables_dir=tdir, weights="split", weight_hbf_layers=2)
+    result = evaluate(_make_rows(dequant_ops=10_000), LLAMA8, gpu, opts, META | {"kv_format": "kivi2"})
+    mixes = result.context["gpu_timing_sources"][0]
+    assert 0 < mixes["hybrid"]["aic_ns"] < mixes["hbm"]["aic_ns"]
+    for name, key in (("hybrid", "gpu_ns"), ("hbm", "tpot_hbm_ns")):
+        assert mixes[name]["fixed_ns"] == LLAMA8.layers * 750
+        assert sum(mixes[name].values()) == pytest.approx(result.steps[0][key])
 
 
 def test_cli_records_aic_meta_and_preserves_roofline(tmp_path):
@@ -356,7 +385,9 @@ def test_cli_records_aic_meta_and_preserves_roofline(tmp_path):
     assert saved_meta["system"]["aic_commit"] == "6cd6f9686ab7de6e8fb28171d6e350ee0aa4ed39"
     assert saved_meta["system"]["aic_framework"] == "vllm"
     assert saved_meta["system"]["aic_version"] == "0.24.0"
-    assert "6cd6f9686ab7" in (out_aic / "system_report.md").read_text()
+    report = (out_aic / "system_report.md").read_text()
+    assert "6cd6f9686ab7" in report
+    assert "## GPU 计时来源" in report
 
 
 def test_clock_with_aic_options(tmp_path):
