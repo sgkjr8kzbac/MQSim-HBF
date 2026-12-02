@@ -41,3 +41,20 @@ def test_refresh_accepts_single_pass_chunks(relocate, threshold):
                 assert left == right
     assert actual.chunks[-1].hbm_bytes == 4096
     assert actual.chunks[-1].tensor_tokens == {"k": 4}
+
+
+@pytest.mark.parametrize(("future_lpa", "spare_hint", "destination"), [(4, 1, 8), (4, None, 8), (12, 1, 4)])
+def test_refresh_explicit_spare_avoids_future_source_blocks(future_lpa, spare_hint, destination):
+    cfg = _config()
+    src = AddressTrace(make_meta(cfg), [
+        _chunk(cfg, -1, "W", [0]),
+        _chunk(cfg, 0, "R", [0]),
+        _chunk(cfg, 1, "W", [future_lpa]),
+    ])
+
+    out, summary = insert_refreshes(cfg, src, rd_threshold=1, relocate=True, spare_block_start=spare_hint)
+
+    assert summary["refresh_events"] == 1
+    assert out.chunks[1].lpa[out.chunks[1].op == "W"].tolist() == [destination]
+    assert out.chunks[2].lpa.tolist() == [future_lpa]
+    validate(cfg, out)

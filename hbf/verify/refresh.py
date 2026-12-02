@@ -46,29 +46,25 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
     for lo, hi in resident:
         for lpa in range(lo, hi):
             u, b, p = block_page(cfg, lpa)
-            _mark_used(u, b)
+            if relocate:
+                _mark_used(u, b)
             st = blocks.setdefault((u, b), {"live": set(), "reads": 0, "born_ns": 0})
             st["live"].add(p)
 
     # Relocation needs a lookahead over the source addresses. Retain this pass for iterator inputs.
     chunks = list(trace.chunks) if relocate else trace.chunks
-    max_block_per_unit = {}
     if relocate:
         for chunk in chunks:
             for lpa in chunk.lpa.tolist():
                 u, b, _ = block_page(cfg, lpa)
-                if b > max_block_per_unit.get(u, -1):
-                    max_block_per_unit[u] = b
-        for (u, b) in blocks:
-            if b > max_block_per_unit.get(u, -1):
-                max_block_per_unit[u] = b
+                _mark_used(u, b)
 
     next_spare = {}
 
     def _alloc_spare(unit):
         if unit not in next_spare:
             base = (spare_block_start if spare_block_start is not None
-                    else max_block_per_unit.get(unit, -1) + 1)
+                    else max(used_blocks_per_unit.get(unit, ()), default=-1) + 1)
             next_spare[unit] = base
         b = next_spare[unit]
         while b in used_blocks_per_unit.get(unit, ()):
@@ -99,7 +95,6 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
         # Update per-block state from this chunk's records.
         for op, lpa in zip(ops.tolist(), lpas.tolist()):
             u, b, p = block_page(cfg, lpa)
-            _mark_used(u, b)
             st = blocks.setdefault((u, b), {"live": set(), "reads": 0, "born_ns": now_ns})
             if op == "R":
                 st["reads"] += 1
