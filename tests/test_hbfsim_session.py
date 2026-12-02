@@ -71,6 +71,21 @@ def test_command_timeout_covers_blocked_input(engine, tmp_path):
     assert_reaped(tmp_path)
 
 
+def test_physical_batch_rejects_truncated_columns_before_sending(engine):
+    with engine("""
+        print('{"result":"ready"}', flush=True)
+        for line in sys.stdin:
+            if line == 'QUIT\\n':
+                print('{"result":"stopped"}', flush=True)
+                break
+            if line.startswith('END '):
+                print('{"result":"pass"}', flush=True)
+    """) as session:
+        with pytest.raises(ValueError, match="zip"):
+            session.run_physical_batch("bad", "b", ["R"], [0, 4096], [4096, 4096])
+        assert session.run_physical_batch("ok", "r", ["R", "R"], [0, 4096], [4096, 4096])["result"] == "pass"
+
+
 def test_shutdown_reaps_child_that_acknowledges_quit_but_keeps_running(engine, tmp_path):
     session = engine("""
         print('{"result":"ready"}', flush=True)

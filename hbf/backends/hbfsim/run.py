@@ -325,7 +325,7 @@ class HbfSimSession:
         bytes_l = nbytes.tolist() if hasattr(nbytes, "tolist") else nbytes
         body = "".join(
             f"TX id={tx_prefix}/{i} target=HBF_PHYSICAL op={op} addr={addr} bytes={nb}{tail}"
-            for i, (op, addr, nb) in enumerate(zip(ops_l, addrs_l, bytes_l))
+            for i, (op, addr, nb) in enumerate(zip(ops_l, addrs_l, bytes_l, strict=True))
         )
         return self._send_batch_body(batch_id, body, completions=completions)
 
@@ -605,7 +605,7 @@ class _RefillWindow:
         tail = f" issue_ns={delay:.6f} duration_ns=0 deps=- stack=-\n"
         body = "".join(
             f"TX id={name} target=HBF_PHYSICAL op={op} addr={addr} bytes={nb}{tail}"
-            for name, op, addr, nb in zip(names, ops.tolist(), addrs.tolist(), nbytes.tolist())
+            for name, op, addr, nb in zip(names, ops.tolist(), addrs.tolist(), nbytes.tolist(), strict=True)
         )
         digest = _digest(body)
         batch_id = f"s{self.sequence}"

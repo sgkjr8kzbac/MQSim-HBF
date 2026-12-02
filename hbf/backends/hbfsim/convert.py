@@ -148,14 +148,14 @@ class ConvertedBatch:
         object.__setattr__(self, "layer", int(layer))
         object.__setattr__(self, "subbatch", int(subbatch))
         object.__setattr__(self, "arrival_ns", int(arrival_ns))
-        object.__setattr__(self, "lpa", lpa_arr)
-        object.__setattr__(self, "op", op_arr)
-        object.__setattr__(self, "addr", addr_arr)
-        object.__setattr__(self, "bytes", bytes_arr)
-        object.__setattr__(self, "cls", cls_arr)
-        object.__setattr__(self, "useful_bytes", useful_arr)
-        object.__setattr__(self, "burst_bytes", burst_arr)
-        object.__setattr__(self, "burst_runs", runs_arr)
+        shape = (lpa_arr.size,)
+        for name, column in (
+            ("lpa", lpa_arr), ("op", op_arr), ("addr", addr_arr), ("bytes", bytes_arr),
+            ("cls", cls_arr), ("useful_bytes", useful_arr), ("burst_bytes", burst_arr), ("burst_runs", runs_arr),
+        ):
+            if column.shape != shape:
+                raise ValueError(f"HBFSim batch column {name!r} has shape {column.shape}, expected {shape}")
+            object.__setattr__(self, name, column)
 
     def __setattr__(self, name: str, value) -> None:
         raise AttributeError(f"{type(self).__name__} is immutable")
@@ -186,6 +186,7 @@ class ConvertedBatch:
                 self.useful_bytes.tolist(),
                 self.burst_bytes.tolist(),
                 self.burst_runs.tolist(),
+                strict=True,
             )
         )
 

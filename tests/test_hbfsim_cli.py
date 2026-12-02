@@ -11,6 +11,7 @@ import pytest
 
 from hbf.backends.hbfsim.build import PIN, build as build_hbfsim
 from hbf.backends.hbfsim.convert import (
+    ConvertedBatch,
     batches_to_converted,
     hbfsim_geometry,
 )
@@ -77,6 +78,21 @@ def test_hbfsim_cfg_keeps_timing_and_thermal_controls(tmp_path):
     assert settings["hbf-thermal-enable"] == "true"
     with pytest.raises(ValueError, match="hbf-tsv-bw"):
         write_config(cfg, path, overrides={"hbf-tsv-bw": "1024\nhbf-channels=8"})
+
+
+@pytest.mark.parametrize(("column", "bad_values"), [
+    ("op", ["R"]),
+    ("addr", [0, 4096, 8192]),
+    ("bytes", [[4096], [4096]]),
+    ("cls", "kv"),
+])
+def test_converted_batch_rejects_misaligned_columns(column, bad_values):
+    columns = {
+        "lpa": [0, 1], "op": ["R", "R"], "addr": [0, 4096], "bytes": [4096, 4096],
+        "cls": ["kv", "kv"], "useful_bytes": [4096, 4096], "burst_bytes": [4096, 4096], "burst_runs": [1, 1],
+    }
+    with pytest.raises(ValueError, match=column):
+        ConvertedBatch(0, 0, 0, 0, **(columns | {column: bad_values}))
 
 
 @pytest.mark.parametrize("extra_flag,match", [
