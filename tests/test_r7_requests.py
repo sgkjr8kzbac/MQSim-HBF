@@ -15,6 +15,7 @@ from hbf.verify.timeline import build_timeline
 from hbf.frontend.trace.requests import (
     RequestRecord,
     Stream,
+    _mooncake_prefix_keys,
     import_mooncake_jsonl,
     load_requests,
     per_stack,
@@ -151,6 +152,34 @@ def test_import_mooncake_jsonl_prefix_modes_and_windowing(tmp_path):
     sliced = load_requests(jsonl, fmt="auto", start_s=1.0, duration_s=3.5)
     assert len(sliced) == 4
     assert sliced[0].arrival_s == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize(("mode", "group_ids", "group_blocks"), [
+    ("conversation", [0, 0, 0, 1, 1, 2, None], [3, 3, 3, 4, 4, 2, None]),
+    ("longest", [0, 0, 1, 2, 2, 3, None], [4, 4, 3, 4, 4, 2, None]),
+])
+def test_mooncake_grouping_distinguishes_paths_with_reused_hashes(tmp_path, mode, group_ids, group_blocks):
+    hashes = [(4, 9, 4, 7), (4, 9, 4, 7), (4, 9, 4, 8), (4, 9, 7, 4), (4, 9, 7, 4, 2), (4, 9, 6), ()]
+    path = tmp_path / "branches.jsonl"
+    path.write_text("\n".join(json.dumps({
+        "timestamp": i * 1000, "input_length": max(1, len(items)) * 512, "output_length": 8, "hash_ids": items,
+    }) for i, items in enumerate(hashes)) + "\n")
+
+    records = import_mooncake_jsonl(path, prefix_mode=mode)
+
+    assert [record.prefix_id for record in records] == group_ids
+    assert [record.prefix_tokens for record in records] == [
+        None if blocks is None else blocks * 512 for blocks in group_blocks
+    ]
+    assert [record.session_id for record in records] == [0, 0, 0, 1, 1, None, None]
+    assert [record.prefix_hashes for record in records] == hashes
+
+
+@pytest.mark.parametrize("mode", ["conversation", "longest"])
+def test_mooncake_single_hashed_path_keeps_distinct_group_and_session_keys(mode):
+    hashes = [(), (7, 2, 7)]
+    assert _mooncake_prefix_keys(hashes, mode, 1) == ([None, hashes[1]], [None, (7,)])
+    assert _mooncake_prefix_keys(hashes, mode, 2) == ([None, None], [None, None])
 
 
 @pytest.mark.parametrize(("options", "arrivals", "prompts"), [

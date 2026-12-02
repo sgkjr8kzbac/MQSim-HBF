@@ -617,35 +617,51 @@ def _mooncake_prefix_keys(hash_lists, prefix_mode, min_prefix_count):
     session_keys = [None] * n
     if prefix_mode == "none":
         return keys, session_keys
-    prefix_counts = Counter()
+
+    # A trie node represents one whole prefix without copying its hash tuple at each depth.
+    children = {}
+    counts = [0]  # node 0 is the root
+    paths = []
     for hashes in hash_lists:
-        for k in range(1, len(hashes) + 1):
-            prefix_counts[hashes[:k]] += 1
-    hashed = sum(1 for hashes in hash_lists if hashes)  # requests without hash_ids take no part in grouping
-    for i, hashes in enumerate(hash_lists):
-        if not hashes:
+        parent = 0
+        path = []
+        for block_hash in hashes:
+            edge = (parent, block_hash)
+            node = children.get(edge)
+            if node is None:
+                node = len(counts)
+                children[edge] = node
+                counts.append(0)
+            counts[node] += 1
+            path.append(node)
+            parent = node
+        paths.append(path)
+
+    hashed = sum(1 for path in paths if path)  # requests without hash_ids take no part in grouping
+    for i, (hashes, path) in enumerate(zip(hash_lists, paths, strict=True)):
+        if not path:
             continue
+        prefix_counts = [counts[node] for node in path]
         # Separate conversation session ID from universal root system-prompt blocks shared by all hashed requests.
         u = 0
-        while u < len(hashes) and hashed > 1 and prefix_counts[hashes[:u + 1]] == hashed:
+        while u < len(prefix_counts) and hashed > 1 and prefix_counts[u] == hashed:
             u += 1
-        if u < len(hashes) and prefix_counts[hashes[:u + 1]] >= min_prefix_count:
+        if u < len(prefix_counts) and prefix_counts[u] >= min_prefix_count:
             session_keys[i] = hashes[:u + 1]
-        if prefix_counts[(hashes[0],)] < min_prefix_count:
+        if prefix_counts[0] < min_prefix_count:
             continue
         if prefix_mode == "longest":
-            for k in range(len(hashes), 0, -1):
-                key = hashes[:k]
-                if prefix_counts[key] >= min_prefix_count:
-                    keys[i] = key
+            for k in range(len(prefix_counts), 0, -1):
+                if prefix_counts[k - 1] >= min_prefix_count:
+                    keys[i] = hashes[:k]
                     break
         else:  # "conversation"
             k = 1
-            while (k < len(hashes) and prefix_counts[hashes[:k]] == hashed
-                   and prefix_counts[hashes[:k + 1]] >= min_prefix_count):
+            while (k < len(prefix_counts) and prefix_counts[k - 1] == hashed
+                   and prefix_counts[k] >= min_prefix_count):
                 k += 1
-            base_c = prefix_counts[hashes[:k]]
-            while k < len(hashes) and prefix_counts[hashes[:k + 1]] == base_c:
+            base_count = prefix_counts[k - 1]
+            while k < len(prefix_counts) and prefix_counts[k] == base_count:
                 k += 1
             keys[i] = hashes[:k]
     return keys, session_keys
