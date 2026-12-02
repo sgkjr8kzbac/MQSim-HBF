@@ -16,7 +16,7 @@ from ..frontend.trace.requests import (
 )
 from ..frontend.weights import WeightOptions, validate_weight_options
 from ..util import write_table
-from .analytic import analytic
+from .analytic import analytic, validate_analytic_workload
 from .clock import calibrate
 from .geometry import CAUSES, PARTITIONS, Device, geometry_for, validate_lifetime_policy
 from .report import report_lines, sim_report_lines
@@ -355,8 +355,11 @@ def run(directory, **config):
     (``simulate``) and endurance_timeseries.csv and endurance_segments.csv are written too.
     """
     directory = Path(directory)
-    directory.mkdir(parents=True, exist_ok=False)
     analytic_mode = config.get("analytic", True)
+    if analytic_mode:
+        for workload in config["workloads"]:
+            validate_analytic_workload(workload)
+    directory.mkdir(parents=True, exist_ok=False)
     if not analytic_mode:
         rows, calibrations = _simulation_run(directory, config)
     else:

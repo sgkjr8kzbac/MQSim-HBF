@@ -68,6 +68,15 @@ def _request_chunks(geometry, w, *, sessions, calls, h0, n_in, n_out, prefix, rh
     return chunks, dead_total
 
 
+def validate_analytic_workload(workload):
+    if workload.arrival == "closed":
+        return
+    rate = workload.rate
+    if rate is None or not math.isfinite(rate) or rate <= 0:
+        raise ValueError("The analytic model needs a finite, positive arrival rate. "
+                         "Use the event simulation for a request trace with zero time span.")
+
+
 def analytic(geometry, clock, workload, device=None, *, policy="packed", x_values=(1e6,), pe_limits=(1e4, 1e5, 1e6),
              share=1.0, hot=1.0, retention_s=86400.0, prefix_reads="per_request", t_prog=100000.0,
              t_bers=1000000.0, m5="gaps", suspend_ns=None, block_unit="die", stacks=1, align="row"):
@@ -88,6 +97,7 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
     if policy not in POLICIES:
         raise ValueError(f"policy must be one of {', '.join(POLICIES)}")
     validate_lifetime_policy(geometry, policy)
+    validate_analytic_workload(workload)
     if m5 not in M5_MODES + ("off",):
         raise ValueError(f"m5 must be one of {', '.join(M5_MODES + ('off',))}")
     page, ppb = device.page_bytes, device.pages_per_block
@@ -95,9 +105,6 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
     read_mult = float(getattr(geometry, "read_multiplier", 1.0))
     rho = ppb * share * hot * read_mult
     w = workload
-    if w.arrival != "closed" and (w.rate is None or not math.isfinite(w.rate) or w.rate <= 0):
-        raise ValueError("The analytic model needs a finite, positive arrival rate. "
-                         "Use the event simulation for a request trace with zero time span.")
     n_in, n_out = w.input.mean(), w.output.mean()
     sessions = w.sessions
     calls = w.calls if sessions else 1

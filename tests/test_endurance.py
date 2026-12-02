@@ -447,12 +447,13 @@ def test_lifetime_cli_zero_span_trace_requires_event_simulation(tmp_path, capsys
     trace.write_text("arrival_s,prompt_tokens,output_tokens\n"
                      + "".join(f"{arrival},1024,4\n" for arrival in arrivals))
     flags = ["--no-calibrate", "--m5", "off", "--requests-csv", str(trace)]
+    out = tmp_path / "run"
     with pytest.raises(SystemExit) as error:
-        main([*flags, "--analytic", "--output", str(tmp_path / "analytic")])
+        main([*flags, "--analytic", "--output", str(out)])
     assert error.value.code == 2
     assert "Use the event simulation for a request trace with zero time span" in capsys.readouterr().err
 
-    out = tmp_path / "events"
+    assert not out.exists()
     main([*flags, "--hours", "0.00005", "--warmup-h", "0", "--output", str(out)])
     with (out / "endurance_summary.csv").open() as stream:
         assert int(next(csv.DictReader(stream))["completed"]) == len(arrivals)
