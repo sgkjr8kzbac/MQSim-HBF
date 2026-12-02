@@ -81,3 +81,20 @@ def test_shutdown_reaps_child_that_acknowledges_quit_but_keeps_running(engine, t
     with pytest.raises(HbfSimError, match="did not exit after its shutdown receipt"):
         session.close()
     assert_reaped(tmp_path)
+
+
+@pytest.mark.parametrize("returncode", [0, 7])
+def test_premature_exit_after_final_command_fails_the_session(engine, tmp_path, returncode):
+    session = engine(f"""
+        print('{{"result":"ready"}}', flush=True)
+        if sys.stdin.readline() == 'WEAR_SNAPSHOT final\\n':
+            print('{{"result":"pass","wear_snapshot":{{}}}}', flush=True)
+        print('exited after the snapshot', file=sys.stderr, flush=True)
+        sys.exit({returncode})
+    """)
+    with pytest.raises(HbfSimError, match=rf"before QUIT.*rc={returncode}.*exited after the snapshot"):
+        with session:
+            assert session.wear_snapshot()["workload_erases"] == 0
+            assert session._proc.wait(timeout=2) == returncode
+    assert session.close() is None
+    assert_reaped(tmp_path)

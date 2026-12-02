@@ -371,9 +371,13 @@ class HbfSimSession:
             self._stderr.close()
 
     def close(self) -> dict | None:
+        if self._stderr.closed:
+            return None
         try:
-            if self._proc.poll() is not None:
-                return None
+            if (rc := self._proc.poll()) is not None:
+                details = self._dispose(read_stderr=True)
+                suffix = f": {details}" if details else ""
+                raise HbfSimError(f"HBFSim exited before QUIT (rc={rc}){suffix}")
             deadline = time.monotonic() + min(30, self._timeout_s)
             receipt = self._exchange("QUIT\n", deadline, "shutdown")
             try:
