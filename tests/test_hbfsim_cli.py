@@ -419,6 +419,16 @@ def test_native_event_replay_uses_resolved_model_and_gpu(hbfsim_bin_or_skip, tmp
     with pytest.raises(SystemExit):
         system_main([str(output), "--model", "llama-3.1-8b", "--output", str(replayed)])
     assert "--model must match the recorded HBFSim run" in capsys.readouterr().err
+    fingerprints = json.loads((output / "meta.json").read_text())["hbf_event_artifact_sha256"]
+    assert set(fingerprints) == {"analysis_layers.csv", "layers.csv"}
+    for name in fingerprints:
+        path = output / name
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n")  # same parsed rows and counts
+        with pytest.raises(SystemExit):
+            system_main([str(output), "--output", str(replayed)])
+        assert f"HBFSim replay fingerprint mismatch for {name}" in capsys.readouterr().err
+        path.write_bytes(original)
 
 
 def test_hbfsim_write_order_read_first_in_simulator_and_raw_fallback(hbfsim_bin_or_skip, tmp_path):

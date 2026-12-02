@@ -1369,6 +1369,22 @@ def _check_event_submit_settings(config, meta):
             raise ValueError(f"HBFSim {field} mismatch: config.json has {configured!r}, meta.json has {replayed!r}")
 
 
+def event_replay_fingerprints(directory):
+    """Fingerprint the two input tables of a saved HBFSim system replay."""
+    from ...backends.hbfsim.build import sha256
+
+    paths = (directory / name for name in ("analysis_layers.csv", "layers.csv"))
+    return {path.name: sha256(path) if path.is_file() else None for path in paths}
+
+
+def _check_event_replay_fingerprints(directory, recorded):
+    if recorded is None:
+        return  # Artifacts from earlier runs carry only structural checks.
+    for name, digest in event_replay_fingerprints(directory).items():
+        if not isinstance(recorded, Mapping) or name not in recorded or recorded[name] != digest:
+            raise ValueError(f"HBFSim replay fingerprint mismatch for {name}")
+
+
 def check_shape(shape, model, analysis_batch):
     """The analysed storage shape must be the model's, with kv_heads = model KV heads x analysis batch."""
     if not shape:
@@ -1440,12 +1456,14 @@ def main(argv=None):
         opt_values = option_overrides(args, SystemOptions, system) | option_overrides(args, WeightOptions, system)
         options = SystemOptions(**opt_values)
         check_shape(meta.get("shape"), model, system_meta(system)["analysis_batch"])
-        layer_rows = read_layers(args.run_dir / "analysis_layers.csv")
         event_times = None
         if event_timing:
+            _check_event_replay_fingerprints(args.run_dir, meta.get("hbf_event_artifact_sha256"))
             config_path = args.run_dir / "config.json"
             if config_path.is_file():
                 _check_event_submit_settings(json.loads(config_path.read_text()), meta)
+        layer_rows = read_layers(args.run_dir / "analysis_layers.csv")
+        if event_timing:
             event_times = read_event_layer_times(args.run_dir / "layers.csv", layer_rows)
         result = evaluate(layer_rows, model, gpu, options, system, event_layer_times=event_times)
     except (OSError, ValueError, NotImplementedError) as error:

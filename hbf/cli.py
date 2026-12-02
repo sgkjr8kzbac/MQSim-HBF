@@ -1,5 +1,6 @@
 """Generate or import logical accesses, run MQSim, and report the results."""
 import argparse
+import json
 import sys
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -413,6 +414,11 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         outcome = ev.evaluate(rows, system["model"], system["gpu"], system["options"], system_meta, **timing)
         write_table(directory / "system_layers.csv", outcome.layers)
         write_table(directory / "system_steps.csv", outcome.steps)
+        if event_layers is not None:
+            path = directory / "meta.json"
+            recorded = json.loads(path.read_text())
+            recorded["hbf_event_artifact_sha256"] = ev.event_replay_fingerprints(directory)
+            dump(path, recorded)
         report.extend(ev.report_lines(outcome) + [""])
         if kv_format and kv_format.notes:
             report.extend(["KV 格式假设：", ""] + [f"- {note}" for note in kv_format.notes] + [""])
