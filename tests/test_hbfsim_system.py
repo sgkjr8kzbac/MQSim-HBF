@@ -150,7 +150,7 @@ def test_system_cli_remembers_evaluation_options_and_preserves_event_inputs(tmp_
         main([str(tmp_path)])
 
 
-@pytest.mark.parametrize("mismatch", [None, "pages", "writes", "submit", "refill_pages"])
+@pytest.mark.parametrize("mismatch", [None, "pages", "writes", "empty-layer", "submit", "refill_pages"])
 def test_system_cli_reconciles_event_artifacts(tmp_path, capsys, mismatch):
     model = load_model("llama-3.1-8b")
     rows = [row(0, layer, burst_bytes=0, est_ns=0, bound_ns=0) | {"pages": 0} for layer in range(model.layers)]
@@ -158,10 +158,13 @@ def test_system_cli_reconciles_event_artifacts(tmp_path, capsys, mismatch):
                 for index, pages in enumerate((16, 32))]
     write_table(tmp_path / "analysis_layers.csv", rows)
     counts = (32, 16) if mismatch == "pages" else (16, 32)
-    write_table(tmp_path / "layers.csv", [
+    events = [
         {"step": 0, "layer": layer, "read_pages": pages, "write_pages": int(mismatch == "writes"), "hbfsim_ns": 12345}
         for layer, pages in enumerate(counts)
-    ])
+    ]
+    if mismatch == "empty-layer":
+        events.append({"step": 0, "layer": 2, "read_pages": 0, "write_pages": 0, "hbfsim_ns": 1_000_000_000})
+    write_table(tmp_path / "layers.csv", events)
     meta = {"system": META | {"hbf_timing": "hbfsim", "model": model.name, "gpu": GPU.name},
             "backend": "hbfsim", "submit": "refill", "inflight_pages": 128, "refill_pages": 16}
     (tmp_path / "meta.json").write_text(json.dumps(meta))
@@ -173,10 +176,25 @@ def test_system_cli_reconciles_event_artifacts(tmp_path, capsys, mismatch):
     else:
         with pytest.raises(SystemExit):
             main([str(tmp_path)])
-        message = {"pages": "HBFSim read page count mismatch",
-                   "writes": "contains writes"}.get(mismatch, f"HBFSim {mismatch} mismatch")
+        message = {"pages": "HBFSim read page count mismatch", "writes": "contains writes",
+                   "empty-layer": "step 0, layer 2 must be zero with no reads or writes"}.get(
+                       mismatch, f"HBFSim {mismatch} mismatch")
         assert message in capsys.readouterr().err
         assert not (tmp_path / "system_steps.csv").exists()
+
+
+@pytest.mark.parametrize(("analysis_pages", "read_pages", "write_pages", "duration"), [
+    (0, 0, 0, 0),
+    (None, 0, 0, 12345),
+    (0, None, 0, 12345),
+    (0, 0, None, 12345),
+])
+def test_reconciliation_accepts_empty_layers_without_contradictory_counts(
+    analysis_pages, read_pages, write_pages, duration,
+):
+    analysis = [{"step": 0, "layer": 0, "pages": analysis_pages}]
+    events = [{"step": 0, "layer": 0, "read_pages": read_pages, "write_pages": write_pages, "hbfsim_ns": duration}]
+    assert reconcile_event_layer_times(events, analysis) == {(0, 0): duration}
 
 
 def test_reconciliation_checks_the_traced_lm_head_and_skips_prefill():

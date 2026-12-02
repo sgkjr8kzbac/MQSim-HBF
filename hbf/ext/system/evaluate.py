@@ -1327,14 +1327,21 @@ def reconcile_event_layer_times(event_rows, analysis_rows=()):
         key = (_count(step, "HBFSim step"), _count(row["layer"], "HBFSim layer"))
         if key in times:
             raise ValueError(f"Duplicate HBFSim timing for step {key[0]}, layer {key[1]}")
-        if row.get("write_pages") is not None and _count(row["write_pages"], "HBFSim write pages"):
+        writes = _count(row.get("write_pages"), "HBFSim write pages", optional=True)
+        if writes:
             raise ValueError(f"HBFSim decode timing for step {key[0]}, layer {key[1]} contains writes")
+        duration = row["hbfsim_ns"]
         if row.get("read_pages") is not None:
             reads = _count(row["read_pages"], "HBFSim read pages")
-            if key in expected and reads != expected[key]:
+            expected_reads = expected.get(key)
+            if expected_reads is not None and reads != expected_reads:
                 raise ValueError(f"HBFSim read page count mismatch for step {key[0]}, layer {key[1]}: "
-                                 f"analysis has {expected[key]}, device has {reads}")
-        times[key] = row["hbfsim_ns"]
+                                 f"analysis has {expected_reads}, device has {reads}")
+            if expected_reads == reads == writes == 0:
+                ns = _number(duration, f"HBFSim timing for step {key[0]}, layer {key[1]}")
+                if ns > 0:
+                    raise ValueError(f"HBFSim timing for step {key[0]}, layer {key[1]} must be zero with no reads or writes")
+        times[key] = duration
     for (step, layer), reads in expected.items():
         if reads and (step, layer) not in times:
             raise ValueError(f"Missing HBFSim timing for step {step}, layer {layer} ({reads} read pages)")
