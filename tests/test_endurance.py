@@ -393,6 +393,23 @@ def test_cli_analytic(tmp_path):
     assert set(summary) == set(METRICS) and summary["mean_batch"] == 8
 
 
+@pytest.mark.parametrize("arrivals", [(0.0,), (0.0, 0.0)])
+def test_lifetime_cli_zero_span_trace_requires_event_simulation(tmp_path, capsys, arrivals):
+    trace = tmp_path / "requests.csv"
+    trace.write_text("arrival_s,prompt_tokens,output_tokens\n"
+                     + "".join(f"{arrival},1024,4\n" for arrival in arrivals))
+    flags = ["--no-calibrate", "--m5", "off", "--requests-csv", str(trace)]
+    with pytest.raises(SystemExit) as error:
+        main([*flags, "--analytic", "--output", str(tmp_path / "analytic")])
+    assert error.value.code == 2
+    assert "Use the event simulation for a request trace with zero time span" in capsys.readouterr().err
+
+    out = tmp_path / "events"
+    main([*flags, "--hours", "0.00005", "--warmup-h", "0", "--output", str(out)])
+    with (out / "endurance_summary.csv").open() as stream:
+        assert int(next(csv.DictReader(stream))["completed"]) == len(arrivals)
+
+
 def test_cli_validation():
     parser = build_parser()
     with pytest.raises(ValueError, match="--analytic"):

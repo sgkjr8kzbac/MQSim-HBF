@@ -94,6 +94,9 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
     read_mult = float(getattr(geometry, "read_multiplier", 1.0))
     rho = ppb * share * hot * read_mult
     w = workload
+    if w.arrival != "closed" and (w.rate is None or not math.isfinite(w.rate) or w.rate <= 0):
+        raise ValueError("The analytic model needs a finite, positive arrival rate. "
+                         "Use the event simulation for a request trace with zero time span.")
     n_in, n_out = w.input.mean(), w.output.mean()
     sessions = w.sessions
     calls = w.calls if sessions else 1
