@@ -447,26 +447,26 @@ def _write_block_counts_csv(
     programs: np.ndarray,
     erases: np.ndarray,
 ) -> int:
-    """Write non-zero per-block ``(reads, programs, erases)`` to ``block_counts.csv``; return row count."""
-    nz = np.flatnonzero((reads > 0) | (programs > 0) | (erases > 0))
+    """Write blocks with a positive counter to ``block_counts.csv`` in physical order."""
+    rows = 0
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
         writer.writerow(["stack", "channel", "die", "plane", "block", "reads", "programs", "erases"])
-        if nz.size:
-            u = nz
-            blk = (u % geom.blocks_per_plane).tolist()
-            u = u // geom.blocks_per_plane
-            pln = (u % geom.planes_per_die).tolist()
-            u = u // geom.planes_per_die
-            die = (u % geom.dies_per_channel).tolist()
-            u = u // geom.dies_per_channel
-            ch = (u % geom.channels_per_stack).tolist()
-            stk = (u // geom.channels_per_stack).tolist()
-            r_vals = reads[nz].tolist()
-            p_vals = programs[nz].tolist()
-            e_vals = erases[nz].tolist()
-            writer.writerows(zip(stk, ch, die, pln, blk, r_vals, p_vals, e_vals))
-    return int(nz.size)
+        chunk_blocks = 8192
+        for start in range(0, len(reads), chunk_blocks):
+            chunk = slice(start, start + chunk_blocks)
+            selected = (reads[chunk] > 0) | (programs[chunk] > 0) | (erases[chunk] > 0)
+            indices = np.flatnonzero(selected) + start
+            if not indices.size:
+                continue
+            unit, block = np.divmod(indices, geom.blocks_per_plane)
+            unit, plane = np.divmod(unit, geom.planes_per_die)
+            unit, die = np.divmod(unit, geom.dies_per_channel)
+            stack, channel = np.divmod(unit, geom.channels_per_stack)
+            columns = (stack, channel, die, plane, block, reads[indices], programs[indices], erases[indices])
+            writer.writerows(zip(*(column.tolist() for column in columns), strict=True))
+            rows += len(indices)
+    return rows
 
 
 def validate_hbfsim_options(

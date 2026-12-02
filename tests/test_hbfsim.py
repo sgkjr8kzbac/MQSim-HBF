@@ -37,7 +37,7 @@ from hbf.backends.hbfsim import (
     simulate_trace,
     write_config,
 )
-from hbf.backends.hbfsim.run import HbfSimError
+from hbf.backends.hbfsim.run import HbfSimError, _write_block_counts_csv
 from hbf.device.address import place
 from hbf.device.config import ROOT, load
 from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta
@@ -64,6 +64,34 @@ def small_ocp_cfg():
         program_ns=100_000,
         erase_ns=1_000_000,
     )
+
+
+def test_block_counts_csv_orders_rows_across_chunks_and_keeps_original_counts(tmp_path):
+    geom = hbfsim_geometry(load("ocp", stacks=4, blocks_per_plane=3, pages_per_block=8))
+    reads, programs, erases = (np.zeros(geom.total_blocks, dtype=np.int64) for _ in range(3))
+    entries = {
+        0: (1, 0, 0),
+        8191: (-3, 7, 0),
+        8192: (0, 0, 9),
+        geom.total_blocks - 1: (0, 1, 2),
+    }
+    for block, counts in entries.items():
+        reads[block], programs[block], erases[block] = counts
+    reads[1] = -2  # A row with no positive counters stays absent.
+    header = b"stack,channel,die,plane,block,reads,programs,erases\r\n"
+    expected = bytearray(header)
+    for block, counts in entries.items():
+        coords = decode_physical_address(geom, block * geom.pages_per_block * geom.page_bytes)[:-1]
+        expected.extend((",".join(map(str, coords + counts)) + "\r\n").encode())
+
+    path = tmp_path / "block_counts.csv"
+    assert _write_block_counts_csv(path, geom, reads, programs, erases) == len(entries)
+    assert path.read_bytes() == expected
+    reads.fill(0)
+    programs.fill(0)
+    erases.fill(0)
+    assert _write_block_counts_csv(path, geom, reads, programs, erases) == 0
+    assert path.read_bytes() == header
 
 
 def test_hbfsim_ocp_cfg_parses_with_describe_system(hbfsim_bin):
