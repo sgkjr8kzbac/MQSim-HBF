@@ -547,6 +547,8 @@ def read_trace(directory: Path) -> AddressTrace:
             ends = np.append(starts[1:], len(p_step))
             for s_i, e_i in zip(starts.tolist(), ends.tolist()):
                 sl = (int(p_step[s_i]), int(p_layer[s_i]))
+                if sl in by_sl:
+                    raise ValueError(f"addr.npz has non-contiguous page records for step {sl[0]}, layer {sl[1]}")
                 by_sl[sl] = slice(s_i, e_i)
             # NPZ indexing loads the whole member. Reuse each column for every layer slice.
             page_columns = {name: addr[name] for name in (
@@ -564,6 +566,8 @@ def read_trace(directory: Path) -> AddressTrace:
             )}
             for i, step in enumerate(steps):
                 sl = (int(step), int(layers["layer"][i]))
+                if sl in side:
+                    raise ValueError(f"layers.npz has a duplicate row for step {sl[0]}, layer {sl[1]}")
                 side[sl] = (
                     int(layers["hbm_bytes"][i]),
                     int(layers["attended_tokens"][i]),

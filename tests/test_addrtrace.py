@@ -101,6 +101,23 @@ def test_read_trace_keeps_compatibility_with_minimal_empty_archives(tmp_path):
     assert read_trace(tmp_path).chunks == []
 
 
+def test_read_trace_rejects_noncontiguous_pages_for_the_same_layer(tmp_path):
+    chunks = [
+        _chunk(-1, 0, ["W"], [10], cls="prefill"),
+        _chunk(-1, -1, ["W"], [20], cls="prefill"),
+        _chunk(-1, 0, ["W"], [30], cls="prefill"),
+    ]
+    write_trace(tmp_path, {}, chunks)
+    with pytest.raises(ValueError, match=r"addr\.npz.*non-contiguous.*step -1, layer 0"):
+        read_trace(tmp_path)
+
+
+def test_read_trace_rejects_duplicate_layer_side_rows(tmp_path):
+    write_trace(tmp_path, {}, [LayerChunk(0, 1, hbm_bytes=4096), LayerChunk(0, 1, hbm_bytes=8192)])
+    with pytest.raises(ValueError, match=r"layers\.npz.*duplicate.*step 0, layer 1"):
+        read_trace(tmp_path)
+
+
 def test_addrtrace_validate_rejects_violations_and_allows_release_then_rewrite():
     cfg = load("ocp", channels=2, chips=2, planes=2, aggregate_gb_s=64,
                pages_per_block=4, blocks_per_plane=8)
