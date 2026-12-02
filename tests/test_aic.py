@@ -2,6 +2,7 @@
 import csv
 import json
 import math
+import pickle
 from dataclasses import replace
 from pathlib import Path
 
@@ -245,6 +246,45 @@ def test_synthetic_table_loading_and_interpolation_accuracy(tmp_path):
     assert tables.query_comm_ms("all_reduce", 8, 8192, backend="nccl") == pytest.approx(
         math.sqrt(0.015 * 0.06), rel=1e-6
     )
+
+
+def test_gemm_cache_reuses_interpolation_and_respects_table_hardware(tmp_path, monkeypatch):
+    tables = load_aic_tables("b200", tables_dir=_build_synthetic_tables(tmp_path / "original"))
+    other = load_aic_tables("b200", tables_dir=_build_synthetic_tables(tmp_path / "other", gemm_util=0.25))
+    index = tables._load_gemm()["bfloat16"]
+    curve = index._eval_curve
+    calls = []
+
+    def count_curve(*args, **kwargs):
+        calls.append(1)
+        return curve(*args, **kwargs)
+
+    monkeypatch.setattr(index, "_eval_curve", count_curve)
+    off_grid = (32, 28672, 4096)
+    baseline = tables.query_gemm_ms(*off_grid)
+    assert baseline is not None
+    first_count = len(calls)
+    assert first_count > 0
+    assert tables.query_gemm_ms(*off_grid, hbm_bw_scale=0.5) == pytest.approx(2 * baseline)
+    assert tables.query_gemm_ms(*off_grid) == baseline
+    assert len(calls) == first_count
+    assert other.commit == tables.commit
+    assert other.query_gemm_ms(*off_grid) == pytest.approx(2 * baseline)
+    restored = pickle.loads(pickle.dumps(other))
+    assert restored.query_gemm_ms(*off_grid) == other.query_gemm_ms(*off_grid)
+
+    with monkeypatch.context() as hardware:
+        hardware.setitem(tables.hardware, "mem_bw", 1e9)
+        assert tables.query_gemm_ms(*off_grid) != baseline
+        bandwidth_count = len(calls)
+        assert bandwidth_count > first_count
+        hardware.setitem(tables.hardware, "bfloat16_tc_flops", 1e7)
+        assert tables.query_gemm_ms(*off_grid) is not None
+        assert len(calls) > bandwidth_count
+
+    restored_count = len(calls)
+    assert tables.query_gemm_ms(*off_grid) == baseline
+    assert len(calls) == restored_count
 
 
 def test_hbf_decode_attention_never_uses_generation_table(tmp_path):

@@ -25,7 +25,7 @@ import bisect
 import json
 import math
 import os
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -68,13 +68,18 @@ def _median(values: list[float]) -> float:
     return 0.5 * (s[mid - 1] + s[mid])
 
 
-def _gemm_sol_ms(m: float, n: float, k: float, dtype: str, hw: dict) -> float:
-    bpe = _GEMM_DTYPE_BYTES.get(dtype, 2.0)
+def _gemm_hardware(dtype: str, hw: dict) -> tuple[float, float]:
     flops_key = "fp8_tc_flops" if dtype in ("fp8", "fp8_static") else "bfloat16_tc_flops"
     tc_flops = float(hw.get(flops_key) or hw.get("bfloat16_tc_flops") or 0.0)
     mem_bw = float(hw.get("mem_bw") or 0.0)
+    return tc_flops, mem_bw
+
+
+def _gemm_sol_ms(m: float, n: float, k: float, dtype: str, limits: tuple[float, float]) -> float:
+    tc_flops, mem_bw = limits
     if tc_flops <= 0 or mem_bw <= 0:
         return 0.0
+    bpe = _GEMM_DTYPE_BYTES.get(dtype, 2.0)
     sol_math = 2.0 * m * n * k / tc_flops * 1000.0
     sol_mem = bpe * (m * n + m * k + n * k) / mem_bw * 1000.0
     return max(sol_math, sol_mem)
@@ -307,8 +312,9 @@ class _GemmSiteIndex:
         # Preserve first-seen (n, k) site order from the extracted parquet table
         # (matches aiconfigurator-core's site tie-break order).
         sites_raw: dict[tuple[int, int], dict[int, float]] = {}
+        limits = _gemm_hardware(dtype, hw)
         for m, n, k, lat in zip(m_arr.tolist(), n_arr.tolist(), k_arr.tolist(), lat_arr.tolist()):
-            sol = _gemm_sol_ms(float(m), float(n), float(k), dtype, hw)
+            sol = _gemm_sol_ms(float(m), float(n), float(k), dtype, limits)
             clamped = max(float(lat), sol) if sol > 0 else float(lat)
             site = sites_raw.setdefault((int(n), int(k)), {})
             if int(m) not in site:
@@ -333,7 +339,17 @@ class _GemmSiteIndex:
         self.site_log_n = np.log2(np.maximum(self.site_n, 1e-12))
         self.site_log_k = np.log2(np.maximum(self.site_k, 1e-12))
 
-    def _eval_curve(self, n: int, k: int, q_m: float, k_tail: int = 3) -> float | None:
+    @cached_property
+    def _cached_query(self):
+        return lru_cache(maxsize=512)(self._query)
+
+    def __getstate__(self):
+        # A copied or serialized index can rebuild its derived cache on first use.
+        state = self.__dict__.copy()
+        state.pop("_cached_query", None)
+        return state
+
+    def _eval_curve(self, n: int, k: int, q_m: float, limits: tuple[float, float], k_tail: int = 3) -> float | None:
         ms, lats = self.curves[(n, k)]
         idx = bisect.bisect_left(ms, q_m)
         if idx < len(ms) and abs(ms[idx] - q_m) <= 1e-9:
@@ -342,13 +358,13 @@ class _GemmSiteIndex:
             tail_indices = range(0, min(k_tail, len(ms))) if q_m < ms[0] else range(max(0, len(ms) - k_tail), len(ms))
             utils = []
             for ti in tail_indices:
-                sol = _gemm_sol_ms(float(ms[ti]), float(n), float(k), self.dtype, self.hw)
+                sol = _gemm_sol_ms(float(ms[ti]), float(n), float(k), self.dtype, limits)
                 lat = lats[ti]
                 if lat > 0 and sol > 0:
                     utils.append(sol / lat)
             if not utils:
                 return None
-            sol_q = _gemm_sol_ms(q_m, float(n), float(k), self.dtype, self.hw)
+            sol_q = _gemm_sol_ms(q_m, float(n), float(k), self.dtype, limits)
             return sol_q / _median(utils) if sol_q > 0 else None
 
         m_lo, m_hi = ms[idx - 1], ms[idx]
@@ -367,9 +383,14 @@ class _GemmSiteIndex:
     ) -> float | None:
         if not self.site_keys or m <= 0 or n <= 0 or k <= 0:
             return None
+        # Off-grid interpolation depends on the hardware limits shared with the table.
+        limits = _gemm_hardware(self.dtype, self.hw)
+        return self._cached_query(m, n, k, nn_sites, max_site_distance, limits)
+
+    def _query(self, m, n, k, nn_sites, max_site_distance, limits):
         n_int, k_int = int(round(n)), int(round(k))
         if abs(n - n_int) <= 1e-9 and abs(k - k_int) <= 1e-9 and (n_int, k_int) in self.curves:
-            return self._eval_curve(n_int, k_int, float(m))
+            return self._eval_curve(n_int, k_int, float(m), limits)
 
         q_log_n = math.log2(n)
         q_log_k = math.log2(k)
@@ -406,7 +427,7 @@ class _GemmSiteIndex:
 
         # Stable sort by (distance, original site index).
         order = np.lexsort((sel_indices, sel_dists))[:nn_sites]
-        sol_q = _gemm_sol_ms(float(m), float(n), float(k), self.dtype, self.hw)
+        sol_q = _gemm_sol_ms(float(m), float(n), float(k), self.dtype, limits)
         if not (math.isfinite(sol_q) and sol_q > 0):
             return None
 
@@ -416,10 +437,10 @@ class _GemmSiteIndex:
             idx = int(sel_indices[pos])
             d = float(sel_dists[pos])
             sn, sk = self.site_keys[idx]
-            lat_i = self._eval_curve(sn, sk, float(m))
+            lat_i = self._eval_curve(sn, sk, float(m), limits)
             if lat_i is None or not (math.isfinite(lat_i) and lat_i > 0):
                 continue
-            sol_i = _gemm_sol_ms(float(m), float(sn), float(sk), self.dtype, self.hw)
+            sol_i = _gemm_sol_ms(float(m), float(sn), float(sk), self.dtype, limits)
             if not (math.isfinite(sol_i) and sol_i > 0):
                 continue
             w = 1.0 / (d * d + 1e-12)
@@ -631,10 +652,9 @@ class AicTableSet:
         # AIC GEMM tables were measured at full stock GPU HBM bandwidth. When packaging reduces
         # HBM stacks (e.g. attach='replace'), preserve the empirical kernel utilization (SOL / lat)
         # against the scaled SOL where mem_bw is multiplied by hbm_bw_scale and tc_flops is unchanged.
-        sol_base = _gemm_sol_ms(float(m), float(n), float(k), dtype, self.hardware)
-        base_bw = float(self.hardware.get("mem_bw") or 0.0)
-        scaled_hw = dict(self.hardware, mem_bw=base_bw * float(hbm_bw_scale))
-        sol_scaled = _gemm_sol_ms(float(m), float(n), float(k), dtype, scaled_hw)
+        tc_flops, mem_bw = _gemm_hardware(dtype, self.hardware)
+        sol_base = _gemm_sol_ms(float(m), float(n), float(k), dtype, (tc_flops, mem_bw))
+        sol_scaled = _gemm_sol_ms(float(m), float(n), float(k), dtype, (tc_flops, mem_bw * float(hbm_bw_scale)))
         if sol_base > 0 and sol_scaled > 0:
             return lat * (sol_scaled / sol_base)
         return lat
