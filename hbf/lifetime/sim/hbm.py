@@ -59,33 +59,45 @@ class HbmObserver:
                 continue
             offsets, end, seconds = offsets[keep], end[keep], seconds[keep]
             if sim.hbm_out:
-                resident = pinned + (held_tokens + offsets * len(decoding)) * geo.hbf_token_bytes
+                generated_per_step = len(decoding) * geo.hbf_token_bytes
+                resident_start = pinned + held_tokens * geo.hbf_token_bytes + (offsets - 1) * generated_per_step
+                resident_end = resident_start + generated_per_step
                 read_ctx = np.broadcast_to(decoder_ctx, (len(offsets), len(decoding)))
             else:
                 contexts = decoder_ctx + offsets[:, None]
-                resident = pinned - decoder_kv + geo.hbm_bytes(contexts).sum(axis=1)
                 read_ctx = contexts - 1
-            resident = resident * self.stack_scale
+                resident_start = pinned - decoder_kv + geo.hbm_bytes(read_ctx).sum(axis=1)
+                resident_end = pinned - decoder_kv + geo.hbm_bytes(contexts).sum(axis=1)
+            resident_start = resident_start * self.stack_scale
+            resident_end = resident_end * self.stack_scale
 
-            write_buffer = np.zeros(len(offsets))
-            read_buffer = np.zeros(len(offsets))
+            write_start = write_end = read_buffer = np.zeros(len(offsets))
             if self.hbm_workspace:
-                write_buffer += write_pages
+                page_bytes = sim.dev.page_bytes * self.stack_scale
+                write_start = write_end = np.full(len(offsets), write_pages * page_bytes)
                 if sim.writes_decode:
-                    write_buffer += geo.written_pages(decoder_ctx, contexts).sum(axis=1)
-                write_buffer *= sim.dev.page_bytes * self.stack_scale
+                    write_start = (write_pages + geo.written_pages(decoder_ctx, read_ctx).sum(axis=1)) * page_bytes
+                    write_end = (write_pages + geo.written_pages(decoder_ctx, contexts).sum(axis=1)) * page_bytes
                 if self.staging_layers:
                     bursts = geo.per_request_burst_bytes(read_ctx.ravel()).reshape(-1, *read_ctx.shape)
                     layer_max = bursts.sum(axis=2).max(axis=0) * self.stack_scale * self.read_burst_scale
                     read_buffer = self.staging_layers * (layer_max + self.staged_weight_bytes)
 
-            required = self.weights + resident + workspace + write_buffer + read_buffer
+            required_start = self.weights + resident_start + workspace + write_start + read_buffer
+            required_end = self.weights + resident_end + workspace + write_end + read_buffer
+            required = np.maximum(required_start, required_end)
             self.decode_s += float(seconds.sum())
             self.over_s += float(seconds[required > self.capacity].sum())
             i = int(required.argmax())
             if self.peak is None or required[i] > self.peak[0]:
-                self.peak = (float(required[i]), min(float(end[i]), self.horizon_s), batch, float(resident[i]),
-                             workspace, float(write_buffer[i]), float(read_buffer[i]))
+                if required_start[i] > required_end[i]:
+                    time_s = max(start + (int(offsets[i]) - 1) * step_s, self.warmup_s)
+                    resident, write_buffer = resident_start[i], write_start[i]
+                else:
+                    time_s = min(float(end[i]), self.horizon_s)
+                    resident, write_buffer = resident_end[i], write_end[i]
+                self.peak = (float(required[i]), time_s, batch, float(resident),
+                             workspace, float(write_buffer), float(read_buffer[i]))
 
     def summary(self):
         if self.peak is None:

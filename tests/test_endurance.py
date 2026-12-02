@@ -247,6 +247,40 @@ def test_hbm_observer_counts_prefetch_and_decode_pages_before_release():
     assert row["hbm_peak_kv_gb"] * 1e9 == pytest.approx(33 * model.kv_heads * 64 * 2)
 
 
+@pytest.mark.parametrize("context", [63, 64])
+def test_hbm_observer_samples_shrinking_kv_at_both_step_boundaries(context):
+    model = ModelSpec("hbm-observer", 1, 256, 4, 2, 64, 512, 1024)
+    geo = Geometry(model.layers, model.kv_heads, (
+        TensorSpec("K", 16, 64),
+        TensorSpec("V", 16, 64, tier="hbm", window=(-8, context)),
+    ))
+    device = Device(banks=16, pages_per_block=32, capacity_gib=.125)
+    workload = scripted([{"arrival": 0, "input": context, "output": 1}])
+    clock = ConstantClock(100e6, layers=model.layers)
+    workspace = decode_activation_workspace_bytes(model, 1)
+    base = model.weights_bytes + workspace + geo.partial_pages() * device.page_bytes
+    end_kv = int(geo.hbm_bytes([context + 1])[0])
+    new_pages = model.kv_heads if context == 63 else 0
+    capacity = int(base + end_kv + new_pages * device.page_bytes)
+    sim = simulate(geo, clock, workload, device, SimOptions(
+        observe_hbm=True, m5="off", align="none", hours=.11 / 3600, warmup_h=0,
+    ), model=model, gpu=replace(B200, hbm_capacity=capacity))
+    measured = sim.result
+
+    # At 63 -> 64 the added HBF write buffer outweighs the lost HBM KV.
+    # At 64 -> 65 only KV shrinks. Combining independent component maxima would falsely flag the first case.
+    assert measured["hbm_peak_t_s"] == pytest.approx(.1 if new_pages else 0)
+    assert measured["hbm_required_peak_gb"] * 1e9 == pytest.approx(
+        capacity if new_pages else capacity + model.kv_heads * 64 * 2
+    )
+    assert measured["hbm_peak_fits"] is bool(new_pages)
+    assert measured["hbm_over_capacity_s"] == pytest.approx(0 if new_pages else .1)
+    assert measured["hbm_required_peak_gb"] == pytest.approx(sum(
+        measured["hbm_peak_" + field + "_gb"]
+        for field in ("weights", "workspace", "kv", "write_staging", "read_staging")
+    ))
+
+
 def test_retention_and_sessions():
     geometry, _ = geometry_for(LLAMA8, "bf16")
     clock = ConstantClock(40e6)
