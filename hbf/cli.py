@@ -401,13 +401,15 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     if write_check is not None:
         report += write_check_report(cfg, requests, write_check) + [""]
 
-    def append_system_result(event_layer_times=None):
+    def append_system_result(event_layers=None):
         from .registry import REGISTRY
         ev = REGISTRY.get_evaluator("system", required=True)
         rows = [row for row in layer_rows if row["group"] == 1] if 1 in plane_groups else []
         if not rows:
             raise ValueError("The system model needs plane group 1 (independent planes) in --plane-group")
-        timing = {} if event_layer_times is None else {"event_layer_times": event_layer_times}
+        timing = {} if event_layers is None else {
+            "event_layer_times": ev.reconcile_event_layer_times(event_layers, rows)
+        }
         outcome = ev.evaluate(rows, system["model"], system["gpu"], system["options"], system_meta, **timing)
         write_table(directory / "system_layers.csv", outcome.layers)
         write_table(directory / "system_steps.csv", outcome.steps)
@@ -476,7 +478,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             )
         if hbfsim_event_timing:
             report.extend(["", f"原生 {cfg.stacks} 栈，UCIe 档位 {hbfsim_geom.speed_grade}。{submit_text}。", ""])
-            append_system_result({(r["step"], r["layer"]): r["hbfsim_ns"] for r in h_layers})
+            append_system_result(h_layers)
     (directory / "report.md").write_text("\n".join(report) + "\n")
     return result
 

@@ -1247,30 +1247,69 @@ def read_layers(path):
         rows = [row for row in csv.DictReader(stream) if row.get("group") == "1"]
     if not rows:
         raise ValueError(f"{path} has no group 1 rows")
-    keys = ROW_KEYS + ("attn_dims",)
+    keys = ROW_KEYS + ("attn_dims", "pages")
     return [{key: _parse_field(row[key]) for key in keys if key in row} for row in rows]
 
 
-def read_event_layer_times(path):
-    """Read decode durations from HBFSim layers.csv, skipping prefill rows."""
+def reconcile_event_layer_times(event_rows, analysis_rows=()):
+    """Match decode event timings to group-1 analysis, checking host read counts when available."""
+    expected = {
+        (_count(row.get("step"), "analysis step"), _count(row.get("layer"), "analysis layer")):
+            _count(row["pages"], "analysis read pages")
+        for row in analysis_rows if row.get("pages") is not None
+    }
     times = {}
+    for row in event_rows:
+        step = row["step"]
+        if type(step) is int and step < 0:
+            continue
+        key = (_count(step, "HBFSim step"), _count(row["layer"], "HBFSim layer"))
+        if key in times:
+            raise ValueError(f"Duplicate HBFSim timing for step {key[0]}, layer {key[1]}")
+        if row.get("write_pages") is not None and _count(row["write_pages"], "HBFSim write pages"):
+            raise ValueError(f"HBFSim decode timing for step {key[0]}, layer {key[1]} contains writes")
+        if row.get("read_pages") is not None:
+            reads = _count(row["read_pages"], "HBFSim read pages")
+            if key in expected and reads != expected[key]:
+                raise ValueError(f"HBFSim read page count mismatch for step {key[0]}, layer {key[1]}: "
+                                 f"analysis has {expected[key]}, device has {reads}")
+        times[key] = row["hbfsim_ns"]
+    for (step, layer), reads in expected.items():
+        if reads and (step, layer) not in times:
+            raise ValueError(f"Missing HBFSim timing for step {step}, layer {layer} ({reads} read pages)")
+    return times
+
+
+def read_event_layer_times(path, analysis_rows=()):
+    """Read decode durations from HBFSim layers.csv and reconcile optional page counts."""
     if not path.exists():
-        # HBFSim omits layers.csv when no pages were sent. evaluate rejects missing read timings.
-        return times
+        # HBFSim omits layers.csv when no pages were sent.
+        return reconcile_event_layer_times((), analysis_rows)
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream)
         fields = ("step", "layer", "hbfsim_ns")
         if not set(fields).issubset(reader.fieldnames or ()):
             raise ValueError(f"{path} must contain {', '.join(fields)}")
-        for row in reader:
-            step = _parse_field(row["step"])
-            if type(step) is int and step < 0:
-                continue
-            key = (_count(step, "HBFSim step"), _count(_parse_field(row["layer"]), "HBFSim layer"))
-            if key in times:
-                raise ValueError(f"Duplicate HBFSim timing for step {key[0]}, layer {key[1]}")
-            times[key] = _parse_field(row["hbfsim_ns"])
-    return times
+
+        def decode_rows():
+            for row in reader:
+                step = _parse_field(row["step"])
+                if type(step) is int and step < 0:
+                    continue
+                yield {"step": step} | {key: _parse_field(row.get(key))
+                                        for key in ("layer", "hbfsim_ns", "read_pages", "write_pages")}
+
+        return reconcile_event_layer_times(decode_rows(), analysis_rows)
+
+
+def _check_event_submit_settings(config, meta):
+    """Validate the saved submission settings when both artifacts carry them."""
+    backend = config.get("backend") or {}
+    for field in ("submit", "inflight_pages", "refill_pages"):
+        configured = backend.get("hbfsim_" + field)
+        replayed = meta.get(field)
+        if configured is not None and replayed is not None and configured != replayed:
+            raise ValueError(f"HBFSim {field} mismatch: config.json has {configured!r}, meta.json has {replayed!r}")
 
 
 def check_shape(shape, model, analysis_batch):
@@ -1344,9 +1383,14 @@ def main(argv=None):
         opt_values = option_overrides(args, SystemOptions, system) | option_overrides(args, WeightOptions, system)
         options = SystemOptions(**opt_values)
         check_shape(meta.get("shape"), model, system_meta(system)["analysis_batch"])
-        event_times = read_event_layer_times(args.run_dir / "layers.csv") if event_timing else None
-        result = evaluate(read_layers(args.run_dir / "analysis_layers.csv"), model, gpu, options, system,
-                          event_layer_times=event_times)
+        layer_rows = read_layers(args.run_dir / "analysis_layers.csv")
+        event_times = None
+        if event_timing:
+            config_path = args.run_dir / "config.json"
+            if config_path.is_file():
+                _check_event_submit_settings(json.loads(config_path.read_text()), meta)
+            event_times = read_event_layer_times(args.run_dir / "layers.csv", layer_rows)
+        result = evaluate(layer_rows, model, gpu, options, system, event_layer_times=event_times)
     except (OSError, ValueError, NotImplementedError) as error:
         parser.error(str(error))
     out_dir = args.output or args.run_dir

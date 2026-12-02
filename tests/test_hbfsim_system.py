@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from hbf.ext.system.evaluate import SystemOptions, evaluate, load_gpu, main
+from hbf.ext.system.evaluate import SystemOptions, evaluate, load_gpu, main, reconcile_event_layer_times
 from hbf.frontend.weights import resolve_weight_split
 from hbf.models import ModelSpec, load_model
 from hbf.util import write_table
@@ -89,3 +89,44 @@ def test_system_cli_replays_recorded_hbfsim_timings(tmp_path, capsys, selection)
         with pytest.raises(SystemExit):
             main([str(tmp_path), "--selection", "static", "--overlap", "prefetch:1"])
         assert "--selection must match the recorded HBFSim run" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("mismatch", [None, "pages", "writes", "submit", "refill_pages"])
+def test_system_cli_reconciles_event_artifacts(tmp_path, capsys, mismatch):
+    model = load_model("llama-3.1-8b")
+    rows = [row(0, layer, burst_bytes=0, est_ns=0, bound_ns=0) | {"pages": 0} for layer in range(model.layers)]
+    rows[:2] = [row(0, index, burst_bytes=pages * 64) | {"pages": pages}
+                for index, pages in enumerate((16, 32))]
+    write_table(tmp_path / "analysis_layers.csv", rows)
+    counts = (32, 16) if mismatch == "pages" else (16, 32)
+    write_table(tmp_path / "layers.csv", [
+        {"step": 0, "layer": layer, "read_pages": pages, "write_pages": int(mismatch == "writes"), "hbfsim_ns": 12345}
+        for layer, pages in enumerate(counts)
+    ])
+    meta = {"system": META | {"hbf_timing": "hbfsim", "model": model.name, "gpu": GPU.name},
+            "backend": "hbfsim", "submit": "refill", "inflight_pages": 128, "refill_pages": 16}
+    (tmp_path / "meta.json").write_text(json.dumps(meta))
+    backend = {"hbfsim_submit": "fence" if mismatch == "submit" else "refill",
+               "hbfsim_inflight_pages": 128, "hbfsim_refill_pages": 32 if mismatch == "refill_pages" else 16}
+    (tmp_path / "config.json").write_text(json.dumps({"backend": backend}))
+    if mismatch is None:
+        assert main([str(tmp_path)]).steps[0]["hbf_read_est_ns"] == 24690
+    else:
+        with pytest.raises(SystemExit):
+            main([str(tmp_path)])
+        message = {"pages": "HBFSim read page count mismatch",
+                   "writes": "contains writes"}.get(mismatch, f"HBFSim {mismatch} mismatch")
+        assert message in capsys.readouterr().err
+        assert not (tmp_path / "system_steps.csv").exists()
+
+
+def test_reconciliation_checks_the_traced_lm_head_and_skips_prefill():
+    analysis = [{"step": 0, "layer": MODEL.layers, "pages": 5}]
+    events = [
+        {"step": -1, "layer": -1, "read_pages": 0, "write_pages": 2, "hbfsim_ns": 12000},
+        {"step": 0, "layer": MODEL.layers, "read_pages": 4, "hbfsim_ns": 20000},
+    ]
+    with pytest.raises(ValueError, match="layer 2: analysis has 5, device has 4"):
+        reconcile_event_layer_times(events, analysis)
+    events[-1]["read_pages"] = 5
+    assert reconcile_event_layer_times(events, analysis) == {(0, MODEL.layers): 20000}
