@@ -157,8 +157,16 @@ class TraceValidator:
             return set()
         pages = set()
         for p in range(self.ppb):
-            local = self.cfg.unit_lpa(unit, block * self.ppb + p)
+            # The last physical block can be only partly addressable after capacity reservation.
+            try:
+                local = self.cfg.unit_lpa(unit, block * self.ppb + p)
+            except ValueError:
+                break
+            if self.cfg.stack_interleave == "request" and local >= self.cfg.stack_capacity_pages:
+                break
             lpa = join_stack(self.cfg, stack, local)
+            if lpa >= self.cap:
+                break
             if self._in_resident(lpa):
                 pages.add(p)
         return pages
