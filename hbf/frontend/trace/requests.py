@@ -733,7 +733,7 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
                 continue
             prompt = max(1, int(obj["input_length"]))
             output = max(1, int(obj["output_length"]))
-            hashes = tuple(int(h) for h in (obj.get("hash_ids") or ()))
+            hashes = () if prefix_mode == "none" else tuple(int(h) for h in (obj.get("hash_ids") or ()))
             yield ts_s, prompt, output, hashes
 
     if max_requests is None:
@@ -771,7 +771,7 @@ def import_mooncake_jsonl(path, *, block_tokens=512, max_requests=None, start_s=
         skey = session_keys[i]
         sid = session_key_to_id[skey] if skey is not None else None
         max_blocks = prompt // block_tokens
-        trimmed_hashes = hashes[:max_blocks] if (prefix_mode != "none" and hashes and max_blocks > 0) else ()
+        trimmed_hashes = hashes[:max_blocks]
         records.append(RequestRecord(
             arrival_s=max(0.0, (ts_s - t0) - base_s),
             prompt_tokens=prompt,

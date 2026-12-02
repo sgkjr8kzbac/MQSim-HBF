@@ -182,6 +182,21 @@ def test_mooncake_single_hashed_path_keeps_distinct_group_and_session_keys(mode)
     assert _mooncake_prefix_keys(hashes, mode, 2) == ([None, None], [None, None])
 
 
+@pytest.mark.parametrize(("hash_ids", "error"), [(["unknown"], ValueError), (42, TypeError)])
+def test_mooncake_none_mode_does_not_convert_hash_data(tmp_path, hash_ids, error):
+    path = tmp_path / "missing-hashes.jsonl"
+    path.write_text(json.dumps({
+        "timestamp": 1000, "input_length": 512, "output_length": 8, "hash_ids": hash_ids,
+    }) + "\n", encoding="utf-8")
+
+    assert import_mooncake_jsonl(path, prefix_mode="none", block_tokens=256) == [
+        RequestRecord(0.0, 512, 8, prefix_hash_block_tokens=256)
+    ]
+    for mode in ("conversation", "longest"):
+        with pytest.raises(error):
+            import_mooncake_jsonl(path, prefix_mode=mode)
+
+
 @pytest.mark.parametrize(("options", "arrivals", "prompts"), [
     ({"shift_start": False}, [0.0, 0.1, 0.1, 0.2, 0.4], [101, 102, 103, 104, 105]),
     ({"max_requests": 2}, [0.0, 0.1], [101, 102]),
