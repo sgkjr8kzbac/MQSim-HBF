@@ -28,6 +28,10 @@ EMPTY_I64 = np.zeros(0, dtype=np.int64)
 EMPTY_OP = np.zeros(0, dtype="U1")
 EMPTY_CLS = np.zeros(0, dtype="U8")
 
+_PAGE_COLUMNS = ("subbatch", "request", "op", "lpa", "useful_bytes", "burst_bytes", "burst_runs", "cls")
+_LAYER_COLUMNS = ("layer", "hbm_bytes", "attended_tokens", "attended_elements", "hbf_elements",
+                  "dequant_ops", "tensor_tokens")
+
 
 @dataclass
 class LayerChunk:
@@ -529,6 +533,24 @@ def write_trace(directory: Path, meta: dict, chunks):
     )
 
 
+def _read_trace_columns(path, names):
+    """Load each NPZ column once and check that it has one value per row."""
+    with np.load(path) as archive:
+        steps = archive["step"]
+        if steps.ndim != 1:
+            raise ValueError(f"{path.name} column 'step' has shape {steps.shape}, expected a one-dimensional column")
+        columns = {}
+        for name in names:
+            # Older empty archives may omit unused columns. Check any columns that are present.
+            if not len(steps) and name not in archive.files:
+                continue
+            values = archive[name]
+            if values.shape != steps.shape:
+                raise ValueError(f"{path.name} column {name!r} has shape {values.shape}, expected {steps.shape}")
+            columns[name] = values
+    return steps, columns
+
+
 def read_trace(directory: Path) -> AddressTrace:
     """Read ``addr.json``, ``addr.npz`` and ``layers.npz`` from ``directory`` into an ``AddressTrace``."""
     directory = Path(directory)
@@ -536,46 +558,35 @@ def read_trace(directory: Path) -> AddressTrace:
 
     # Group page records by (step, layer).
     by_sl = {}
-    page_columns = {}
-    with np.load(directory / "addr.npz") as addr:
-        p_step, p_layer = addr["step"], addr["layer"]
-        if len(p_step):
-            change = np.empty(len(p_step), dtype=bool)
-            change[0] = True
-            change[1:] = (p_step[1:] != p_step[:-1]) | (p_layer[1:] != p_layer[:-1])
-            starts = np.flatnonzero(change)
-            ends = np.append(starts[1:], len(p_step))
-            for s_i, e_i in zip(starts.tolist(), ends.tolist()):
-                sl = (int(p_step[s_i]), int(p_layer[s_i]))
-                if sl in by_sl:
-                    raise ValueError(f"addr.npz has non-contiguous page records for step {sl[0]}, layer {sl[1]}")
-                by_sl[sl] = slice(s_i, e_i)
-            # NPZ indexing loads the whole member. Reuse each column for every layer slice.
-            page_columns = {name: addr[name] for name in (
-                "subbatch", "request", "op", "lpa", "useful_bytes", "burst_bytes", "burst_runs", "cls",
-            )}
+    p_step, page_columns = _read_trace_columns(directory / "addr.npz", ("layer", *_PAGE_COLUMNS))
+    if len(p_step):
+        p_layer = page_columns.pop("layer")
+        change = np.empty(len(p_step), dtype=bool)
+        change[0] = True
+        change[1:] = (p_step[1:] != p_step[:-1]) | (p_layer[1:] != p_layer[:-1])
+        starts = np.flatnonzero(change)
+        ends = np.append(starts[1:], len(p_step))
+        for s_i, e_i in zip(starts.tolist(), ends.tolist()):
+            sl = (int(p_step[s_i]), int(p_layer[s_i]))
+            if sl in by_sl:
+                raise ValueError(f"addr.npz has non-contiguous page records for step {sl[0]}, layer {sl[1]}")
+            by_sl[sl] = slice(s_i, e_i)
 
     # Index side-table rows by (step, layer).
     side = {}
-    with np.load(directory / "layers.npz") as archive:
-        steps = archive["step"]
-        if len(steps):
-            layers = {name: archive[name] for name in (
-                "layer", "hbm_bytes", "attended_tokens", "attended_elements", "hbf_elements",
-                "dequant_ops", "tensor_tokens",
-            )}
-            for i, step in enumerate(steps):
-                sl = (int(step), int(layers["layer"][i]))
-                if sl in side:
-                    raise ValueError(f"layers.npz has a duplicate row for step {sl[0]}, layer {sl[1]}")
-                side[sl] = (
-                    int(layers["hbm_bytes"][i]),
-                    int(layers["attended_tokens"][i]),
-                    int(layers["attended_elements"][i]),
-                    int(layers["hbf_elements"][i]),
-                    float(layers["dequant_ops"][i]),
-                    json.loads(str(layers["tensor_tokens"][i])),
-                )
+    steps, layers = _read_trace_columns(directory / "layers.npz", _LAYER_COLUMNS)
+    for i, step in enumerate(steps):
+        sl = (int(step), int(layers["layer"][i]))
+        if sl in side:
+            raise ValueError(f"layers.npz has a duplicate row for step {sl[0]}, layer {sl[1]}")
+        side[sl] = (
+            int(layers["hbm_bytes"][i]),
+            int(layers["attended_tokens"][i]),
+            int(layers["attended_elements"][i]),
+            int(layers["hbf_elements"][i]),
+            float(layers["dequant_ops"][i]),
+            json.loads(str(layers["tensor_tokens"][i])),
+        )
 
     all_keys = sorted(set(by_sl) | set(side))
     chunks = []

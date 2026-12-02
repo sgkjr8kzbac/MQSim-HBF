@@ -101,6 +101,28 @@ def test_read_trace_keeps_compatibility_with_minimal_empty_archives(tmp_path):
     assert read_trace(tmp_path).chunks == []
 
 
+@pytest.mark.parametrize(("filename", "column", "shape"), [
+    ("addr.npz", "op", (1,)),
+    ("addr.npz", "lpa", (3,)),
+    ("addr.npz", "layer", (2, 1)),
+    ("addr.npz", "step", ()),
+    ("addr.npz", "step", (0,)),
+    ("layers.npz", "hbm_bytes", (1,)),
+])
+def test_read_trace_rejects_mismatched_column_shapes(tmp_path, filename, column, shape):
+    write_trace(tmp_path, {}, [_chunk(0, 0, ["R", "R"], [0, 1]),
+                               LayerChunk(0, 1, hbm_bytes=4096)])
+    path = tmp_path / filename
+    with np.load(path) as archive:
+        columns = {name: archive[name] for name in archive.files}
+    columns[column] = np.resize(columns[column], shape)
+    np.savez(path, **columns)
+
+    reported = "layer" if column == "step" and shape == (0,) else column
+    with pytest.raises(ValueError, match=rf"{filename}.*{reported}.*shape"):
+        read_trace(tmp_path)
+
+
 def test_read_trace_rejects_noncontiguous_pages_for_the_same_layer(tmp_path):
     chunks = [
         _chunk(-1, 0, ["W"], [10], cls="prefill"),
