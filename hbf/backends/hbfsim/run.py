@@ -608,38 +608,39 @@ class _RefillWindow:
 
     def read_phase(self, batches) -> list[tuple[float, dict]]:
         """Issue one read phase; return ``(attributed ns, device deltas)`` for each sub-batch."""
-        sizes = np.array([len(b) for b in batches], dtype=np.int64)
-        ends = np.cumsum(sizes)
-        addrs = np.concatenate([b.addr for b in batches])
-        nbytes = np.concatenate([b.bytes for b in batches])
-        ops = np.full(len(addrs), "R")
+        remaining = sum(map(len, batches))
         start = self.finish
         latest = np.full(len(batches), start)
         deltas = [dict.fromkeys(_DELTA_KEYS, 0) for _ in batches]
         pending: list[float] = []
-        sent, count, ready = 0, len(addrs), start
-        while sent < count:
-            if sent:
-                for _ in range(min(self.refill, count - sent, len(pending))):
-                    ready = heapq.heappop(pending)
-                while pending and pending[0] <= ready:
-                    heapq.heappop(pending)
-            stop = sent + min(self.inflight - len(pending), count - sent)
-            pos = sent
-            while pos < stop:  # split at sub-batch boundaries
-                owner = int(np.searchsorted(ends, pos, side="right"))
-                end = min(stop, int(ends[owner]))
-                finish, delta = self._submit(ops[pos:end], addrs[pos:end], nbytes[pos:end], ready)
+        ready = start
+        credit = min(self.inflight, remaining)
+        for owner, batch in enumerate(batches):
+            pos = 0
+            while pos < len(batch):
+                if not credit:
+                    for _ in range(min(self.refill, remaining, len(pending))):
+                        ready = heapq.heappop(pending)
+                    while pending and pending[0] <= ready:
+                        heapq.heappop(pending)
+                    credit = min(self.inflight - len(pending), remaining)
+                # Carry free slots across sub-batches, preserving attribution
+                # without copying all addresses and byte counts of the phase.
+                n = min(credit, len(batch) - pos)
+                end = pos + n
+                finish, delta = self._submit(batch.op[pos:end], batch.addr[pos:end], batch.bytes[pos:end], ready)
                 latest[owner] = max(latest[owner], max(finish))
                 for key in _DELTA_KEYS:
                     deltas[owner][key] += delta[key]
                 for t in finish:
                     heapq.heappush(pending, t)
                 pos = end
-            while pending and pending[0] <= self.origin:  # completed by the (rounded) issue time
-                heapq.heappop(pending)
-            self.peak = max(self.peak, len(pending))
-            sent = stop
+                credit -= n
+                remaining -= n
+                if not credit:
+                    while pending and pending[0] <= self.origin:
+                        heapq.heappop(pending)
+                    self.peak = max(self.peak, len(pending))
         rows, front = [], start
         for k in range(len(batches)):
             advanced = max(front, float(latest[k]))
@@ -776,6 +777,7 @@ def simulate_batches(
         reset_seq = 0
         window = _RefillWindow(session, inflight_pages, refill_pages) if submit == "refill" else None
         phase: list = []
+        last_phase_key = None
 
         def flush_phase():
             for item, (ns, item_delta) in zip(phase, window.read_phase(phase)):
@@ -798,8 +800,10 @@ def simulate_batches(
 
             if window is not None:
                 if not write_pages:  # reads join the current phase
-                    if phase and _phase_key(phase[-1]) != _phase_key(batch):
+                    key = _phase_key(batch)
+                    if phase and last_phase_key != key:
                         flush_phase()
+                    last_phase_key = key
                     phase.append(batch)
                     continue
                 if phase:  # earlier reads go first, before any zone reset of this write
@@ -944,8 +948,7 @@ def simulate_trace(cfg, trace, directory: Path, *, streaming: bool = False, **kw
 
     With ``streaming=True``, chunks may be a one-shot iterable. The resident
     ranges must be known up front and the trace can only contain reads and
-    release records. Each chunk is converted and sent before requesting the
-    next chunk.
+    release records. Refill submission buffers one read phase at a time.
     """
     from .convert import convert_trace
 
