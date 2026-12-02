@@ -1,4 +1,6 @@
 """Address trace interface (hbf/frontend/addrtrace.py): serialization, validation, and backend consumption."""
+from collections import Counter
+
 import numpy as np
 import pytest
 
@@ -53,6 +55,50 @@ def test_addrtrace_roundtrip_and_both_backends(binary, tmp_path):
     batches = batches_from_trace(cfg, loaded.chunks)
     _, layers_m, _, stats = simulate(cfg, batches, tmp_path / "mqsim", binary)
     assert stats["unwritten_reads"] == 0 and any(r["step"] == 0 for r in layers_m)
+
+
+def test_read_trace_loads_npz_columns_once_and_preserves_layer_data(tmp_path, monkeypatch):
+    chunks = [
+        _chunk(-1, 0, ["W"], [10], cls="prefill"),
+        _chunk(-1, 0, ["W"], [11], cls="prefill"),
+        _chunk(-1, -1, ["W"], [20], cls="prefill"),
+        LayerChunk(0, 0, hbm_bytes=4096, attended_tokens=16, tensor_tokens={"kv": 16}),
+        _chunk(0, 1, ["R", "R"], [10, 20], sb=[0, 1]),
+    ]
+    write_trace(tmp_path, {"source": "test"}, chunks)
+    with np.load(tmp_path / "addr.npz") as archive:
+        archive_type = type(archive)
+    get_member = archive_type.__getitem__
+    accesses = Counter()
+
+    def count_access(self, key):
+        accesses[key] += 1
+        return get_member(self, key)
+
+    monkeypatch.setattr(archive_type, "__getitem__", count_access)
+    loaded = read_trace(tmp_path)
+
+    assert accesses["step"] == accesses["layer"] == 2  # one of each column per archive
+    assert len(accesses) == 16
+    assert all(count == 1 for key, count in accesses.items() if key not in ("step", "layer"))
+    assert loaded.meta == {"source": "test"}
+    assert [(c.step, c.layer, c.lpa.tolist()) for c in loaded.chunks] == [
+        (-1, -1, [20]), (-1, 0, [10, 11]), (0, 0, []), (0, 1, [10, 20]),
+    ]
+    assert loaded.chunks[1].op.tolist() == ["W", "W"]
+    assert loaded.chunks[1].cls.tolist() == ["prefill", "prefill"]
+    assert loaded.chunks[2].hbm_bytes == 4096
+    assert loaded.chunks[2].attended_tokens == 16
+    assert loaded.chunks[2].tensor_tokens == {"kv": 16}
+    assert loaded.chunks[3].subbatch.tolist() == [0, 1]
+
+
+def test_read_trace_keeps_compatibility_with_minimal_empty_archives(tmp_path):
+    (tmp_path / "addr.json").write_text("{}")
+    empty = np.empty(0, dtype=np.int64)
+    np.savez(tmp_path / "addr.npz", step=empty, layer=empty)
+    np.savez(tmp_path / "layers.npz", step=empty)
+    assert read_trace(tmp_path).chunks == []
 
 
 def test_addrtrace_validate_rejects_violations_and_allows_release_then_rewrite():

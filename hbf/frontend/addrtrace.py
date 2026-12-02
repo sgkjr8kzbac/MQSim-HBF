@@ -533,51 +533,52 @@ def read_trace(directory: Path) -> AddressTrace:
     """Read ``addr.json``, ``addr.npz`` and ``layers.npz`` from ``directory`` into an ``AddressTrace``."""
     directory = Path(directory)
     meta = json.loads((directory / "addr.json").read_text())
-    addr = np.load(directory / "addr.npz")
-    layers = np.load(directory / "layers.npz")
 
     # Group page records by (step, layer).
-    p_step = addr["step"]
-    p_layer = addr["layer"]
     by_sl = {}
-    if len(p_step):
-        keys = p_step * (int(p_layer.max()) + 2) + (p_layer + 1)
-        change = np.empty(len(keys), dtype=bool)
-        change[0] = True
-        change[1:] = keys[1:] != keys[:-1]
-        starts = np.flatnonzero(change)
-        ends = np.append(starts[1:], len(keys))
-        for s_i, e_i in zip(starts.tolist(), ends.tolist()):
-            sl = (int(p_step[s_i]), int(p_layer[s_i]))
-            by_sl[sl] = slice(s_i, e_i)
+    page_columns = {}
+    with np.load(directory / "addr.npz") as addr:
+        p_step, p_layer = addr["step"], addr["layer"]
+        if len(p_step):
+            change = np.empty(len(p_step), dtype=bool)
+            change[0] = True
+            change[1:] = (p_step[1:] != p_step[:-1]) | (p_layer[1:] != p_layer[:-1])
+            starts = np.flatnonzero(change)
+            ends = np.append(starts[1:], len(p_step))
+            for s_i, e_i in zip(starts.tolist(), ends.tolist()):
+                sl = (int(p_step[s_i]), int(p_layer[s_i]))
+                by_sl[sl] = slice(s_i, e_i)
+            # NPZ indexing loads the whole member. Reuse each column for every layer slice.
+            page_columns = {name: addr[name] for name in (
+                "subbatch", "request", "op", "lpa", "useful_bytes", "burst_bytes", "burst_runs", "cls",
+            )}
 
     # Index side-table rows by (step, layer).
     side = {}
-    for i in range(len(layers["step"])):
-        sl = (int(layers["step"][i]), int(layers["layer"][i]))
-        side[sl] = (
-            int(layers["hbm_bytes"][i]),
-            int(layers["attended_tokens"][i]),
-            int(layers["attended_elements"][i]),
-            int(layers["hbf_elements"][i]),
-            float(layers["dequant_ops"][i]),
-            json.loads(str(layers["tensor_tokens"][i])),
-        )
+    with np.load(directory / "layers.npz") as archive:
+        steps = archive["step"]
+        if len(steps):
+            layers = {name: archive[name] for name in (
+                "layer", "hbm_bytes", "attended_tokens", "attended_elements", "hbf_elements",
+                "dequant_ops", "tensor_tokens",
+            )}
+            for i, step in enumerate(steps):
+                sl = (int(step), int(layers["layer"][i]))
+                side[sl] = (
+                    int(layers["hbm_bytes"][i]),
+                    int(layers["attended_tokens"][i]),
+                    int(layers["attended_elements"][i]),
+                    int(layers["hbf_elements"][i]),
+                    float(layers["dequant_ops"][i]),
+                    json.loads(str(layers["tensor_tokens"][i])),
+                )
 
     all_keys = sorted(set(by_sl) | set(side))
     chunks = []
     for sl in all_keys:
         slc = by_sl.get(sl)
         sd = side.get(sl)
-        if slc is not None:
-            kw = dict(
-                subbatch=addr["subbatch"][slc], request=addr["request"][slc],
-                op=addr["op"][slc], lpa=addr["lpa"][slc],
-                useful_bytes=addr["useful_bytes"][slc], burst_bytes=addr["burst_bytes"][slc],
-                burst_runs=addr["burst_runs"][slc], cls=addr["cls"][slc],
-            )
-        else:
-            kw = {}
+        kw = {name: column[slc] for name, column in page_columns.items()} if slc is not None else {}
         if sd is not None:
             hbm_b, att_t, att_e, hbf_e, dq, tt = sd
         else:
