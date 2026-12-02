@@ -9,6 +9,7 @@ from ...frontend.weights import resolve_weight_split
 from ..clock import ReadPlacement
 from ..geometry import CAUSES, DAY, GIB, Device, sci, threshold_steps
 from ..interference import interference
+from .hbm import HbmObserver
 from .ops import _OpsMixin
 from .options import (ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, WEIGHT,
                       CapacityError, SimOptions)
@@ -182,6 +183,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.part_segs = part_segs
         if o.weights != "hbm":
             self._place_resident_weights(part_segs)
+        self.hbm_observer = HbmObserver(self) if o.observe_hbm else None
         kv_part_segs = part_segs - (self.weight_segs_count // self.parts if self.weight_segs_count else 0)
         self.low_wm = o.low_watermark or min(2 + math.ceil(max_req_p / self.P - 1e-9),
                                              max(1, kv_part_segs // 2))
@@ -498,6 +500,8 @@ class Simulator(_StorageMixin, _OpsMixin):
             ready = self._next_prefill_ready()
             if ready < t0 + n * T:
                 k = min(k, max(1, math.ceil((ready - t0) / T - 1e-9) - done))
+            if self.hbm_observer is not None:
+                self.hbm_observer.observe(self, on, k, T)
             self._advance(on, k, T)
             done += k
             self.t = t0 + done * T + prefill_q
@@ -894,6 +898,8 @@ class Simulator(_StorageMixin, _OpsMixin):
         if self.weight_split is not None:
             row.update(self._weight_summary(w0, page, span, days))
         row.update(self._hbm_fit(row["mean_batch"]))
+        if self.hbm_observer is not None:
+            row.update(self.hbm_observer.summary())
         return row
 
     def _weight_summary(self, w0, page, span, days):

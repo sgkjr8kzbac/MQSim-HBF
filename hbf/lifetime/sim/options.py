@@ -52,6 +52,8 @@ class SimOptions:
     warmup_h: float = cli_option(1.0, group="sim", type=float, help="warm-up hours excluded from rates")
     quantum_s: float = cli_option(1.0, group="sim", type=float, help="longest quantum in seconds")
     report_s: float = cli_option(60.0, group="sim", type=float, help="timeseries interval in simulated seconds")
+    observe_hbm: bool = cli_option(False, group="sim", action="store_true", omit_default=True,
+                                   help="report HBM capacity observations at scheduled decode steps")
     rd_slack: float = cli_option(0.01, group="sim", type=float,
                                 help="shortest quantum as a share of the fastest read-disturb threshold")
     wear: str = cli_option("dynamic", group="sim", choices=WEAR, help="free-segment wear allocation")

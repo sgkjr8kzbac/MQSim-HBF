@@ -168,6 +168,24 @@ def sim_report_lines(rows, config, calibrations=()):
                   "时间序列（运行与排队请求、TPOT、最近完成量子的时钟步时、各原因累计写入与擦除、空闲段、有效页、平均与最大 PEC、"
                   "最大读次数 / X）在 endurance_timeseries.csv，每段的 PEC、各原因擦除次数和有效页在 endurance_segments.csv。"
                   f"HBM 暂存峰值 {first['staging_peak_mib']:.1f} MiB。"]
+    observed = [row for row in rows if "hbm_capacity_gb" in row]
+    if observed:
+        lines += [
+            "", "## 解码期间的 HBM 容量观测", "",
+            "每个已调度的解码步使用该步的读缓冲和激活工作区，并在释放请求前记录驻留 KV 与待写缓冲。"
+            "容量使用十进制 GB。按每步观测值判断该步是否超限，再按预热结束后、仿真期限内的解码时间加权。"
+            "该统计用于观测，覆盖已准入请求的 KV，prefill 的临时工作区和空闲缓存的 HBM 驻留未纳入。"
+            "全 HBF 装法的激活和暂存由底片 SRAM 承担。", "",
+            "| 模型 | 格式 | 负载 | ppb | X | 容量 GB | 峰值 GB | 峰值批 | 超限秒数 | 超限比例 |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for row in observed:
+            share = row["hbm_over_capacity_decode_share"]
+            percent = "—" if share is None else f"{share:.2%}"
+            lines.append(f"| {row['model']} | {row['format']} | {row['workload']} | "
+                         f"{row['pages_per_block']} | {sci(row['x'])} | {_fmt(row['hbm_capacity_gb'], 3)} | "
+                         f"{_fmt(row['hbm_required_peak_gb'], 3)} | {_fmt(row['hbm_peak_batch'], 0)} | "
+                         f"{_fmt(row['hbm_over_capacity_s'], 3)} | {percent} |")
     lines += ["", "## 与解析模型的差别", "",
               "- 解析模型把生成的页当作从第一步起就在、每页按请求的全部解码步数计读次数；模拟按页的实际写入时间计，"
               "所以长输出（reasoning）的读扰刷新低于解析值。",

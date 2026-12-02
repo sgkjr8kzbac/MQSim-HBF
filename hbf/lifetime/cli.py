@@ -184,7 +184,9 @@ def configure(args):
     from ..models import load_model
     from ..registry import REGISTRY
     sys_ev = REGISTRY.get_evaluator("system")
-    explicit_sys = args.gpu is not None or (
+    if args.observe_hbm and args.analytic:
+        raise ValueError("--observe-hbm requires the event simulation")
+    explicit_sys = args.observe_hbm or args.gpu is not None or (
         sys_ev is not None and has_non_default(args, sys_ev.SystemOptions, skip=("shared_link_gb_s",))
     )
     sys_ev = REGISTRY.get_evaluator("system", required=explicit_sys)

@@ -130,6 +130,10 @@ class SystemOptions:
         """Prefetched data always lands in HBM first."""
         return self.mode == "prefetch" or self.kv_consume == "staged"
 
+    @property
+    def staging_layers(self):
+        return self.depth + 1 if self.mode == "prefetch" else int(self.staged)
+
 
 @dataclass(frozen=True)
 class PackagingSpec:
@@ -768,7 +772,7 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
         return row["burst_bytes"]
 
     max_layer_w_hbf = max(weight_split.layer_hbf_bytes, default=0.0) if has_hbf_weights else 0.0
-    staging_layers = options.depth + 1 if options.mode == "prefetch" else int(options.staged)
+    staging_layers = options.staging_layers
     staging_by_step = {
         step: staging_layers * (max(_layer_kv_burst(row, lyr) for lyr, row in enumerate(rows)) * scale
                                 + max_layer_w_hbf)

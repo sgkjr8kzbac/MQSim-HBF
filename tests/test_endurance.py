@@ -6,18 +6,19 @@ analysis-only pipelines (seconds); nothing runs MQSim.
 import csv
 import json
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from hbf.ext.system import Clock, load_gpu, prefill_tok_s
+from hbf.ext.system import Clock, SystemOptions, decode_activation_workspace_bytes, load_gpu, prefill_tok_s
 from hbf.lifetime.analytic import analytic
 from hbf.lifetime.cli import METRICS, build_parser, configure, main, summarize_run
 from hbf.lifetime.clock import ConstantClock, calibrate, calibration_batches
 from hbf.lifetime.geometry import GIB, Device, Geometry, erase_amp, geometry_for, sci, threshold_steps
 from hbf.lifetime.interference import interference
 from hbf.lifetime.sim import CAUSE, CapacityError, SimOptions, VllmTracker, simulate
-from hbf.models import load_model
+from hbf.models import ModelSpec, load_model
 from hbf.frontend.trace.requests import Stream, Workload, load_workload, parse_length, presets, scripted
 # Event simulation (design-B section 4, tests 10-15) and the seeded request stream.
 from hbf.frontend.kv.tensors import TensorSpec
@@ -162,6 +163,88 @@ def test_hbm_decode():
     hbm = analytic(geometry, clock, w, policy="hbm_decode", x_values=(1e6,), **no_m5())[0]
     assert hbm["decode_gb_s"] == 0
     assert hbm["staging_peak_mib"] > 8 * 4000 * 131072 / 2 ** 20  # generated KV stays in HBM
+
+
+@pytest.mark.parametrize(("stacks", "stack_policy", "multiplier"), [
+    (1, None, 1),
+    (2, None, 2),
+    (2, "per_request", 1),
+])
+def test_observed_hbm_peak_and_overflow_preserve_scheduled_decode(stacks, stack_policy, multiplier):
+    model = ModelSpec("hbm-observer", 1, 256, 4, 2, 64, 512, 1024)
+    geo = Geometry(model.layers, model.kv_heads, (
+        TensorSpec("K", 16, 64), TensorSpec("V", 16, 64, tier="hbm"),
+    ))
+    workload = scripted([
+        {"arrival": 0, "input": 32, "output": 2},
+        {"arrival": 0, "input": 32, "output": 4},
+    ], max_batch=2)
+    device = Device(banks=16, pages_per_block=32, capacity_gib=0.125)
+    clock = ConstantClock(100e6, layers=model.layers)
+    clock.options = SystemOptions(overlap="prefetch:1")
+    batch = 2 * multiplier
+    workspace = decode_activation_workspace_bytes(model, batch)
+    write_buffer = batch * geo.partial_pages() * device.page_bytes
+    read_buffer = 2 * batch * 32 * geo.hbf_token_bytes   # double buffer, one HBF layer
+    pinned = batch * 32 * model.kv_heads * 64 * 2        # V tensor in HBM
+    capacity = model.weights_bytes + workspace + write_buffer + read_buffer + pinned + batch * geo.hbf_token_bytes
+    gpu = replace(B200, hbm_capacity=capacity)
+    options = SimOptions(policy="hbm_decode", m5="off", align="none", stacks=stacks, stack_policy=stack_policy,
+                         hours=.35 / 3600, warmup_h=.15 / 3600, quantum_s=1.0)
+
+    baseline = simulate(geo, clock, workload, device, options, model=model, gpu=gpu)
+    observed = simulate(geo, clock, workload, device, replace(options, observe_hbm=True), model=model, gpu=gpu)
+    assert baseline.timeseries == observed.timeseries
+    assert set(baseline.result) < set(observed.result)
+    assert {key: observed.result[key] for key in baseline.result if key != "wall_s"} == {
+        key: value for key, value in baseline.result.items() if key != "wall_s"
+    }
+    row = observed.result
+    assert row["hbm_capacity_gb"] * 1e9 == pytest.approx(capacity)
+    assert row["hbm_required_peak_gb"] * 1e9 == pytest.approx(capacity + batch * geo.hbf_token_bytes)
+    assert row["hbm_peak_t_s"] == pytest.approx(.2)
+    assert row["hbm_peak_batch"] == batch
+    assert row["hbm_peak_kv_gb"] * 1e9 == pytest.approx(pinned + 2 * batch * geo.hbf_token_bytes)
+    assert row["hbm_peak_read_staging_gb"] * 1e9 == pytest.approx(read_buffer)
+    assert row["hbm_peak_write_staging_gb"] * 1e9 == pytest.approx(write_buffer)
+    assert row["hbm_peak_fits"] is False
+    assert row["hbm_observed_decode_s"] == pytest.approx(.2)
+    assert row["hbm_over_capacity_s"] == pytest.approx(.05)
+    assert row["hbm_over_capacity_decode_share"] == pytest.approx(.25)
+
+
+def test_hbm_observation_cli_writes_optional_summary(tmp_path):
+    output = tmp_path / "observed"
+    main(["--model", "llama-3.1-8b", "--gpu", "b200", "--workload", "chat", "--observe-hbm",
+          "--hours", ".00005", "--warmup-h", "0", "--concurrency", "1",
+          "--no-calibrate", "--output", str(output)])
+    with (output / "endurance_summary.csv").open(newline="") as stream:
+        row = next(csv.DictReader(stream))
+    assert float(row["hbm_required_peak_gb"]) > 0
+    assert float(row["hbm_over_capacity_s"]) == 0
+    assert "解码期间的 HBM 容量观测" in (output / "report.md").read_text()
+
+
+def test_hbm_observer_counts_prefetch_and_decode_pages_before_release():
+    model = ModelSpec("hbm-observer", 1, 256, 4, 2, 64, 512, 1024)
+    geo = Geometry(model.layers, model.kv_heads, (
+        TensorSpec("K", 16, 64), TensorSpec("V", 16, 64, tier="hbm"),
+    ))
+    workload = scripted([{"arrival": 0, "input": 31, "output": 2}])
+    clock = ConstantClock(100e6, layers=model.layers)
+    clock.options = SystemOptions(overlap="prefetch:1")
+    device = Device(banks=16, pages_per_block=32, capacity_gib=0.125)
+    sim = simulate(geo, clock, workload, device, SimOptions(
+        observe_hbm=True, m5="off", align="none", hours=.21 / 3600, warmup_h=0, quantum_s=1,
+    ), model=model, gpu=B200)
+    row = sim.result
+    assert row["completed"] == 1
+    assert row["hbm_peak_t_s"] == pytest.approx(.2)
+    assert row["hbm_peak_read_staging_gb"] * 1e9 == pytest.approx(2 * 32 * geo.hbf_token_bytes)
+    assert row["hbm_peak_write_staging_gb"] * 1e9 == pytest.approx(
+        (geo.partial_pages() + model.kv_heads) * device.page_bytes
+    )
+    assert row["hbm_peak_kv_gb"] * 1e9 == pytest.approx(33 * model.kv_heads * 64 * 2)
 
 
 def test_retention_and_sessions():
