@@ -829,6 +829,16 @@ def test_vllm_tracker_live_erase_and_legalize_edge_cases():
     assert t3.counts["legalize_pages"] == 2  # only bank 0 (fill=2), not legally erased bank 2
 
 
+def test_vllm_legalize_charges_maximum_fill_once_per_offending_block():
+    tracker = VllmTracker(ids=16, pages_per_id=1, pages_per_block=8, banks=2)
+    # Bank 0 sees positions 2, 1, 5, 3, so its two overlaps charge a maximum of six pages.
+    # Bank 1 sees positions 1, 0, so the live erase charges two more pages.
+    tracker.write([4, 2, 10, 6, 3, 1])
+    assert tracker.counts["overlap"] == 2
+    assert tracker.counts["live_erase"] == 1
+    assert tracker.counts["legalize_pages"] == 8
+
+
 def test_vllm_pool_outstanding_ids_and_kivi_prefix_residual():
     """Admission reserves outstanding decode IDs of running requests; KIVI residual is subtracted once."""
     # 2 segments of 8 pages = 16 IDs (1 tok/page, bt=1). Req 0 needs 2 prefill + 6 decode = 8 IDs;

@@ -99,9 +99,10 @@ class VllmTracker:
         bad_mask = overlap | live_erase
         if bad_mask.any():  # legalising = replaying the offending blocks up to their fill at violation time
             bad_k = k[bad_mask]
-            eff_fill = np.zeros(len(self.fill), dtype=np.int64)
-            np.maximum.at(eff_fill, bad_k, np.maximum(self.fill[bad_k], prev_high[bad_mask] + 1))
-            self.counts["legalize_pages"] += int(eff_fill[np.unique(bad_k)].sum()) * self._scale
+            bad_blocks, inverse = np.unique(bad_k, return_inverse=True)
+            eff_fill = np.zeros(len(bad_blocks), dtype=np.int64)
+            np.maximum.at(eff_fill, inverse, np.maximum(self.fill[bad_k], prev_high[bad_mask] + 1))
+            self.counts["legalize_pages"] += int(eff_fill.sum()) * self._scale
         self.counts["erases"] += int(erase.sum()) * self._scale
         self.counts["writes"] += len(ids)
         ends = np.flatnonzero(np.r_[first[1:], True])
