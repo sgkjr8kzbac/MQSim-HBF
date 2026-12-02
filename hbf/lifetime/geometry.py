@@ -15,6 +15,14 @@ F1 = {"layer_ns": 4000.0, "round_ns": 4406.0}  # design-B F1 fit: ocp, HBF comma
 HBF_FLAGS = ["--topology", "ocp", "--read-plane-ns", "0", "--coalesce-ns", "1", "--cache-read"]
 
 
+def validate_lifetime_policy(geometry, policy):
+    """Reject combinations whose read timing and page lifetimes are incompatible."""
+    if policy == "hbm_decode" and getattr(geometry, "has_hbf_sliding_window", False):
+        raise ValueError("hbm_decode does not support sliding windows on HBF: "
+                         "its clock reads the original prompt while the window retires HBF pages. "
+                         "Use a sliding window on HBM or select another allocation policy.")
+
+
 def row_burst_bytes(tokens, tpp, token_bytes):
     """Host burst bytes for a row packed across complete pages and a final partial page."""
     full, rem = np.divmod(tokens, tpp)
@@ -50,6 +58,7 @@ class Geometry:
         self.tensors = tuple(tensors)
         self.hbf = tuple(spec for spec in self.tensors if spec.tier == "hbf")
         self.hbm = tuple(spec for spec in self.tensors if spec.tier == "hbm")
+        self.has_hbf_sliding_window = any(self._slides(spec.window) for spec in self.hbf)
         if not self.hbf:
             raise ValueError("At least one tensor must be stored on HBF")
         self.tpp = tuple(page_bytes // spec.token_bytes for spec in self.hbf)
@@ -65,6 +74,10 @@ class Geometry:
     @property
     def hbf_token_bytes(self):
         return self.layers * self.heads * sum(spec.token_bytes for spec in self.hbf)
+
+    @staticmethod
+    def _slides(window):
+        return window is not None and window[0] is not None and window[0] < 0
 
     @staticmethod
     def window(spec, ctx):
@@ -117,7 +130,7 @@ class Geometry:
         c1 = np.asarray(c1, dtype=np.int64)
         total = np.zeros(np.broadcast_shapes(c0.shape, c1.shape), dtype=np.int64)
         for spec, tpp in zip(self.hbf, self.tpp):
-            if spec.window is not None and spec.window[0] is not None and spec.window[0] < 0:
+            if self._slides(spec.window):
                 _, hi0 = self._raw_bounds(spec, c0)
                 lo1, hi1 = self._raw_bounds(spec, c1)
                 admit = (hi1 - lo1) // tpp
@@ -133,7 +146,7 @@ class Geometry:
         c1 = np.asarray(c1, dtype=np.int64)
         total = np.zeros(np.broadcast_shapes(c0.shape, c1.shape), dtype=np.int64)
         for spec, tpp in zip(self.hbf, self.tpp):
-            if spec.window is not None and spec.window[0] is not None and spec.window[0] < 0:
+            if self._slides(spec.window):
                 lo0, _ = self._raw_bounds(spec, c0)
                 lo1, _ = self._raw_bounds(spec, c1)
                 died = np.maximum(0, lo1 // tpp - lo0 // tpp)

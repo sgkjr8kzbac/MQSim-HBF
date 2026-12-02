@@ -7,7 +7,7 @@ import numpy as np
 from ...frontend.trace.requests import Stream
 from ...frontend.weights import resolve_weight_split
 from ..clock import ReadPlacement
-from ..geometry import CAUSES, DAY, GIB, Device, sci, threshold_steps
+from ..geometry import CAUSES, DAY, GIB, Device, sci, threshold_steps, validate_lifetime_policy
 from ..interference import interference
 from .hbm import HbmObserver
 from .ops import _OpsMixin
@@ -42,6 +42,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.geo, self.clock, self.workload = geometry, clock, workload
         self.dev = d = device or Device()
         self.opt = o = options or SimOptions()
+        validate_lifetime_policy(geometry, o.policy)
         self.model = model if model is not None else getattr(clock, "model", None)
         self.gpu = gpu if gpu is not None else getattr(clock, "gpu", None)
         if o.policy == "vllm_pool" and d.partition != "none":

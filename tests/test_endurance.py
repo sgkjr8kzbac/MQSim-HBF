@@ -165,6 +165,54 @@ def test_hbm_decode():
     assert hbm["staging_peak_mib"] > 8 * 4000 * 131072 / 2 ** 20  # generated KV stays in HBM
 
 
+@pytest.mark.parametrize("grouped", [False, True])
+def test_hbm_decode_lifetime_rejects_hbf_sliding_windows(grouped):
+    if grouped:
+        geo, _ = geometry_for(load_model("gemma-3-27b"), "bf16", kv_spec="hybrid:local_tier=hbf")
+    else:
+        geo = Geometry(1, 1, (TensorSpec("kv", 8, 4096, window=(-4, None)),))
+    workload = Workload(input="fixed:8", output="fixed:10", concurrency=1)
+    clock = ConstantClock(1e6)
+    message = "hbm_decode does not support sliding windows on HBF"
+
+    with pytest.raises(ValueError, match=message):
+        analytic(geo, clock, workload, policy="hbm_decode")
+    with pytest.raises(ValueError, match=message):
+        simulate(geo, clock, workload, options=SimOptions(policy="hbm_decode"))
+
+
+@pytest.mark.parametrize("mode", [("--analytic",), ("--hours", "0.01", "--warmup-h", "0")])
+def test_hbm_decode_lifetime_cli_rejects_hbf_sliding_before_calibration(tmp_path, capsys, mode):
+    output = tmp_path / "invalid"
+    flags = ["--alloc", "hbm_decode", "--model", "gemma-3-27b", "--kv-spec", "hybrid:local_tier=hbf"]
+    with pytest.raises(SystemExit) as error:
+        main([*mode, *flags, "--output", str(output)])
+    assert error.value.code == 2
+    assert "hbm_decode does not support sliding windows on HBF" in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_hbm_decode_accepts_hbm_sliding_and_fixed_start_hbf_window():
+    geo = Geometry(1, 1, (
+        TensorSpec("history", 8, 4096, window=(0, -4)),
+        TensorSpec("recent", 8, 4096, window=(-4, None), tier="hbm"),
+    ))
+    workload = Workload(input="fixed:8", output="fixed:10", concurrency=1)
+    clock = ConstantClock(1e6)
+
+    row = analytic(geo, clock, workload, policy="hbm_decode", align="none", m5="off")[0]
+    trace = scripted([{"arrival": 0.0, "input": 8, "output": 10}])
+    options = sim_opts(policy="hbm_decode", hours=0.02 / 3600, align="none")
+    sim = simulate(geo, clock, trace, tiny(4), options)
+    assert row["pages_per_request"] == sim.result["pages_per_request"] == 4
+    assert row["decode_gb_s"] == sim.result["decode_gb_s"] == 0
+
+    args = build_parser().parse_args([
+        "--analytic", "--alloc", "hbm_decode", "--model", "gemma-3-27b", "--kv-spec", "hybrid:local_tier=hbm",
+    ])
+    assert configure(args)["policy"] == "hbm_decode"
+
+
 @pytest.mark.parametrize(("stacks", "stack_policy", "multiplier"), [
     (1, None, 1),
     (2, None, 2),

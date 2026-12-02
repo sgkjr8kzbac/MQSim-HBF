@@ -826,6 +826,7 @@ class KVGeometry:
         self._entries = tuple(entries)
         self._hbf_entries = tuple(e for e in entries if e.tier == "hbf")
         self._hbm_entries = tuple(e for e in entries if e.tier == "hbm")
+        self.has_hbf_sliding_window = any(e.sliding for e in self._hbf_entries)
         if not self._hbf_entries:
             raise ValueError("At least one tensor must be stored on HBF")
         self.tensors = tuple(e.spec for e in entries)

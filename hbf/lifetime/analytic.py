@@ -4,7 +4,7 @@ import math
 import numpy as np
 
 from .geometry import (CAUSES, DAY, POLICIES, Device, erase_amp,
-                       sci, threshold_steps)
+                       sci, threshold_steps, validate_lifetime_policy)
 from .interference import MODES as M5_MODES, interference
 
 def _pages(geometry, tokens):
@@ -87,6 +87,7 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
     device = device or Device()
     if policy not in POLICIES:
         raise ValueError(f"policy must be one of {', '.join(POLICIES)}")
+    validate_lifetime_policy(geometry, policy)
     if m5 not in M5_MODES + ("off",):
         raise ValueError(f"m5 must be one of {', '.join(M5_MODES + ('off',))}")
     page, ppb = device.page_bytes, device.pages_per_block

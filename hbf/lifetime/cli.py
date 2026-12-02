@@ -18,7 +18,7 @@ from ..frontend.weights import WeightOptions, validate_weight_options
 from ..util import write_table
 from .analytic import analytic
 from .clock import calibrate
-from .geometry import CAUSES, PARTITIONS, Device, geometry_for
+from .geometry import CAUSES, PARTITIONS, Device, geometry_for, validate_lifetime_policy
 from .report import report_lines, sim_report_lines
 from .sim import CapacityError, SimOptions, simulate
 
@@ -232,6 +232,7 @@ def configure(args):
     for model in models:
         for fmt in formats:
             geo, _ = geometry_for(model, fmt, kv_spec=args.kv_spec, context=val_ctx)
+            validate_lifetime_policy(geo, args.alloc)
             if not args.analytic and args.alloc == "vllm_pool":
                 if hasattr(geo, "is_uniform") and not geo.is_uniform:
                     raise ValueError(f"--alloc vllm_pool requires uniform layers (not {model.name} with --kv-spec)")
