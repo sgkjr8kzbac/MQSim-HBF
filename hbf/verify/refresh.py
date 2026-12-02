@@ -50,16 +50,18 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
             st = blocks.setdefault((u, b), {"live": set(), "reads": 0, "born_ns": 0})
             st["live"].add(p)
 
-    # Also scan max block used across the entire trace so spare blocks never collide with future writes.
+    # Relocation needs a lookahead over the source addresses. Retain this pass for iterator inputs.
+    chunks = list(trace.chunks) if relocate else trace.chunks
     max_block_per_unit = {}
-    for chunk in trace.chunks:
-        for lpa in chunk.lpa.tolist():
-            u, b, _ = block_page(cfg, lpa)
+    if relocate:
+        for chunk in chunks:
+            for lpa in chunk.lpa.tolist():
+                u, b, _ = block_page(cfg, lpa)
+                if b > max_block_per_unit.get(u, -1):
+                    max_block_per_unit[u] = b
+        for (u, b) in blocks:
             if b > max_block_per_unit.get(u, -1):
                 max_block_per_unit[u] = b
-    for (u, b) in blocks:
-        if b > max_block_per_unit.get(u, -1):
-            max_block_per_unit[u] = b
 
     next_spare = {}
 
@@ -84,7 +86,7 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
                "refresh_reads": 0, "relocate_writes": 0, "releases": 0}
     limit = cfg.batch_pages
 
-    for chunk in trace.chunks:
+    for chunk in chunks:
         now_ns = max(0, (chunk.step + 1) * step_ns) if step_ns is not None and chunk.step >= 0 else 0
         # Apply any active LPA remappings to incoming reads/releases.
         lpas = chunk.lpa.copy()

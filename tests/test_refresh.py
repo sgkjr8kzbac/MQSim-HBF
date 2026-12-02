@@ -1,0 +1,43 @@
+"""Controls for standalone address-trace refresh insertion and block verification."""
+from dataclasses import fields, replace
+
+import numpy as np
+import pytest
+
+from hbf.device.config import load
+from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk, validate
+from hbf.verify.refresh import insert_refreshes
+
+
+def _config(**overrides):
+    return load("1x1", **({"dies": 1, "planes": 1, "blocks_per_plane": 16, "pages_per_block": 4,
+                          "aggregate_gb_s": 64, "plane_rule": "independent"} | overrides))
+
+
+def _chunk(cfg, step, ops, lpas):
+    return page_chunk(cfg, step, -1 if step < 0 else 0, np.array(lpas, dtype=np.int64),
+                      np.array(list(ops), dtype="U1"), "kv")
+
+
+@pytest.mark.parametrize("relocate", [False, True])
+@pytest.mark.parametrize("threshold", [None, 1])
+def test_refresh_accepts_single_pass_chunks(relocate, threshold):
+    cfg = _config()
+    chunks = [_chunk(cfg, -1, "WW", [0, 1]), _chunk(cfg, 0, "R", [0]),
+              LayerChunk(1, 0, hbm_bytes=4096, attended_tokens=4, tensor_tokens={"k": 4})]
+    meta = make_meta(cfg)
+    opts = {"rd_threshold": threshold, "relocate": relocate}
+    expected, expected_summary = insert_refreshes(cfg, AddressTrace(meta, chunks), **opts)
+    actual, summary = insert_refreshes(cfg, AddressTrace(meta, iter(chunks)), **opts)
+
+    assert summary == expected_summary and summary["refresh_events"] == int(threshold is not None)
+    assert actual.meta == expected.meta
+    for x, y in zip(actual.chunks, expected.chunks, strict=True):
+        for field in fields(LayerChunk):
+            left, right = getattr(x, field.name), getattr(y, field.name)
+            if isinstance(left, np.ndarray):
+                np.testing.assert_array_equal(left, right)
+            else:
+                assert left == right
+    assert actual.chunks[-1].hbm_bytes == 4096
+    assert actual.chunks[-1].tensor_tokens == {"k": 4}
