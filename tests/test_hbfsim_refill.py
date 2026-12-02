@@ -8,6 +8,7 @@ import pytest
 
 from hbf.backends.hbfsim.build import PIN
 from hbf.backends.hbfsim.convert import hbfsim_geometry
+from hbf.backends.hbfsim.parse import parse_block_counts
 from hbf.backends.hbfsim.run import resolve_submit, simulate_trace
 from hbf.cli import build_run_parser, configure, resolve_backend
 from hbf.device.config import ROOT, load
@@ -91,6 +92,21 @@ def test_summarize_check_reference_follows_submit(tmp_path):
 # ---------------------------------------------------------------------------
 # HBFSim binary
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("submit", "streaming"), [("fence", False), ("refill", True)])
+def test_single_plane_ocp_replays_distinct_and_last_stack_pages(binary, tmp_path, submit, streaming):
+    cfg = _small(planes=1, chips=2, dies=1, stacks=4, stack_interleave="page")
+    chunk = page_chunk(cfg, 0, 0, np.array([4, 192, 255], dtype=np.int64), "R", "kv")
+    _, _, _, stats = _run(cfg, binary, tmp_path, [chunk], (0, cfg.total_units),
+                          submit=submit, streaming=streaming)
+    counts = parse_block_counts(tmp_path / "block_counts.csv")
+    assert counts == {
+        (0, 0, 3, 0, 0): (1, 0, 0),
+        (0, 1, 0, 0, 0): (1, 0, 0),
+        (3, 15, 3, 0, 0): (1, 0, 0),
+    }
+    assert stats["total_read_pages"] == stats["total_media_page_reads"] == stats["block_counts_blocks"] == 3
 
 
 def test_refill_keeps_reads_flowing_across_subbatches(binary, tmp_path):

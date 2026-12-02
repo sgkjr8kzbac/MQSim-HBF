@@ -330,9 +330,15 @@ def physical_coords_array(cfg, lpas, *, geom: HbfSimGeometry | None = None):
         cph = cfg.core_channels_per_host
         host_ch = placed.host
         core_ch = placed.channel
-        chip = placed.die % cfg.chips
+        if cfg.planes == 1:
+            # The shared placement flattens chips into planes for this geometry.
+            # OCP HBFSim keeps the chip in the die coordinate and plane is always zero.
+            chip = (placed.unit // cfg.channels) % cfg.chips
+            plane = np.zeros_like(core_ch)
+        else:
+            chip = placed.die % cfg.chips
+            plane = placed.plane
         die = (core_ch % cph) + cph * chip
-        plane = placed.plane
     else:
         if cfg.dies == 1 and cfg.planes == 1:
             host_ch = placed.die

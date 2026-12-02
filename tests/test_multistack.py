@@ -6,6 +6,7 @@ import pytest
 
 from hbf.backends.hbfsim.convert import (
     decode_physical_address,
+    encode_physical_address,
     hbfsim_geometry,
     physical_coords,
     physical_coords_array,
@@ -166,6 +167,24 @@ def test_hbfsim_multistack_coords_match_device_address():
     lpas_blk = np.array([0, 1, 2, 3, b1_base, b1_base + 1, b1_base + 2, b1_base + 3], dtype=np.int64)
     placed = place(cfg, lpas_blk)
     assert len(set(block_ids(cfg, placed).tolist())) == 8
+
+
+@pytest.mark.parametrize("interleave", ["page", "row", "request"])
+@pytest.mark.parametrize(("chips", "stacks"), [(1, 4), (2, 1), (2, 4)])
+def test_hbfsim_ocp_single_plane_keeps_chips_in_the_die_coordinate(interleave, chips, stacks):
+    cfg = load(
+        "ocp", channels=16 * chips, chips=chips, dies=1, planes=1, blocks_per_plane=2, pages_per_block=8,
+        stacks=stacks, stack_interleave=interleave,
+    )
+    geom = hbfsim_geometry(cfg)
+    lpas = np.arange(cfg.total_capacity_pages, dtype=np.int64)
+    *coordinates, addresses = physical_coords_array(cfg, lpas, geom=geom)
+    scalar = [physical_coords(cfg, int(lpa), geom=geom) for lpa in lpas]
+
+    np.testing.assert_array_equal(np.column_stack(coordinates), scalar)
+    np.testing.assert_array_equal(addresses, [encode_physical_address(geom, *point) for point in scalar])
+    assert len(np.unique(addresses)) == len(lpas)
+    assert addresses.min() >= 0 and addresses.max() < geom.capacity_bytes
 
 
 def test_frontend_placement_striped_vs_per_request():
