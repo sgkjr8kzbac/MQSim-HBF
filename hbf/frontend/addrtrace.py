@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 from pathlib import Path
+from zipfile import ZipFile
 
 import numpy as np
 
@@ -491,6 +492,12 @@ def _iter_read_chunks(cfg, layout, accesses, expected_steps):
             current = next(pages, None)
 
 
+def _write_trace_column(archive, name, values):
+    # Match np.savez's uncompressed .npy members, including support for large columns.
+    with archive.open(name + ".npy", "w", force_zip64=True) as member:
+        np.lib.format.write_array(member, values)
+
+
 def write_trace(directory: Path, meta: dict, chunks):
     """Write ``addr.json``, ``addr.npz`` and ``layers.npz`` into ``directory``."""
     directory = Path(directory)
@@ -498,26 +505,18 @@ def write_trace(directory: Path, meta: dict, chunks):
     dump(directory / "addr.json", meta)
 
     page_chunks = [c for c in chunks if len(c)]
-    if page_chunks:
-        step = np.concatenate([np.full(len(c), c.step, dtype=np.int64) for c in page_chunks])
-        layer = np.concatenate([np.full(len(c), c.layer, dtype=np.int64) for c in page_chunks])
-        subbatch = np.concatenate([c.subbatch for c in page_chunks])
-        request = np.concatenate([c.request for c in page_chunks])
-        op = np.concatenate([c.op for c in page_chunks])
-        lpa = np.concatenate([c.lpa for c in page_chunks])
-        useful = np.concatenate([c.useful_bytes for c in page_chunks])
-        burst = np.concatenate([c.burst_bytes for c in page_chunks])
-        runs = np.concatenate([c.burst_runs for c in page_chunks])
-        cls = np.concatenate([c.cls for c in page_chunks])
-    else:
-        step = layer = subbatch = request = lpa = useful = burst = runs = EMPTY_I64
-        op = EMPTY_OP
-        cls = EMPTY_CLS
-    np.savez(
-        directory / "addr.npz",
-        step=step, layer=layer, subbatch=subbatch, request=request, op=op, lpa=lpa,
-        useful_bytes=useful, burst_bytes=burst, burst_runs=runs, cls=cls,
-    )
+    counts = [len(c) for c in page_chunks]
+    empty_columns = {"op": EMPTY_OP, "cls": EMPTY_CLS}
+    with ZipFile(directory / "addr.npz", "w") as archive:
+        for name in ("step", "layer"):
+            keys = np.array([getattr(c, name) for c in page_chunks], dtype=np.int64)
+            _write_trace_column(archive, name, np.repeat(keys, counts))
+        # Build and emit one column at a time so the concatenated arrays never coexist.
+        for name in _PAGE_COLUMNS:
+            values = (np.concatenate([getattr(c, name) for c in page_chunks])
+                      if page_chunks else empty_columns.get(name, EMPTY_I64))
+            _write_trace_column(archive, name, values)
+            del values
 
     layer_chunks = [c for c in chunks if c.step >= 0]
     np.savez(

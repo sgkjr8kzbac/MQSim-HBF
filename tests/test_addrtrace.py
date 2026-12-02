@@ -57,6 +57,25 @@ def test_addrtrace_roundtrip_and_both_backends(binary, tmp_path):
     assert stats["unwritten_reads"] == 0 and any(r["step"] == 0 for r in layers_m)
 
 
+def test_write_trace_preserves_npz_column_order_and_dtypes(tmp_path):
+    first = _chunk(-1, 0, ["W", "W"], [2, 4], cls="prefill")
+    first.lpa = np.arange(2, 6, dtype=">i4")[::2]
+    first.cls = first.cls.astype("U7")
+    second = _chunk(0, 1, ["R"], [4])
+
+    write_trace(tmp_path, {}, iter((first, LayerChunk(0, 0, hbm_bytes=4096), second)))
+
+    with np.load(tmp_path / "addr.npz") as archive:
+        assert archive.files == ["step", "layer", "subbatch", "request", "op", "lpa",
+                                 "useful_bytes", "burst_bytes", "burst_runs", "cls"]
+        assert archive["step"].tolist() == [-1, -1, 0]
+        assert archive["layer"].tolist() == [0, 0, 1]
+        assert archive["lpa"].dtype == np.dtype("int64")
+        assert archive["lpa"].tolist() == [2, 4, 4]
+        assert archive["cls"].dtype == np.dtype("U8")
+        assert archive["cls"].tolist() == ["prefill", "prefill", "kv"]
+
+
 def test_read_trace_loads_npz_columns_once_and_preserves_layer_data(tmp_path, monkeypatch):
     chunks = [
         _chunk(-1, 0, ["W"], [10], cls="prefill"),
