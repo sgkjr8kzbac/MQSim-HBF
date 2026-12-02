@@ -297,6 +297,23 @@ def prefill_step_pages(prefill_events, duration_s, step_s, *, steps=None):
             continue
         lo_i = math.floor(start / step_s)
         hi_i = min(n_steps - 1, math.floor(math.nextafter(end / step_s, -math.inf)))
+        # Array arithmetic can promote narrower scalar dtypes differently. Keep those on the
+        # scalar path, and vectorize only when there are enough double-precision steps to benefit.
+        if (hi_i - lo_i >= 95
+                and all(type(value) in (float, np.float64) for value in (start_s, end_s, duration_s, step_s))
+                and type(pages) in (int, float, np.int64, np.float64)):
+            span = end_s - start_s
+            page_count = float(pages)
+            for first in range(lo_i, hi_i + 1, 4096):
+                stop = min(first + 4096, hi_i + 1)
+                indices = np.arange(first, stop, dtype=np.float64)
+                a = np.maximum(start, indices * step_s)
+                b = np.minimum(end, (indices + 1) * step_s)
+                overlap = b - a
+                active = overlap > 0
+                slots = prefill_per_step[first:stop]
+                slots[active] += page_count * (overlap[active] / span)
+            continue
         for i in range(lo_i, hi_i + 1):
             a = max(start, i * step_s)
             b = min(end, (i + 1) * step_s)

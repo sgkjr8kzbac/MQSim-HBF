@@ -3,9 +3,12 @@ import csv
 import json
 import math
 
+import numpy as np
 import pytest
 
-from hbf.lifetime.interference import hbf_gaps, interference, main, pack, residual_max, retime, unit_ops
+from hbf.lifetime.interference import (
+    hbf_gaps, interference, main, pack, prefill_step_pages, residual_max, retime, unit_ops,
+)
 from hbf.ext.system import timeline
 
 T_PROG, T_BERS = 100_000, 1_000_000
@@ -197,6 +200,47 @@ def test_arrival_process_clips_at_observation_boundaries():
     assert result["prefill_programs_total"] == pytest.approx(2 * ROW)
     assert result["mean_programs_per_step"] == pytest.approx(2 * ROW)
     assert result["extra_step_ns"] == result["average_extra_step_ns"] == 2 * T_PROG
+
+
+@pytest.mark.parametrize(("time_type", "page_type"), [
+    (float, int),
+    (np.float64, np.float64),
+    (float, np.float32),
+    (np.float32, float),
+])
+def test_prefill_step_pages_matches_scalar_at_boundaries(time_type, page_type):
+    duration, step = time_type(6), time_type(0.0011)
+    events = [
+        (time_type(-0.3), time_type(5.1), page_type(20127)),
+        (time_type(0.08), time_type(0.09), page_type(71)),
+        (time_type(0.017), time_type(6.3), page_type(7813)),
+        (time_type(2.4), time_type(2.4), page_type(128)),
+        (duration, duration, page_type(321)),
+    ]
+    # An explicit calendar cuts off the last part of the observation window and
+    # the longest intervals cross the vectorized chunk boundary.
+    steps = 4993
+    expected = np.zeros(steps)
+    for lo, hi, pages in events:
+        if lo == hi:
+            if 0 <= lo < duration:
+                expected[min(steps - 1, math.floor(lo / step))] += pages
+            continue
+        start = max(0.0, lo)
+        end = min(duration, hi)
+        last = min(steps - 1, math.floor(math.nextafter(end / step, -math.inf)))
+        for idx in range(math.floor(start / step), last + 1):
+            a = max(start, idx * step)
+            b = min(end, (idx + 1) * step)
+            if b > a:
+                expected[idx] += pages * ((b - a) / (hi - lo))
+    assert prefill_step_pages(iter(events), duration, step, steps=steps).tobytes() == expected.tobytes()
+
+
+def test_prefill_step_pages_accepts_large_integer_page_counts():
+    pages = 2**82 + 127
+    actual = prefill_step_pages([(0.0, 16.0, pages)], 16.0, 0.125)
+    assert actual.tolist() == [pages * (0.125 / 16.0)] * 128
 
 
 def test_arrival_duty_matches_two_state_interference():
