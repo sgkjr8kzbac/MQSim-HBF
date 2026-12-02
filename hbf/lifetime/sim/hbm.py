@@ -48,6 +48,13 @@ class HbmObserver:
         workspace = batch * self.workspace_per_request if self.hbm_workspace else 0.0
         held_tokens = sim.sl_gen[admitted].sum() if sim.hbm_out else 0
 
+        # With generated KV kept in HBM, each of these steps reads the same HBF prompt.
+        fixed_read_buffer = 0.0
+        if sim.hbm_out and self.hbm_workspace and self.staging_layers:
+            max_burst = geo.per_request_burst_bytes(decoder_ctx).sum(axis=1).max()
+            layer_max = max_burst * self.stack_scale * self.read_burst_scale
+            fixed_read_buffer = self.staging_layers * (layer_max + self.staged_weight_bytes)
+
         # Bounded vector batches preserve the simulator's existing quantum size.
         tile = max(1, 16384 // len(decoding))
         for first in range(1, steps + 1, tile):
@@ -62,7 +69,6 @@ class HbmObserver:
                 generated_per_step = len(decoding) * geo.hbf_token_bytes
                 resident_start = pinned + held_tokens * geo.hbf_token_bytes + (offsets - 1) * generated_per_step
                 resident_end = resident_start + generated_per_step
-                read_ctx = np.broadcast_to(decoder_ctx, (len(offsets), len(decoding)))
             else:
                 contexts = decoder_ctx + offsets[:, None]
                 read_ctx = contexts - 1
@@ -79,9 +85,12 @@ class HbmObserver:
                     write_start = (write_pages + geo.written_pages(decoder_ctx, read_ctx).sum(axis=1)) * page_bytes
                     write_end = (write_pages + geo.written_pages(decoder_ctx, contexts).sum(axis=1)) * page_bytes
                 if self.staging_layers:
-                    bursts = geo.per_request_burst_bytes(read_ctx.ravel()).reshape(-1, *read_ctx.shape)
-                    layer_max = bursts.sum(axis=2).max(axis=0) * self.stack_scale * self.read_burst_scale
-                    read_buffer = self.staging_layers * (layer_max + self.staged_weight_bytes)
+                    if sim.hbm_out:
+                        read_buffer.fill(fixed_read_buffer)
+                    else:
+                        bursts = geo.per_request_burst_bytes(read_ctx.ravel()).reshape(-1, *read_ctx.shape)
+                        layer_max = bursts.sum(axis=2).max(axis=0) * self.stack_scale * self.read_burst_scale
+                        read_buffer = self.staging_layers * (layer_max + self.staged_weight_bytes)
 
             required_start = self.weights + resident_start + workspace + write_start + read_buffer
             required_end = self.weights + resident_end + workspace + write_end + read_buffer

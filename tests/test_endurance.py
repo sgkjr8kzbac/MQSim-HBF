@@ -225,6 +225,31 @@ def test_hbm_observation_cli_writes_optional_summary(tmp_path):
     assert "解码期间的 HBM 容量观测" in (output / "report.md").read_text()
 
 
+def test_hbm_decode_observer_reads_the_prompt_size_once_per_window(monkeypatch):
+    model = ModelSpec("hbm-observer", 1, 256, 4, 2, 64, 512, 1024)
+    geo = Geometry(model.layers, model.kv_heads, (TensorSpec("K", 16, 64),))
+    clock = ConstantClock(1e6, layers=model.layers)
+    clock.options = SystemOptions(overlap="prefetch:1")
+    workload = scripted([{"arrival": 0, "input": 32, "output": 6}])
+    device = Device(banks=16, pages_per_block=32, capacity_gib=.125)
+    burst_bytes = geo.per_request_burst_bytes
+    observed_contexts = []
+
+    def record_bursts(contexts):
+        observed_contexts.append(contexts.tolist())
+        return burst_bytes(contexts)
+
+    monkeypatch.setattr(geo, "per_request_burst_bytes", record_bursts)
+    sim = simulate(geo, clock, workload, device, SimOptions(
+        policy="hbm_decode", observe_hbm=True, m5="off", align="none",
+        hours=.007 / 3600, warmup_h=0, quantum_s=1,
+    ), model=model, gpu=B200)
+    assert observed_contexts == [[32]]
+    assert sim.result["hbm_observed_decode_s"] == pytest.approx(.006)
+    assert sim.result["hbm_peak_kv_gb"] * 1e9 == pytest.approx(6 * geo.hbf_token_bytes)
+    assert sim.result["hbm_peak_read_staging_gb"] * 1e9 == pytest.approx(2 * 32 * geo.hbf_token_bytes)
+
+
 def test_hbm_observer_counts_prefetch_and_decode_pages_before_release():
     model = ModelSpec("hbm-observer", 1, 256, 4, 2, 64, 512, 1024)
     geo = Geometry(model.layers, model.kv_heads, (
