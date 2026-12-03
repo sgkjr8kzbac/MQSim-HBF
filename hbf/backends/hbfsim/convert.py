@@ -321,11 +321,8 @@ def physical_coords(cfg, lpa: int, *, geom: HbfSimGeometry | None = None) -> tup
     return stack, channel, die, plane, block, page
 
 
-def physical_coords_array(cfg, lpas, *, geom: HbfSimGeometry | None = None):
-    """Vectorized ``(stack, channel, die, plane, block, page, byte_addr)`` via ``device/address.py``."""
-    geom = hbfsim_geometry(cfg) if geom is None else geom
-    lpa_arr = np.asarray(lpas, dtype=np.int64)
-    placed = place(cfg, lpa_arr)
+def _physical_plane_coords(cfg, lpas):
+    placed = place(cfg, lpas)
     if cfg.address_map == "ocp":
         cph = cfg.core_channels_per_host
         host_ch = placed.host
@@ -348,6 +345,13 @@ def physical_coords_array(cfg, lpas, *, geom: HbfSimGeometry | None = None):
             host_ch = placed.channel
             die = placed.die % (cfg.chips * cfg.dies)
             plane = placed.plane
+    return placed, host_ch, die, plane
+
+
+def physical_coords_array(cfg, lpas, *, geom: HbfSimGeometry | None = None):
+    """Vectorized ``(stack, channel, die, plane, block, page, byte_addr)`` via ``device/address.py``."""
+    geom = hbfsim_geometry(cfg) if geom is None else geom
+    placed, host_ch, die, plane = _physical_plane_coords(cfg, lpas)
     stack = placed.stack + host_ch // geom.channels_per_stack
     channel = host_ch % geom.channels_per_stack
     block = placed.offset // cfg.pages_per_block
@@ -360,6 +364,19 @@ def physical_coords_array(cfg, lpas, *, geom: HbfSimGeometry | None = None):
     )
     byte_addr = ppn * geom.page_bytes
     return stack, channel, die, plane, block, page, byte_addr
+
+
+def _physical_byte_addresses(cfg, lpas, geom):
+    """Encode byte addresses without materializing the individual coordinate columns."""
+    placed, host_ch, die, plane = _physical_plane_coords(cfg, lpas)
+    channel = placed.stack * geom.channels_per_stack + host_ch
+    physical_plane = (channel * geom.dies_per_channel + die) * geom.planes_per_die + plane
+    offset = placed.offset
+    if geom.pages_per_block != cfg.pages_per_block:
+        # An explicit geometry can give the same block and page coordinates a different stride.
+        block, page = np.divmod(offset, cfg.pages_per_block)
+        offset = block * geom.pages_per_block + page
+    return (physical_plane * (geom.blocks_per_plane * geom.pages_per_block) + offset) * geom.page_bytes
 
 
 def resident_block_count(cfg, resident) -> int:
@@ -523,7 +540,7 @@ def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read
         for tag, cnt in _class_counts(cls_arr):
             counts[tag] = counts.get(tag, 0) + cnt
 
-        addrs = physical_coords_array(cfg, lpas, geom=conversion.geometry)[-1]
+        addrs = _physical_byte_addresses(cfg, lpas, conversion.geometry)
         nbytes = _request_bytes_array(ops, useful, burst, cfg.page_bytes, read_bytes)
 
         sb_ids, slices = group_subbatches(sbs)
@@ -570,7 +587,7 @@ def batches_to_converted(
         useful = np.fromiter((req.useful_bytes for req in reqs), dtype=np.int32, count=m)
         burst = np.fromiter((req.burst_bytes for req in reqs), dtype=np.int32, count=m)
         runs = np.fromiter((req.burst_runs for req in reqs), dtype=np.int32, count=m)
-        _, _, _, _, _, _, addr = physical_coords_array(cfg, lpa, geom=geom)
+        addr = _physical_byte_addresses(cfg, lpa, geom)
         nbytes = _request_bytes_array(op, useful, burst, cfg.page_bytes, read_bytes)
         cls_arr = np.where(op == "W", "prefill", "kv").astype("U8")
         for tag, cnt in _class_counts(cls_arr):

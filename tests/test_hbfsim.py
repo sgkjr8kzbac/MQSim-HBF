@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import json
 import random
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -37,10 +38,12 @@ from hbf.backends.hbfsim import (
     simulate_trace,
     write_config,
 )
+from hbf.backends.hbfsim.convert import batches_to_converted
 from hbf.backends.hbfsim.run import HbfSimError, _phase_key, _write_block_counts_csv
 from hbf.device.address import place
 from hbf.device.config import ROOT, load
 from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk
+from hbf.frontend.pages import Batch, Request
 
 
 @pytest.fixture(scope="module")
@@ -466,6 +469,25 @@ def test_class_counts_preserve_sorted_keys_and_refill_phase(small_ocp_cfg, label
     assert list(converted.cls_counts.items()) == expected
     assert _phase_key(batch) == (2, 3, tuple(name for name, _ in expected))
     assert batch.cls.tolist() == labels
+
+
+@pytest.mark.parametrize(("topology", "planes", "interleave"), [
+    ("ocp", 16, "page"), ("ocp", 1, "row"), ("4x2", 4, "request"),
+])
+def test_converters_preserve_physical_addresses_with_explicit_strides(topology, planes, interleave):
+    cfg = load(topology, channels=4, chips=2, dies=1, planes=planes, stacks=2,
+               stack_interleave=interleave, pages_per_block=8, blocks_per_plane=16)
+    geom = hbfsim_geometry(cfg)
+    lpas = np.r_[np.arange(3 * cfg.total_units), cfg.total_capacity_pages - 1]
+    trace = AddressTrace(make_meta(cfg), [page_chunk(cfg, 0, 0, lpas, "R", "kv")])
+    batches = [Batch(0, 0, 0, 0, tuple(Request(int(lpa), "R") for lpa in lpas))]
+
+    for geometry in (geom, replace(geom, pages_per_block=12, channels_per_stack=1)):
+        expected = physical_coords_array(cfg, lpas, geom=geometry)[-1]
+        from_trace, = convert_trace(cfg, trace, geom=geometry).batches
+        from_batches, = batches_to_converted(cfg, batches, geom=geometry).batches
+        np.testing.assert_array_equal(from_trace.addr, expected)
+        np.testing.assert_array_equal(from_batches.addr, expected)
 
 
 def test_hbfsim_backend_does_not_cross_import():
