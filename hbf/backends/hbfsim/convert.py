@@ -487,7 +487,7 @@ class _TraceConversion:
 
 def _class_counts(labels):
     """Count request classes in lexical order without sorting a homogeneous or two-run column."""
-    if labels.ndim == 1 and labels.dtype.kind == "U" and len(labels):
+    if type(labels) is np.ndarray and labels.ndim == 1 and labels.dtype.kind == "U" and len(labels):
         changes = labels[1:] != labels[:-1]
         runs = int(np.count_nonzero(changes)) + 1
         if runs == 1:

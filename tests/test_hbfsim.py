@@ -471,6 +471,14 @@ def test_class_counts_preserve_sorted_keys_and_refill_phase(small_ocp_cfg, label
     assert batch.cls.tolist() == labels
 
 
+def test_convert_accepts_list_of_request_classes(small_ocp_cfg):
+    chunk = page_chunk(small_ocp_cfg, 0, 0, np.arange(2), "R", ["weight", "kv"])
+    converted = convert_trace(small_ocp_cfg, AddressTrace(make_meta(small_ocp_cfg), [chunk]))
+
+    assert list(converted.cls_counts.items()) == [("kv", 1), ("weight", 1)]
+    assert converted.batches[0].cls.tolist() == ["weight", "kv"]
+
+
 @pytest.mark.parametrize(("topology", "planes", "interleave"), [
     ("ocp", 16, "page"), ("ocp", 1, "row"), ("4x2", 4, "request"),
 ])
