@@ -69,6 +69,10 @@ def metrics(cfg, requests):
             units[cfg.unit(req.lpa)] += 1
             channels[cfg.device_lpa(req.lpa) % cfg.channels] += 1
             useful += req.useful_bytes
+    return _metrics_from_counts(cfg, units, channels, useful)
+
+
+def _metrics_from_counts(cfg, units, channels, useful):
     reads = sum(units.values())
     unit_max = max(units.values(), default=0)
     channel_max = max(channels.values(), default=0)

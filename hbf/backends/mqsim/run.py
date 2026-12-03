@@ -4,15 +4,14 @@ import signal
 import subprocess
 import threading
 import time
-from collections import defaultdict
 from contextlib import suppress
 from dataclasses import asdict
 
 from ...device.config import device_xml, workload_xml
 from ...util import dump, write_table
 from .build import sha256, version
-from .parse import aggregate, completions, flash_stats
-from .schedule import metrics, unwritten_reads
+from .parse import completions, flash_stats, replay_rows
+from .schedule import unwritten_reads
 
 GNU_TIME = "/usr/bin/time"
 
@@ -189,22 +188,7 @@ def simulate(cfg, batches, directory, binary, *, physical=False, suspension=Fals
     if not allow_overlap and any(end >= batch.arrival_ns for end, batch in zip(last, batches[1:])):
         raise ValueError("Overlapping sub-batches: detected completion at or after the next arrival")
 
-    rows, groups, by_step = [], defaultdict(list), defaultdict(list)
-    for batch, done in zip(batches, last):
-        timing = done - batch.arrival_ns
-        row = {"step": batch.step, "layer": batch.layer, "subbatch": batch.subbatch,
-               "arrival_ns": batch.arrival_ns, "complete_ns": done, "mqsim_ns": timing,
-               **metrics(cfg, batch.requests)}
-        row["mqsim_over_est"] = timing / row["mq_est_ns"] if row["mq_est_ns"] else None
-        rows.append(row)
-        groups[batch.step, batch.layer].append((batch, row))
-        by_step[batch.step].append((batch, row))
-    layers = [aggregate(cfg, group, {"step": step, "layer": layer}) for (step, layer), group in groups.items()]
-    layers_by_step = defaultdict(list)
-    for row in layers:
-        layers_by_step[row["step"]].append(row)
-    steps = [aggregate(cfg, group, {"step": step}, layer_rows=layers_by_step[step])
-             for step, group in by_step.items()]
+    rows, layers, steps = replay_rows(cfg, batches, last)
     write_table(directory / "batches.csv", rows)
     write_table(directory / "layers.csv", layers)
     write_table(directory / "steps.csv", steps)

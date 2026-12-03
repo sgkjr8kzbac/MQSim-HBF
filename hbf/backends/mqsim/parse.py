@@ -1,9 +1,10 @@
 """Parse MQSim completions, XML statistics, and aggregate per-layer/step rows."""
 import csv
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
 
-from .schedule import metrics
+from .schedule import _metrics_from_counts, metrics
 
 
 @dataclass(frozen=True)
@@ -55,9 +56,11 @@ def flash_stats(path):
     return stats
 
 
-def aggregate(cfg, group, keys, *, layer_rows=None):
-    result = {**keys, "mqsim_ns": sum(row["mqsim_ns"] for _, row in group),
-              **metrics(cfg, (req for batch, _ in group for req in batch.requests))}
+def aggregate(cfg, group, keys, *, layer_rows=None, read_metrics=None):
+    elapsed = sum(row["mqsim_ns"] for _, row in group)
+    if read_metrics is None:
+        read_metrics = metrics(cfg, (req for batch, _ in group for req in batch.requests))
+    result = {**keys, "mqsim_ns": elapsed, **read_metrics}
     result["mq_est_unsplit_ns"] = result["mq_est_ns"]
     result["ideal_unsplit_ns"] = result["ideal_ns"]
     estimates = [row["mq_est_ns"] for _, row in group]
@@ -71,3 +74,81 @@ def aggregate(cfg, group, keys, *, layer_rows=None):
         result["mq_est_unsplit_ns"] = None if None in estimates else sum(estimates)
         result["ideal_unsplit_ns"] = sum(layer["ideal_unsplit_ns"] for layer in layer_rows)
     return result
+
+
+def _single_stack_metrics(cfg, units, useful):
+    channels = Counter()
+    for unit, count in units.items():
+        channels[unit % cfg.channels] += count
+    return _metrics_from_counts(cfg, units, channels, useful)
+
+
+def _batch_read_counts(cfg, batch):
+    units = Counter()
+    useful = 0
+    integers = True
+    units_per_stack = cfg.units
+    for req in batch.requests:
+        if req.op == "R":
+            units[cfg.device_lpa(req.lpa) % units_per_stack] += 1
+            useful += req.useful_bytes
+            integers &= type(req.useful_bytes) is int
+    return units, useful, integers
+
+
+def _aggregate_counts(cfg, batches, rows, indices, keys, units, integers, *, layer_rows=None):
+    group = [(batches[i], rows[i]) for i in indices]
+    if integers:
+        useful = sum(row["useful_bytes"] for _, row in group)
+    else:
+        # Direct callers can supply non-integers. Keep their original addition order.
+        useful = 0
+        for batch, _ in group:
+            for req in batch.requests:
+                if req.op == "R":
+                    useful += req.useful_bytes
+    return aggregate(cfg, group, keys, layer_rows=layer_rows,
+                     read_metrics=_single_stack_metrics(cfg, units, useful))
+
+
+def replay_rows(cfg, batches, completion_times):
+    """Summarize a validated single-stack replay, mapping each read address once."""
+    if type(batches) not in (list, tuple):
+        batches = tuple(batches)
+    rows = [None] * len(batches)
+    steps, layers = [], {}
+    by_step = defaultdict(list)
+    layers_by_step = defaultdict(lambda: defaultdict(list))
+    for index, batch in enumerate(batches):
+        by_step[batch.step].append(index)
+        layers_by_step[batch.step][batch.layer].append(index)
+        layers.setdefault((batch.step, batch.layer), None)
+
+    for step, group in layers_by_step.items():
+        step_units = Counter()
+        step_integers = True
+        step_layers = []
+        for indices in group.values():
+            layer_units = Counter()
+            layer_integers = True
+            for index in indices:
+                batch, done = batches[index], completion_times[index]
+                units, useful, integers = _batch_read_counts(cfg, batch)
+                timing = done - batch.arrival_ns
+                row = {"step": batch.step, "layer": batch.layer, "subbatch": batch.subbatch,
+                       "arrival_ns": batch.arrival_ns,
+                       "complete_ns": done, "mqsim_ns": timing, **_single_stack_metrics(cfg, units, useful)}
+                row["mqsim_over_est"] = timing / row["mq_est_ns"] if row["mq_est_ns"] else None
+                rows[index] = row
+                layer_units.update(units)
+                layer_integers &= integers
+            first = batches[indices[0]]
+            layer_row = _aggregate_counts(cfg, batches, rows, indices, {"step": first.step, "layer": first.layer},
+                                          layer_units, layer_integers)
+            layers[first.step, first.layer] = layer_row
+            step_layers.append(layer_row)
+            step_units.update(layer_units)
+            step_integers &= layer_integers
+        steps.append(_aggregate_counts(cfg, batches, rows, by_step[step], {"step": step}, step_units,
+                                       step_integers, layer_rows=step_layers))
+    return rows, list(layers.values()), steps
