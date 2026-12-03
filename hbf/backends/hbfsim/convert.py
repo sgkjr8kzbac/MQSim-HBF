@@ -468,6 +468,20 @@ class _TraceConversion:
         self.batches = _iter_trace_batches(cfg, trace.chunks, self, step_interval, read_bytes, read_only)
 
 
+def _class_counts(labels):
+    """Count request classes in lexical order without sorting a homogeneous or two-run column."""
+    if labels.ndim == 1 and labels.dtype.kind == "U" and len(labels):
+        changes = labels[1:] != labels[:-1]
+        runs = int(np.count_nonzero(changes)) + 1
+        if runs == 1:
+            return [(str(labels[0]), len(labels))]
+        if runs == 2:
+            split = int(changes.argmax()) + 1
+            return sorted(((str(labels[0]), split), (str(labels[split]), len(labels) - split)))
+    tags, counts = np.unique(labels, return_counts=True)
+    return zip(tags.tolist(), counts.tolist(), strict=True)
+
+
 def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read_only):
     batch_index = 0
     counts = conversion.cls_counts
@@ -506,8 +520,7 @@ def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read
         if read_only and np.any(ops == "W"):
             raise ValueError("HBFSim streaming requires a read-only trace")
 
-        uniq_cls, cnt_cls = np.unique(cls_arr, return_counts=True)
-        for tag, cnt in zip(uniq_cls.tolist(), cnt_cls.tolist()):
+        for tag, cnt in _class_counts(cls_arr):
             counts[tag] = counts.get(tag, 0) + cnt
 
         addrs = physical_coords_array(cfg, lpas, geom=conversion.geometry)[-1]
@@ -560,8 +573,7 @@ def batches_to_converted(
         _, _, _, _, _, _, addr = physical_coords_array(cfg, lpa, geom=geom)
         nbytes = _request_bytes_array(op, useful, burst, cfg.page_bytes, read_bytes)
         cls_arr = np.where(op == "W", "prefill", "kv").astype("U8")
-        uniq_cls, cnt_cls = np.unique(cls_arr, return_counts=True)
-        for tag, cnt in zip(uniq_cls.tolist(), cnt_cls.tolist()):
+        for tag, cnt in _class_counts(cls_arr):
             cls_counts[tag] = cls_counts.get(tag, 0) + cnt
         out_batches.append(
             ConvertedBatch(

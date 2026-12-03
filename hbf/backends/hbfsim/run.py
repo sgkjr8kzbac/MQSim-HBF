@@ -684,7 +684,10 @@ class _RefillWindow:
 
 def _phase_key(batch) -> tuple:
     """Reads of one step, layer and request class form one phase under ``submit='refill'``."""
-    return batch.step, batch.layer, tuple(np.unique(batch.cls).tolist())
+    labels = batch.cls
+    if labels.ndim == 1 and labels.dtype.kind == "U" and len(labels) and np.all(labels == labels[0]):
+        return batch.step, batch.layer, (str(labels[0]),)
+    return batch.step, batch.layer, tuple(np.unique(labels).tolist())
 
 
 def _batch_row(batch, hbfsim_ns: float, read_pages: int, write_pages: int, delta: dict) -> dict:

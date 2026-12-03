@@ -37,10 +37,10 @@ from hbf.backends.hbfsim import (
     simulate_trace,
     write_config,
 )
-from hbf.backends.hbfsim.run import HbfSimError, _write_block_counts_csv
+from hbf.backends.hbfsim.run import HbfSimError, _phase_key, _write_block_counts_csv
 from hbf.device.address import place
 from hbf.device.config import ROOT, load
-from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta
+from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk
 
 
 @pytest.fixture(scope="module")
@@ -450,6 +450,22 @@ def test_convert_drops_d_and_preserves_cls(small_ocp_cfg, tmp_path):
     lines = [ln for ln in replay.read_text().splitlines() if ln and not ln.startswith("#")]
     assert len(lines) == 3
     assert " W " in lines[0] and " R " in lines[1] and " W " in lines[2]
+
+
+@pytest.mark.parametrize(("labels", "expected"), [
+    (["kv"] * 4, [("kv", 4)]),
+    (["weight"] * 3 + ["kv"], [("kv", 1), ("weight", 3)]),
+    (["weight", "kv", "meta", "kv", "weight"], [("kv", 2), ("meta", 1), ("weight", 2)]),
+])
+def test_class_counts_preserve_sorted_keys_and_refill_phase(small_ocp_cfg, labels, expected):
+    cls = np.asarray(labels, dtype="U8")
+    chunk = page_chunk(small_ocp_cfg, 2, 3, np.arange(len(cls)), "R", cls)
+    converted = convert_trace(small_ocp_cfg, AddressTrace(make_meta(small_ocp_cfg), [chunk]))
+    batch, = converted.batches
+
+    assert list(converted.cls_counts.items()) == expected
+    assert _phase_key(batch) == (2, 3, tuple(name for name, _ in expected))
+    assert batch.cls.tolist() == labels
 
 
 def test_hbfsim_backend_does_not_cross_import():
