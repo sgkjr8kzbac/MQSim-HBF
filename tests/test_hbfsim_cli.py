@@ -294,7 +294,7 @@ def test_hbf_run_and_check_hbfsim_end_to_end(hbfsim_bin_or_skip, tmp_path):
     """R16: hbf run/check --backend hbfsim skips batches_from_trace, writes ## HBFSim + block_counts.csv,
     supports --no-hbfsim-die-blocking, and works with --gpu b200 --stacks 4 + hbf system."""
     out_check = tmp_path / "check-hbfsim"
-    with mock.patch("hbf.cli.batches_from_trace", side_effect=AssertionError("must not call batches_from_trace")):
+    with mock.patch("hbf.snapshot.batches_from_trace", side_effect=AssertionError("must not call batches_from_trace")):
         _main_run([
             "--backend", "hbfsim", "--layers", "2", "--heads", "4", "--context", "2048",
             "--blocks-per-plane", "32", "--output", str(out_check),

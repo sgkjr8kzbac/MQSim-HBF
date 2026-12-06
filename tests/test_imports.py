@@ -67,6 +67,16 @@ def _imported_targets(path):
                 yield alias.name, 0
 
 
+def test_snapshot_imports_without_loading_cli():
+    proc = subprocess.run(
+        [sys.executable, "-c", "import sys; from hbf.snapshot import pipeline; assert 'hbf.cli' not in sys.modules"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
 def test_frontend_does_not_import_backends():
     """Frontend produces traces/pages only and must never import from hbf.backends."""
     for path in sorted((HBF_DIR / "frontend").rglob("*.py")):

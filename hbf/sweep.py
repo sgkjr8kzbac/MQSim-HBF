@@ -41,8 +41,9 @@ from pathlib import Path
 from typing import Callable
 
 from .backends.rounds.analysis import TIMING_KEYS
-from .cli import build_run_parser, configure, pipeline
+from .cli import build_run_parser, configure
 from .run import resolve_grid_key
+from .snapshot import pipeline
 from .util import write_table
 
 MAX_JOBS = 3
