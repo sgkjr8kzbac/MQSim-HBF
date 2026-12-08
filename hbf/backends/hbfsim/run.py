@@ -18,8 +18,9 @@ from pathlib import Path
 import numpy as np
 
 from ...device.config import CONFIG_DIR, DEFAULT_READ_COMMAND_NS
+from ...frontend.pages import BURST_BYTES
 from ...util import dump, write_table
-from .build import build, sha256, version
+from .build import build, patch_series, sha256, version
 from .convert import (
     ConvertedTrace,
     HbfSimGeometry,
@@ -29,9 +30,11 @@ from .convert import (
     write_replay_trace,
 )
 from .parse import (
+    HBF_ACCOUNTING_FIELDS,
     aggregate_layer_rows,
     aggregate_step_rows,
     extract_hbf_delta,
+    extract_hbf_stop,
     parse_wear_snapshot,
 )
 
@@ -405,6 +408,7 @@ class HbfSimSession:
                 raise HbfSimError("HBFSim did not exit after its shutdown receipt") from error
             if rc or receipt.get("result") != "stopped":
                 raise HbfSimError(f"HBFSim failed to stop (rc={rc}): {receipt}")
+            self.stop_receipt = receipt
             return receipt
         finally:
             self._dispose()
@@ -555,7 +559,7 @@ def reorder_read_first(ops: np.ndarray, addrs: np.ndarray) -> tuple[np.ndarray |
 
 SUBMIT_MODES = ("fence", "refill")
 _DELTA_KEYS = ("page_reads", "read_buffer_hits", "read_buffer_misses", "page_programs", "block_erases",
-               "hb_io_transfer_work_ns")
+               "hb_io_transfer_work_ns", *HBF_ACCOUNTING_FIELDS)
 
 
 def resolve_submit(geom: HbfSimGeometry, submit: str, inflight_pages: int | None, refill_pages: int | None):
@@ -711,6 +715,9 @@ def _batch_row(batch, hbfsim_ns: float, read_pages: int, write_pages: int, delta
             weight_ns = hbfsim_ns
         elif np.all(batch.cls == "kv"):
             weight_ns = 0.0
+    reads = batch.op == "R"
+    read_payload = batch.bytes[reads] + batch.addr[reads] % BURST_BYTES
+    source_reads = reads if batch.page_first is None else reads & batch.page_first
     return {
         "step": batch.step,
         "layer": batch.layer,
@@ -726,6 +733,10 @@ def _batch_row(batch, hbfsim_ns: float, read_pages: int, write_pages: int, delta
         "read_buffer_misses": delta["read_buffer_misses"],
         "page_programs": delta["page_programs"],
         "block_erases": delta["block_erases"],
+        "useful_read_bytes": int(batch.useful_bytes[source_reads].sum()),
+        "host_read_payload_bytes": int(((read_payload + BURST_BYTES - 1) // BURST_BYTES).sum()) * BURST_BYTES,
+        "host_write_payload_bytes": int(batch.bytes[~reads].sum()),
+        **{key: delta[key] for key in HBF_ACCOUNTING_FIELDS},
     }
 
 
@@ -765,11 +776,32 @@ def simulate_batches(
     submit, inflight_pages, refill_pages = resolve_submit(converted.geometry, submit, inflight_pages, refill_pages)
     if submit == "refill" and (write_replay or collect_completions):
         raise ValueError("submit='refill' does not support replay trace export or collecting all completions")
+
+    geom = converted.geometry
+    # Streaming conversion checks for writes as it consumes each layer.
+    has_writes = not streaming and any(np.any(batch.op == "W") for batch in converted.batches)
+    resident_blocks = converted.resident_blocks_per_plane
+    if static_blocks is None:
+        static_blocks = resident_blocks or (0 if has_writes else geom.blocks_per_plane)
+    if not resident_blocks <= static_blocks <= geom.blocks_per_plane:
+        raise ValueError("HBFSim static blocks must cover the resident image and fit within each plane")
+    if published_blocks is None:
+        published_blocks = (geom.blocks_per_plane - static_blocks) if has_writes else 0
+    if not 0 <= published_blocks <= geom.blocks_per_plane - static_blocks:
+        raise ValueError("HBFSim published blocks must fit after the static prefix on each plane")
+
+    block_stride_bytes = geom.page_bytes * geom.pages_per_block
+    if has_writes and static_blocks:
+        for batch in converted.batches:
+            write_addrs = batch.addr[batch.op == "W"]
+            blocks = (write_addrs // block_stride_bytes) % geom.blocks_per_plane
+            if np.any(blocks < static_blocks):
+                raise ValueError("HBFSim cannot replay writes into the static block prefix used for the "
+                                 "initial resident image. Use a trace that initializes those pages with writes.")
+
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     binary = Path(binary or build(target="hbfsim")).resolve()
-    geom = converted.geometry
-
     cfg_path = directory / "hbfsim.cfg"
     write_config(
         cfg,
@@ -784,15 +816,6 @@ def simulate_batches(
     if write_replay:
         write_replay_trace(directory / "replay.trace", converted)
 
-    # Streaming conversion validates the read-only constraint as it consumes each layer.
-    has_writes = not streaming and any(bool(np.any(b.op == "W")) for b in converted.batches)
-    if static_blocks is None:
-        static_blocks = 0 if has_writes else (
-            converted.resident_blocks_per_plane or geom.blocks_per_plane
-        )
-    if published_blocks is None:
-        published_blocks = (geom.blocks_per_plane - static_blocks) if has_writes else 0
-
     heatmap_path = (directory / "heatmap.jsonl") if heatmap_bins > 0 else None
 
     t0 = time.perf_counter()
@@ -800,7 +823,6 @@ def simulate_batches(
     all_completions: list[dict] = []
     reads_by_block = np.zeros(geom.total_blocks, dtype=np.int64)
     progs_by_block = np.zeros(geom.total_blocks, dtype=np.int64)
-    block_stride_bytes = geom.page_bytes * geom.pages_per_block
     blocks_per_ch = geom.dies_per_channel * geom.planes_per_die * geom.blocks_per_plane
     read_first_fallback_batches = 0
 
@@ -928,6 +950,7 @@ def simulate_batches(
 
     layer_rows = aggregate_layer_rows(batch_rows)
     step_rows = aggregate_step_rows(batch_rows)
+    stop = session.stop_receipt
     stats = {
         "wall_seconds": wall_s,
         "geometry": asdict(geom),
@@ -949,6 +972,13 @@ def simulate_batches(
         "block_counts_erases": int(erases_by_block.sum()),
         "block_counts_blocks": bc_blocks,
         "submit": submit,
+        "serving_elapsed_ns": float(stop.get("end_of_session_drain", {}).get(
+            "serving_frontier_ns", stop.get("completed_frontier_ns", 0)
+        )),
+        **{key: sum(row[key] for row in batch_rows) for key in (
+            "useful_read_bytes", "host_read_payload_bytes", "host_write_payload_bytes"
+        )},
+        **extract_hbf_stop(stop),
     }
     if window is not None:
         stats.update(inflight_pages=inflight_pages, refill_pages=refill_pages,
@@ -958,15 +988,15 @@ def simulate_batches(
     if collect_completions:
         stats["completions"] = all_completions
 
-    enabled_patches = ["0002-relax-geometry-limits.patch"]
-    if die_blocking:
-        enabled_patches.insert(0, "0001-die-blocking.patch")
+    enabled_patches = [patch.name for patch in patch_series()
+                       if die_blocking or patch.name != "0001-die-blocking.patch"]
     ver = version(patches=enabled_patches)
     hbfsim_meta = {
         "backend": "hbfsim",
         "hbfsim_commit": ver["hbfsim_commit"],
         "version": ver,
         "binary_sha256": sha256(binary),
+        "hbfsim_source_sha256": session.ready_receipt.get("source", {}).get("source_sha256"),
         "geometry": asdict(geom),
         "die_blocking": die_blocking,
         "fine_v1": fine_v1,

@@ -269,12 +269,15 @@ class Config:
     def host_channel(self, lpa):
         """Host (UCIe) channel of an LPA under the spec's 4 KiB interleave (Figure 3, n = 6).
 
+        The last partial OCP row may assign a page to another host channel.
         For ``cwdp`` with 16 or more MQSim channels the host channel is the MQSim channel modulo 16,
         so wider channel layouts (such as 64x16) keep the spec's 16 host channels (and 16 MOCS budgets).
         """
         if self.address_map == "cwdp" and self.channels % self.host_channels:
             raise ValueError("Host channels need a channel count that is a multiple of 16")
         _, local = self.stack_and_local(lpa)
+        if self.address_map == "ocp":
+            return self.device_lpa(local) % self.channels // self.core_channels_per_host
         return local % self.host_channels
 
     def unit(self, lpa):
@@ -287,12 +290,13 @@ class Config:
         if not 0 <= lpa < self.total_capacity_pages:
             raise ValueError(f"LPA {lpa} exceeds logical capacity")
         _, local = self.stack_and_local(lpa)
-        return self.device_lpa(local) * self.spp
+        lba = self.device_lpa(local) * self.spp
+        if lba + self.spp > self.capacity_sectors:
+            raise ValueError(f"LPA {lpa} maps outside device sector capacity")
+        return lba
 
     def physical(self, lpa):
-        self.lba(lpa)
-        _, local = self.stack_and_local(lpa)
-        dev = self.device_lpa(local)
+        dev = self.lba(lpa) // self.spp
         address = []
         for length in self.geometry:
             dev, index = divmod(dev, length)
@@ -300,12 +304,14 @@ class Config:
         return tuple(address)
 
     def unit_lpa(self, unit, k, base=0):
+        """Host LPA within a stack for a page on the given local unit."""
         if not 0 <= unit < self.units or k < 0 or base < 0:
             raise ValueError("Invalid unit or page index")
         if self.address_map != "cwdp" and base % self.units:
             raise ValueError("unit_lpa with the ocp address map needs a base that is a multiple of the unit count")
         lpa = self.host_lpa(base + (unit - base) % self.units + k * self.units)
-        self.lba(lpa)
+        if lpa >= self.stack_capacity_pages:
+            raise ValueError(f"Local LPA {lpa} exceeds logical capacity")
         return lpa
 
     def inverse(self, address, k=0, base=0):

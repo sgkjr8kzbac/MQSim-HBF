@@ -1,0 +1,19 @@
+diff --git a/src/app/system_config.cpp b/src/app/system_config.cpp
+--- a/src/app/system_config.cpp
++++ b/src/app/system_config.cpp
+@@ -148,6 +148,7 @@
+         "hbf-mapping-cache-tag-bytes", "hbf-mapping-codec-ns-per-entry",
+         "hbf-mapping-scratch-pages", "hbf-mapping-placement",
+         "hbf-mapping-compute-workers", "hbf-read-buffer-coalescing",
++        "hbf-read-buffer-coalescing-enabled",
+         "hbf-read-mshr-entries-per-stack", "hbf-read-mshr-targets-per-entry", "hbf-read-mshr-check-ns",
+         "hbf-ingress-buffer-tags", "hbf-read-mshr-admission-timed", "hbf-write-buffer-shared-hbm",
+         "hbf-auto-gc-enabled",
+@@ -490,6 +491,7 @@
+     SET_BOOL("hbf-write-coalescing", hbf_.host.write_coalescing_enabled)
+     SET_BOOL("hbf-write-buffer-shared-hbm", hbf_.host.write_buffer_shared_hbm)
+     SET_BOOL("hbf-read-buffer-coalescing", hbf_.host.read_buffer_coalescing_enabled)
++    SET_BOOL("hbf-read-buffer-coalescing-enabled", hbf_.host.read_buffer_coalescing_enabled)
+     if (key == "hbf-read-mshr-entries-per-stack") {
+         hbf_read_mshr_entries_auto_ = value == "auto";
+         if (!hbf_read_mshr_entries_auto_) hbf_.host.read_mshr_entries_per_stack = parse_u32(value, key);

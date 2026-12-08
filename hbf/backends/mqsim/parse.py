@@ -57,10 +57,20 @@ def flash_stats(path):
 
 
 def aggregate(cfg, group, keys, *, layer_rows=None, read_metrics=None):
-    elapsed = sum(row["mqsim_ns"] for _, row in group)
+    """Report active time, raw batch work, and elapsed wall span for a layer or step."""
+    work_ns = sum(row["mqsim_ns"] for _, row in group)
+    intervals = sorted((batch.arrival_ns, batch.arrival_ns + row["mqsim_ns"]) for batch, row in group)
+    active_ns = wall_ns = 0
+    if intervals:
+        first, end = intervals[0]
+        active_ns = end - first
+        for start, finish in intervals[1:]:
+            active_ns += max(0, finish - max(start, end))
+            end = max(end, finish)
+        wall_ns = end - first
     if read_metrics is None:
         read_metrics = metrics(cfg, (req for batch, _ in group for req in batch.requests))
-    result = {**keys, "mqsim_ns": elapsed, **read_metrics}
+    result = {**keys, "mqsim_ns": active_ns, **read_metrics}
     result["mq_est_unsplit_ns"] = result["mq_est_ns"]
     result["ideal_unsplit_ns"] = result["ideal_ns"]
     estimates = [row["mq_est_ns"] for _, row in group]
@@ -69,10 +79,11 @@ def aggregate(cfg, group, keys, *, layer_rows=None, read_metrics=None):
     result["estimate_gap_ns"] = None if result["mq_est_ns"] is None else result["mq_est_ns"] - result["ideal_ns"]
     result["mqsim_over_est"] = result["mqsim_ns"] / result["mq_est_ns"] if result["mq_est_ns"] else None
     if layer_rows is not None:
-        # Each layer runs serially in the reconstructed step. Keep unsplit bounds additive.
+        # The analytical unsplit step bound still uses serial layers.
         estimates = [layer["mq_est_unsplit_ns"] for layer in layer_rows]
         result["mq_est_unsplit_ns"] = None if None in estimates else sum(estimates)
         result["ideal_unsplit_ns"] = sum(layer["ideal_unsplit_ns"] for layer in layer_rows)
+    result.update(mqsim_work_ns=work_ns, mqsim_wall_ns=wall_ns)
     return result
 
 

@@ -9,14 +9,15 @@ OCP HBF v0.7.0 §5.4.1 / §11.5 legal refresh operations:
   write sequentially to a clean destination block on the same unit (``op='W', cls='relocate'``),
   release old pages (``op='D', cls='refresh'``), and remap subsequent accesses to the moved LPAs.
 
-The resulting ``AddressTrace`` is validated by ``addrtrace.validate(cfg, trace)``.
+The resulting ``AddressTrace`` is validated before it is returned.
 """
 from dataclasses import dataclass, field, replace
 
 import numpy as np
 
 from ..device.address import block_page, join_stack, split_stack
-from ..frontend.addrtrace import AddressTrace, TraceValidator, validate
+from ..frontend.addrtrace import AddressTrace
+from .trace import TraceValidator, validate
 
 
 @dataclass
@@ -158,6 +159,7 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
                         request=chunk.request[keep].copy(), op=chunk.op[keep].copy(),
                         useful_bytes=chunk.useful_bytes[keep].copy(), burst_bytes=chunk.burst_bytes[keep].copy(),
                         burst_runs=chunk.burst_runs[keep].copy(), cls=chunk.cls[keep].copy(),
+                        burst_mask=None if chunk.burst_mask is None else chunk.burst_mask[keep].copy(),
                         tensor_tokens=dict(chunk.tensor_tokens))
 
         # Check whether any live block triggers read-disturb or retention refresh after this chunk.
@@ -231,6 +233,8 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
         ex_u = np.full(n_ex, cfg.page_bytes, dtype=np.int64)
         ex_b = np.full(n_ex, cfg.page_bytes, dtype=np.int64)
         ex_r = np.ones(n_ex, dtype=np.int64)
+        merged_mask = (None if chunk.burst_mask is None else
+                       np.concatenate([chunk.burst_mask, np.zeros(n_ex, dtype=np.uint64)]))
 
         if len(chunk):
             merged_sb = np.concatenate([chunk.subbatch, ex_sb])
@@ -248,7 +252,7 @@ def insert_refreshes(cfg, trace: AddressTrace, *, rd_threshold=None, retention_n
         new_chunks.append(replace(
             chunk, subbatch=merged_sb, request=merged_req,
             op=merged_op, lpa=merged_lpa, useful_bytes=merged_u, burst_bytes=merged_b,
-            burst_runs=merged_r, cls=merged_cls,
+            burst_runs=merged_r, cls=merged_cls, burst_mask=merged_mask,
         ))
 
     out = AddressTrace(meta=dict(trace.meta), chunks=new_chunks)

@@ -1,0 +1,236 @@
+diff --git a/src/host/hbf_controller.cpp b/src/host/hbf_controller.cpp
+--- a/src/host/hbf_controller.cpp
++++ b/src/host/hbf_controller.cpp
+@@ -4598,54 +4598,11 @@
+             stats_.read_splits++;
+             stats_.read_split_pages += pages;
+         }
+-        const auto first_ppn = physical_request ?
+-            encode_ppn(decode(request.addr)) : 0;
+         ++stats_.scalar_read_requests;
+         stats_.scalar_read_pages += pages;
+-        // Request-granular thermal pacing: one pacing decision per touched
+-        // stack per scalar request, covering all requested pages. Pages
+-        // served from buffers consume pacing budget conservatively here
+-        // (timing can only err slower) while heat deposits stay per actual
+-        // media page, so thermal_media_energy_j remains exact media work.
+-        std::vector<double> thermal_scalar_ready_ns;
+         double thermal_budget_finish_ns = issued_ns;
+-        if (config_.device.thermal_enabled && pages != 0) {
+-            thermal_scalar_ready_ns.assign(config_.device.stacks, issued_ns);
+-            std::vector<std::uint64_t> thermal_pages_by_stack(
+-                config_.device.stacks, 0);
+-            if (config_.device.stacks == 1) {
+-                thermal_pages_by_stack[0] = pages;
+-            } else {
+-                for (std::uint64_t i = 0; i < pages; ++i) {
+-                    const auto stack = physical_request ?
+-                        stack_of_block(static_cast<std::size_t>(
+-                            (first_ppn + i) / config_.device.pages_per_block)) :
+-                        stack_for_lpn(first_lpn + i);
+-                    thermal_pages_by_stack.at(stack)++;
+-                }
+-            }
+-            for (std::size_t stack = 0;
+-                 stack < thermal_pages_by_stack.size();
+-                 ++stack) {
+-                const auto count = thermal_pages_by_stack[stack];
+-                if (count == 0) {
+-                    continue;
+-                }
+-                const auto admission = thermal_pace_media(
+-                    stack,
+-                    issued_ns,
+-                    static_cast<double>(count) * thermal_read_energy_j_,
+-                    count,
+-                    out.breakdown,
+-                    trace_spans);
+-                thermal_scalar_ready_ns[stack] = admission.ready_ns;
+-                thermal_budget_finish_ns = std::max(
+-                    thermal_budget_finish_ns, admission.budget_finish_ns);
+-            }
+-        }
+         // Traced/metadata paths retain the general scheduler: they need event
+-        // spans or non-foreground payload routes. Request thermal pacing above
+-        // remains intact and the group kernel deposits each page's energy.
++        // spans or non-foreground payload routes.
+         // This is execution batching only; arrivals, credits and cache decisions
+         // stay in page order, including between consecutive bank-sized groups.
+         const bool grouped_pipeline = pages > 1 && trace_spans == nullptr &&
+@@ -4676,10 +4633,6 @@
+                     (encode_ppn(decode(request.addr)) + i) /
+                     config_.device.pages_per_block)) :
+                 (read_address != nullptr ? read_address->stack : stack_for_lpn(lpn));
+-            if (!thermal_scalar_ready_ns.empty()) {
+-                page_ready_ns = std::max(
+-                    page_ready_ns, thermal_scalar_ready_ns[page_stack]);
+-            }
+             page_ready_ns = wait_for_page_stack(page_stack, page_ready_ns);
+             page_ready_ns = admit_foreground_page_read(
+                 page_stack,
+@@ -4802,7 +4755,7 @@
+                         page_ready_ns = device_dram_transfer(stack, config_.device.page_size_bytes,
+                             true, schedule_read_page(*ppn, page_ready_ns, out.breakdown, trace_spans,
+                             TransactionSource::User, request.heatmap_source,
+-                            ReadPayloadRoute::DeviceDram, 0, nullptr, true),
++                            ReadPayloadRoute::DeviceDram, 0, nullptr, &thermal_budget_finish_ns),
+                             out.breakdown, trace_spans, "device_dram_overlay_fill");
+                         device_dram_install(*ppn, page_ready_ns);
+                         media_pages++;
+@@ -4843,7 +4796,7 @@
+                             ReadPayloadRoute::HostBuffer,
+                             0,
+                             nullptr,
+-                            true);
++                            &thermal_budget_finish_ns);
+                         read_buffer_insert(*ppn, page_ready_ns);
+                         media_pages++;
+                     }
+@@ -4949,10 +4902,11 @@
+                  die_pe_windows.back().end_ns <= page_ready_ns);
+             if (!group_page) read_group.pages = 0;
+             const double page_finish = group_page ? schedule_read_group_page(
+-                *ppn, page_ready_ns, device_bytes, out.breakdown, decoded_ready_ns, read_group) :
++                *ppn, page_ready_ns, device_bytes, out.breakdown, decoded_ready_ns, read_group,
++                thermal_budget_finish_ns) :
+                 schedule_read_page(*ppn, page_ready_ns, out.breakdown, trace_spans,
+                     TransactionSource::User, request.heatmap_source, ReadPayloadRoute::External,
+-                    device_bytes, &decoded_ready_ns, true);
++                    device_bytes, &decoded_ready_ns, &thermal_budget_finish_ns);
+             complete_page(page_finish);
+             // The decoded page becomes cacheable when SRAM fill completes,
+             // independently of how long its user's HBIO egress waits.
+@@ -4963,8 +4917,7 @@
+             if (device_cached) device_dram_fill(*ppn, decoded_ready_ns, trace_spans);
+             media_pages++;
+         }
+-        // A paced request may not complete before its energy has been
+-        // dissipated at the pacing budget for the complete admitted request.
++        // Include the pacing slots reserved by this request's media misses.
+         finish_ns = std::max(finish_ns, thermal_budget_finish_ns);
+         out.finish_ns = finish_ns;
+         if (write_buffer_pages > 0 && (media_pages > 0 || read_buffer_pages > 0)) {
+@@ -9871,7 +9824,8 @@
+
+ double HbfController::schedule_read_group_page(
+     std::uint64_t ppn, double earliest_ns, std::uint64_t payload_bytes,
+-    Breakdown& b, double& decoded_ready_ns, ReadPipelineGroup& group) {
++    Breakdown& b, double& decoded_ready_ns, ReadPipelineGroup& group,
++    double& thermal_budget_finish_ns) {
+     // Numeric foreground-read kernel. The caller has excluded tracing,
+     // overlapping program/erase windows. Keeping the
+     // page-major order is essential: commands and data share the TSV, and
+@@ -9937,7 +9891,10 @@
+             std::max(0.0, reserved.start_ns - at)};
+     };
+     earliest_ns = std::max(earliest_ns, media_->read_ready(ppn));
+-    thermal_deposit_media(stack_index(addr), earliest_ns, thermal_read_energy_j_);
++    const auto thermal = thermal_admit_media(
++        stack_index(addr), earliest_ns, thermal_read_energy_j_, 1, b, nullptr);
++    earliest_ns = thermal.ready_ns;
++    thermal_budget_finish_ns = std::max(thermal_budget_finish_ns, thermal.budget_finish_ns);
+     const auto command_received = schedule_external_request_command(channel_index(addr),
+         earliest_ns, b, nullptr, "OCP page command", "user");
+     b.tsv_transfer_ns += group.command_tsv_ns;
+@@ -10026,7 +9983,7 @@
+     ReadPayloadRoute route,
+     std::uint64_t external_payload_bytes,
+     double* decoded_ready_ns,
+-    bool thermally_preadmitted) {
++    double* thermal_budget_finish_ns) {
+     earliest_ns = std::max(earliest_ns, media_->read_ready(ppn));
+     const auto addr = decode_ppn(ppn);
+     auto& logic_die = logic_dies_.at(stack_index(addr));
+@@ -10042,19 +9999,12 @@
+     auto& subarray = plane.subarrays.at(subarray_index_value);
+     auto& lane = plane.media_lanes.at(lane_index);
+     auto& buffer_bank = plane.page_buffer_banks.at(buffer_bank_index);
+-    if (thermally_preadmitted) {
+-        // The enclosing scalar request already paced this stack; the page
+-        // contributes its exact media heat here.
+-        thermal_deposit_media(
+-            stack_index(addr), earliest_ns, thermal_read_energy_j_);
+-    } else {
+-        earliest_ns = thermal_admit_media(
+-            stack_index(addr),
+-            earliest_ns,
+-            thermal_read_energy_j_,
+-            1,
+-            breakdown,
+-            spans).ready_ns;
++    const auto thermal = thermal_admit_media(
++        stack_index(addr), earliest_ns, thermal_read_energy_j_, 1, breakdown, spans);
++    earliest_ns = thermal.ready_ns;
++    if (thermal_budget_finish_ns != nullptr) {
++        *thermal_budget_finish_ns = std::max(
++            *thermal_budget_finish_ns, thermal.budget_finish_ns);
+     }
+     const bool local_metadata = source == TransactionSource::Mapping && mapping_is_local();
+     const bool logical_command_received = mapping_is_local() && source == TransactionSource::User;
+diff --git a/src/host/hbf_controller.hpp b/src/host/hbf_controller.hpp
+--- a/src/host/hbf_controller.hpp
++++ b/src/host/hbf_controller.hpp
+@@ -1481,7 +1481,8 @@
+     [[nodiscard]] ReadPipelineGroup make_read_pipeline_group() const;
+     [[nodiscard]] double schedule_read_group_page(
+         std::uint64_t ppn, double earliest_ns, std::uint64_t payload_bytes,
+-        Breakdown& breakdown, double& decoded_ready_ns, ReadPipelineGroup& group);
++        Breakdown& breakdown, double& decoded_ready_ns, ReadPipelineGroup& group,
++        double& thermal_budget_finish_ns);
+
+
+
+@@ -2431,7 +2432,7 @@
+         ReadPayloadRoute route,
+         std::uint64_t external_payload_bytes,
+         double* decoded_ready_ns = nullptr,
+-        bool thermally_preadmitted = false);
++        double* thermal_budget_finish_ns = nullptr);
+
+     [[nodiscard]] std::vector<PageRunSpan> static_page_run_spans(
+         std::uint64_t first_source_page,
+diff --git a/src/host/hbf_mapping_policy.cpp b/src/host/hbf_mapping_policy.cpp
+--- a/src/host/hbf_mapping_policy.cpp
++++ b/src/host/hbf_mapping_policy.cpp
+@@ -428,23 +428,7 @@
+         add_trace_span(spans,"read_split","logic",entity,split.start_ns,split.finish_ns);
+         ready_ns_=split.finish_ns;
+     }
+-    // Match native scalar-read pacing: reserve one budget per physical stack,
+-    // then deposit heat only for actual NAND reads. Host-buffer/erased responses
+-    // do not require media admission. No O(pages) queue or payload is allocated.
+-    std::vector<double> thermal_ready(requested_.device.stacks,ready_ns_);
+     double complete=ready_ns_;
+-    if (requested_.device.thermal_enabled) {
+-        std::vector<U> pages(requested_.device.stacks);
+-        for (U lpn=first;lpn<=last;++lpn)
+-            if (!buffer_.contains(lpn))
+-                if (const auto ppn=lookup(lpn)) ++pages[h.stack_of_block(*ppn/physical_pages_per_block_)];
+-        for (std::size_t stack=0;stack<pages.size();++stack) if (pages[stack]) {
+-            const auto admission=h.thermal_pace_media(stack,ready_ns_,pages[stack]*h.thermal_read_energy_j_,
+-                pages[stack],work,spans);
+-            thermal_ready[stack]=admission.ready_ns;
+-            complete=std::max(complete,admission.budget_finish_ns);
+-        }
+-    }
+     // Lookups are issued in page order and overlap like the page FTL's; each
+     // page waits for its own entry's translation. The native per-stack credit
+     // is held from translation admission through the complete response,
+@@ -466,7 +450,7 @@
+         const auto stack=ppn ? h.stack_of_block(*ppn/physical_pages_per_block_) : stack_of(h,lpn);
+         const U entry=index_entry(lpn);
+         const bool same=lpn!=first && entry==resolved_entry;
+-        const double offered=std::max(index_ready,thermal_ready[stack]);
++        const double offered=index_ready;
+         if (!block_runs || !same) {
+             if (run_open) { h.complete_foreground_page_read(run_stack,run_complete); run_open=false; }
+             ready_ns_=h.admit_foreground_page_read(stack,offered,work,spans);
+@@ -503,7 +487,7 @@
+                 double decoded_ready=0;
+                 ready_ns_=h.schedule_read_page(*ppn,ready_ns_,work,spans,
+                     HbfController::TransactionSource::User,request.heatmap_source,
+-                    HbfController::ReadPayloadRoute::External,device_bytes,&decoded_ready,true);
++                    HbfController::ReadPayloadRoute::External,device_bytes,&decoded_ready,&complete);
+                 h.read_buffer_insert(*ppn,decoded_ready);
+                 if (h.device_dram_enabled()) h.device_dram_fill(*ppn,decoded_ready,spans);
+                 ++h.stats_.page_reads; h.stats_.physical_read_bytes+=4096;
