@@ -5,7 +5,10 @@ import numpy as np
 import pytest
 
 from hbf.frontend.kv.layouts import LAYOUTS
+from hbf.frontend.kv.formats import parse_format
 from hbf.frontend.kv.tensors import Shape
+from hbf.frontend.pages import iter_layer_pages
+from hbf.frontend.trace.synthetic import generate
 from hbf.backends.rounds.analysis import analyze_accesses
 from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, check_write_order, generate_batch, partition_geometry, place_batch
 from hbf.cli import main
@@ -107,9 +110,29 @@ def test_generate_batch_respects_each_context():
     cfg = load("ocp")
     layout = PageTableLayout(cfg, Shape(1, 2, 128, 1), batch("packed", [(1000, 0), (100, 24)]))
     accesses = list(generate_batch(cfg, layout, "dense"))
-    assert {(a.kv_head, a.token_end) for a in accesses} == {(0, 992), (1, 992), (2, 112), (3, 112)}
+    assert {(a.kv_head, a.token_end) for a in accesses if a.op == "R"} == {(0, 992), (1, 992), (2, 112), (3, 112)}
+    assert {(a.kv_head, a.token_end) for a in accesses if a.op == "H"} == {(0, 1000), (1, 1000), (2, 124), (3, 124)}
     tokens = list(generate_batch(cfg, layout, "uniform_tokens", fraction=.5, seed=2))
-    assert all(a.token_end <= (992 if a.kv_head < 2 else 112) for a in tokens)
+    assert all(a.token_end <= (1000 if a.kv_head < 2 else 124) for a in tokens)
+
+
+@pytest.mark.parametrize(("fmt", "context"), [("bf16", 17), ("fp8", 17), ("int4", 17), ("kivi4:group=128", 8192)])
+@pytest.mark.parametrize("mode", ["dense", "uniform_tokens", "sink_recent"])
+def test_packed_reads_include_partial_pages(fmt, context, mode):
+    cfg = load("ocp")
+    tensors = parse_format(fmt, 128).tensors
+    shape = Shape(1, 1, 128, context)
+    placed = PageTableLayout(cfg, shape, batch("packed", [(context, 0)]), tensors)
+    plain = LAYOUTS["layer_contiguous"](cfg, shape, tensors=tensors)
+    opts = {"fraction": .25, "seed": 0}
+    (expected,) = iter_layer_pages(cfg, plain, generate(cfg, plain, mode, **opts))
+    (actual,) = iter_layer_pages(cfg, placed, generate_batch(cfg, placed, mode, **opts))
+    assert actual.tensor_tokens == expected.tensor_tokens
+    assert actual.attended_tokens == expected.attended_tokens
+    assert actual.attended_elements == expected.attended_elements
+    assert actual.dequant_ops == expected.dequant_ops
+    assert actual.hbm_bytes >= expected.hbm_bytes
+    assert actual.useful.sum() + actual.hbm_bytes == expected.useful.sum() + expected.hbm_bytes
 
 
 def test_placement_flags_in_the_pipeline(tmp_path):
@@ -175,7 +198,7 @@ def test_request_bytes_use_each_context(tmp_path):
     main(HBF_FLAGS + ["--model", "llama-3.1-8b", "--batch", "2", "--context", "4096", "--format", "kivi2",
                       "--alloc", "packed", "--generated", "16", "--output", str(tmp_path / "k")])
     system = json.loads((tmp_path / "k" / "meta.json").read_text())["system"]
-    assert system["hbm_tier_bytes_per_request"] == 2 * 128 * 256 * 32 * 8  # the residual of one request
+    assert system["hbm_tier_bytes_per_request"] == 2 * (128 * 256 + 16 * 32 + 144 * 16) * 32 * 8
 
 
 def test_write_check_only_on_request(tmp_path):

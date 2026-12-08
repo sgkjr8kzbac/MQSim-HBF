@@ -2,6 +2,7 @@
 import csv
 import json
 import math
+from dataclasses import replace
 
 import pytest
 
@@ -155,6 +156,11 @@ def test_replace_mode_scaling_and_validation(tmp_path):
     assert rep_4.context["pre_ns"] == pytest.approx(2.0 * cas_4.context["pre_ns"], rel=1e-12)
     assert rep_4.context["post_ns"] == pytest.approx(2.0 * cas_4.context["post_ns"], rel=1e-12)
     assert rep_4.context["lm_head_ns"] == pytest.approx(2.0 * cas_4.context["lm_head_ns"], rel=1e-12)
+    assert rep_4.steps[0]["tpot_hbm_ns"] == cas_4.steps[0]["tpot_hbm_ns"]
+    stock_fit = evaluate(rows, LLAMA8, B200, SystemOptions(attach="replace", strict_hbm_fit=True),
+                         meta_4 | {"kv_bytes_per_request": 25_000_000_000})
+    assert stock_fit.context["baseline_hbm_stacks"] == B200.hbm_stacks
+    assert stock_fit.steps[0]["hbm_fits"] is True
 
     # 1 HBM + 7 HBF on B200
     cas_7 = evaluate(rows, LLAMA8, B200, SystemOptions(attach="cascade"), meta_7)
@@ -382,7 +388,7 @@ def test_clock_integration_cascade_replace_and_hbf_only():
     assert st_cas is not None and st_rep is not None
     assert st_rep.gpu_ns > st_cas.gpu_ns * 1.9
     assert st_rep.tpot_ns > st_cas.tpot_ns
-    assert st_rep.hbm_tpot_ns > st_cas.hbm_tpot_ns
+    assert st_rep.hbm_tpot_ns == st_cas.hbm_tpot_ns
 
     # 2. cascade with options.shared_link_gb_s propagates into Clock and throttles HBF read time.
     clk_cap = Clock(LLAMA8, B200, geo, options=SystemOptions(attach="cascade", shared_link_gb_s=50.0), stacks=4)
@@ -401,6 +407,18 @@ def test_clock_integration_cascade_replace_and_hbf_only():
     st_hbf = clk_hbf.step([8192])
     assert math.isinf(st_hbf.tpot_ns)
     assert all(not math.isnan(g) for g in st_hbf.gaps_ns)
+
+
+@pytest.mark.parametrize("attach", ["cascade", "replace"])
+def test_clock_constructor_cap_covers_weights_and_lm_head(attach):
+    geo, _ = geometry_for(LLAMA8, "bf16")
+    opts = SystemOptions(attach=attach, weights="hbf", shared_link_gb_s=500)
+    clock = Clock(LLAMA8, B200, geo, opts, stacks=4, shared_link_gb_s=100)
+    expected = Clock(LLAMA8, B200, geo, replace(opts, shared_link_gb_s=100), stacks=4)
+    assert clock.describe()["shared_link_gb_s"] == clock.packaging.shared_link_gb_s == 100
+    step = clock.step([16])
+    assert step == expected.step([16])
+    assert step.tpot_ns >= clock.weight_split.decode_hbf_bytes / 100
 
 
 def test_cli_packaging_flags_and_strict_fit(tmp_path):

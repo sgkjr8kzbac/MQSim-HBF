@@ -1,7 +1,7 @@
 """K7 placement extension hooks: grouped kv_spec compilation, class frontiers, and shared prefixes."""
 from dataclasses import replace
 
-from ...frontend.kv.placement import _TensorPlacement, _compose_window, _is_short_lived, _peak_live_owners
+from ...frontend.kv.placement import _TensorPlacement, _compose_window, _copy_spans, _is_short_lived
 
 
 class _PlacementK7Hook:
@@ -13,7 +13,7 @@ class _PlacementK7Hook:
     @staticmethod
     def compile_kv_spec(shape, base_tensors, kv_spec):
         """Compile a ``KVSpec`` into flat tensors and per-tensor placement metadata."""
-        flat, hbf_meta, hbm_meta, copy_owners = [], [], {}, {}
+        flat, hbf_meta, hbm_meta, copy_spans = [], [], {}, {}
         for group in kv_spec.groups:
             if max(group.layers) >= shape.layers:
                 raise ValueError(f"Group {group.name} names layer {max(group.layers)} of a {shape.layers}-layer model")
@@ -40,18 +40,18 @@ class _PlacementK7Hook:
                 else:
                     flat.append(spec_)
                     hbf_meta.append(_TensorPlacement(spec_, stored, stored, heads, {},
-                                                     base_spec.window, group_window, short))
+                                                     base_spec.window, group_window, short, frozenset(owner.values())))
                     copy = replace(spec_, name=f"{spec_.name}_copy", tier="hbm")
                     flat.append(copy)
                     hbm_meta[copy.name] = (tuple(owner), (), heads, base_spec.window, group_window)
-                    copy_owners[copy.name] = _peak_live_owners(group.alias)
+                    copy_spans[copy.name] = _copy_spans(group.alias)
         names = [s.name for s in flat]
         if not flat or len(set(names)) != len(names):
             raise ValueError("A KV spec needs uniquely named tensors")
         all_tensors = tuple(flat)
         hbf = tuple(m.spec for m in hbf_meta)
         hbm = tuple(s for s in all_tensors if s.tier == "hbm")
-        return all_tensors, hbf, hbm, tuple(hbf_meta), hbm_meta, copy_owners
+        return all_tensors, hbf, hbm, tuple(hbf_meta), hbm_meta, copy_spans
 
 
 def register_placement(registry):

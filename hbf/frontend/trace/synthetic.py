@@ -1,4 +1,5 @@
 """Seeded synthetic access generators (dense, sparse selection, stage-0 probes, grouped & registered modes)."""
+from dataclasses import replace
 from math import ceil
 from random import Random
 
@@ -18,6 +19,11 @@ def share(count, fraction):
 
 def _core_select_blocks(rng, blocks, pick_n):
     return sorted(rng.sample(range(blocks), pick_n)), ()
+
+
+def query_selection(picked, blocks, fraction, seed, step, key):
+    """A representative query head selects its own block budget within the KV union."""
+    return set(Random(f"{seed}:{step}:{key}").sample(picked, share(blocks, fraction)))
 
 
 def generate(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, unit=0,
@@ -62,14 +68,15 @@ def generate(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, unit=0
     has_k5 = bool(select_static or reuse or query_groups != 1 or full)
     k5 = REGISTRY.get_hook("selection_k5", required=has_k5) if has_k5 else None
     rng = Random(seed)
-    eff_fraction = fraction if query_groups == 1 else 1.0 - (1.0 - fraction) ** query_groups
+    eff_fraction = fraction if query_groups == 1 else max(fraction, 1.0 - (1.0 - fraction) ** query_groups)
 
     ext_handler = REGISTRY.modes.get(mode)
     if ext_handler is not None:
+        query = {} if query_groups == 1 else {"query_fraction": fraction, "query_seed": seed}
         yield from ext_handler(
             cfg, layout, rng=rng, steps=steps, eff_fraction=eff_fraction,
             select_tokens=select_tokens, select_static=select_static, reuse=reuse,
-            full=full, channels=channels, channel_groups=channel_groups,
+            full=full, channels=channels, channel_groups=channel_groups, **query,
         )
         return
 
@@ -88,9 +95,9 @@ def generate(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, unit=0
     def whole(step, layer, head, spec):
         return Access(step, layer, head, spec.name, "R", *windows[spec.name], spec.bits)
 
-    def clipped(step, layer, head, spec, lo, hi, op="R"):
+    def clipped(step, layer, head, spec, lo, hi, op="R", attend=True):
         lo, hi = max(lo, windows[spec.name][0]), min(hi, windows[spec.name][1])
-        return [Access(step, layer, head, spec.name, op, lo, hi, spec.bits)] if lo < hi else []
+        return [Access(step, layer, head, spec.name, op, lo, hi, spec.bits, attend)] if lo < hi else []
 
     if mode == "uniform_tokens":
         blocks = -(-shape.context // select_tokens)
@@ -102,14 +109,22 @@ def generate(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, unit=0
                     always = [s for s in specs if s.role == "meta" or s.tier == "hbm" or s.name in full]
                     always_set = set(always)
                     selective = [s for s in specs if s not in always_set]
-                    picked, reused = pick_blocks(blocks, pick_n, step, (layer, head), prev)
+                    key = (layer, head)
+                    picked, reused = pick_blocks(blocks, pick_n, step, key, prev)
+                    selected = (None if query_groups == 1 else
+                                query_selection(picked, blocks, fraction, seed, 0 if select_static else step, key))
                     for block in picked:
                         lo, hi = block * select_tokens, min((block + 1) * select_tokens, shape.context)
                         op = "H" if block in reused else "R"
                         for spec in selective:
-                            yield from clipped(step, layer, head, spec, lo, hi, op)
+                            yield from clipped(step, layer, head, spec, lo, hi, op,
+                                               selected is None or block in selected)
                     for spec in always:
                         yield whole(step, layer, head, spec)
+                    if is_grouped:
+                        for spec in selective:
+                            if layout.copies_to_hbm(layer, spec.name):
+                                yield replace(whole(step, layer, head, spec), attend=False)
         return
 
     if mode == "sink_recent":
@@ -127,6 +142,8 @@ def generate(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, unit=0
                         if sink > 0:
                             yield from clipped(step, layer, head, spec, 0, sink)
                         yield from clipped(step, layer, head, spec, shape.context - recent, shape.context)
+                        if is_grouped and layout.copies_to_hbm(layer, spec.name):
+                            yield replace(whole(step, layer, head, spec), attend=False)
         return
 
     if mode == "dense":
@@ -148,10 +165,14 @@ def generate(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, unit=0
                             continue
                         blocks = layout.blocks(t)
                         pick_n = share(blocks, eff_fraction)
-                        picked, reused = pick_blocks(blocks, pick_n, step, (layer, head, t), prev)
+                        key = (layer, head, t)
+                        picked, reused = pick_blocks(blocks, pick_n, step, key, prev)
+                        selected = (None if query_groups == 1 else
+                                    query_selection(picked, blocks, fraction, seed, 0 if select_static else step, key))
                         for block in picked:
                             op = "H" if block in reused else "R"
-                            yield layout.page_access(layout.lpa(layer, head, t, block), step, op)
+                            access = layout.page_access(layout.lpa(layer, head, t, block), step, op)
+                            yield replace(access, attend=False) if selected is not None and block not in selected else access
                     for spec in layout.hbm_tensors:
                         yield whole(step, layer, head, spec)
         return

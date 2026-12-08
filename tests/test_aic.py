@@ -32,7 +32,7 @@ VALIDATION_CSV = ROOT / "evidence" / "r13-aic-validation.csv"
 LLAMA8 = load_model("llama-3.1-8b")
 LLAMA70 = load_model("llama-3.1-70b")
 B200 = load_gpu("b200")
-META = {"batch": 8, "stacks": 1, "selection": "static", "kv_format": "bf16"}
+META = {"batch": 8, "stacks": 1, "selection": "static", "kv_format": "bf16", "attention_dense": True}
 
 
 def _make_rows(layers=32, *, est_ns=200_000, bound_ns=150_000, burst_bytes=8 * 8 * 8192 * 256,
@@ -316,6 +316,25 @@ def test_hbf_decode_attention_never_uses_generation_table(tmp_path):
         assert mix5["hbm"]["analytic_ns"] == mix1["hbm"]["analytic_ns"]
         assert sum(mix5["hybrid"].values()) == pytest.approx(s5["gpu_ns"])
         assert sum(mix5["hbm"].values()) == pytest.approx(s5["tpot_hbm_ns"])
+
+
+@pytest.mark.parametrize("selection,dense", [("static", True), ("static", False), ("dynamic", True)])
+def test_hbm_only_attention_matches_reference_and_sparse_uses_roofline(tmp_path, selection, dense):
+    tdir = _build_synthetic_tables(tmp_path, gen_attn_scale=5.0)
+    opts = SystemOptions(timing="aic", aic_tables_dir=tdir)
+    rows = [row | {"est_ns": 0, "bound_ns": 0, "hbm_bytes": row["burst_bytes"], "burst_bytes": 0}
+            for row in _make_rows()]
+    meta = META | {"attention_dense": dense, "selection": selection}
+    result = evaluate(rows, LLAMA8, B200, opts, meta)
+    assert result.steps[0]["tpot_hbf_est_ns"] == pytest.approx(result.steps[0]["tpot_hbm_ns"])
+    sources = result.context["gpu_timing_sources"][0]
+    assert sources["hybrid"] == pytest.approx(sources["hbm"])
+    roofline = evaluate(rows, LLAMA8, B200, SystemOptions(), meta)
+    if dense and selection == "static":
+        assert result.layers[0]["attn_ns"] != roofline.layers[0]["attn_ns"]
+    else:
+        assert result.layers[0]["attn_ns"] == roofline.layers[0]["attn_ns"]
+        assert any("sparse" in reason for reason in result.context["aic_fallbacks"])
 
 
 def test_prefill_aic_rate_and_fallback(tmp_path):

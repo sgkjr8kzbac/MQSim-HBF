@@ -20,6 +20,59 @@ def row(step, layer, *, burst_bytes=4096, est_ns=100000, bound_ns=50000):
             "burst_bytes": burst_bytes, "attended_tokens": 0}
 
 
+@pytest.mark.parametrize(("read_unit", "submitted_unit"), [("page", "page"), ("wanted", "burst")])
+def test_snapshot_read_unit_reaches_simulator_and_system(tmp_path, monkeypatch, read_unit, submitted_unit):
+    import csv
+    from pathlib import Path
+
+    from hbf.backends.hbfsim.convert import convert_trace
+    from hbf.cli import build_run_parser, configure
+    from hbf.snapshot import pipeline
+
+    sent = []
+
+    def simulate(cfg, trace, directory, **kwargs):
+        assert kwargs["read_bytes"] == submitted_unit
+        converted = convert_trace(cfg, trace, read_bytes=kwargs["read_bytes"])
+        sent.extend(request.bytes for batch in converted.batches for request in batch.requests)
+        return None, [], [], {"wall_seconds": 0.0}
+
+    monkeypatch.setattr("hbf.backends.hbfsim.run.simulate_trace", simulate)
+    run = configure(build_run_parser().parse_args([
+        "--backend", "hbfsim", "--model", json.dumps(vars(MODEL)), "--format", "int4:group=64",
+        "--context", "128", "--mode", "uniform_tokens", "--select-tokens", "1", "--fraction", ".05",
+        "--read-unit", read_unit, "--read-burst", "--ucie-grade", "2", "--kv-consume", "staged",
+        "--shared-link-gb-s", ".01", "--read-ns", "1024",
+    ]))
+    out = tmp_path / "snapshot"
+    pipeline(directory=out, binary=Path("simulator"), **run)
+    assert sent and (all(n == 4096 for n in sent) if read_unit == "page" else max(sent) < 4096)
+    with (out / "system_steps.csv").open() as stream:
+        (step,) = csv.DictReader(stream)
+    assert float(step["hbf_kv_transfer_bytes"]) == sum(sent)
+    assert float(step["hbm_staging_read_bytes"]) == sum(sent)
+    assert float(step["hbm_staging_write_bytes"]) == sum(sent)
+    assert float(step["hbf_read_est_ns"]) == pytest.approx(sum(sent) / .01)
+    meta = json.loads((out / "meta.json").read_text())["system"]
+    cfg = run["cfg"]
+    assert [meta[key] for key in ("hbf_read_ns", "hbf_banks", "hbf_page_bytes", "host_channels", "ucie_grade")] == [
+        cfg.read_ns, cfg.units, cfg.page_bytes, cfg.host_channels, 2,
+    ]
+
+
+def test_rounds_replay_rejects_a_weight_placement_change(tmp_path, capsys):
+    from hbf.cli import main as run
+
+    out = tmp_path / "weights"
+    run(["run", "--analysis-only", "--model", json.dumps(vars(MODEL)), "--context", "16",
+         "--weights", "hbf", "--output", str(out)])
+    assert main([str(out)]).steps
+    for args in (["--weights", "hbm"], ["--weights", "split", "--weight-hbf-frac", ".5"]):
+        with pytest.raises(SystemExit):
+            main([str(out), *args])
+        assert "Weight placement must match the recorded trace" in capsys.readouterr().err
+
+
 def test_hbfsim_durations_feed_tpot_by_step_and_layer():
     rows = [row(0, 0), row(0, 1, burst_bytes=0, est_ns=0, bound_ns=0),
             row(1, 0, est_ns=None), row(1, 1)]

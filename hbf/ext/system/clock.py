@@ -1,6 +1,7 @@
 """GPU TPOT step clock registered by ``hbf.ext.system`` into ``registry.clocks['tpot']``."""
 import json
 import math
+from dataclasses import replace
 
 import numpy as np
 
@@ -26,7 +27,12 @@ class Clock(StepClock):
                  layer_ns=F1["layer_ns"], round_ns=F1["round_ns"], balance=1.0, ratios=None, selection="static",
                  kv_format="bf16", ucie_grade=None, host_channels=16, shared_link_gb_s=None):
         self.model, self.gpu, self.geometry = model, gpu, geometry
-        self.options = options or SystemOptions()
+        options = options or SystemOptions()
+        if shared_link_gb_s is not None:
+            shared_link_gb_s = float(shared_link_gb_s)
+        caps = [cap for cap in (options.shared_link_gb_s, shared_link_gb_s) if cap is not None]
+        self.shared_link_gb_s = min(caps, default=None)
+        self.options = replace(options, shared_link_gb_s=self.shared_link_gb_s)
         self.read_ns, self.banks, self.stacks = read_ns, banks, stacks
         self.packaging = resolve_packaging(self.gpu, self.options, self.stacks)
         self.weight_split = resolve_weight_split(
@@ -48,14 +54,6 @@ class Clock(StepClock):
         self.selection, self.kv_format = selection, kv_format
         self.ucie_grade = ucie_grade
         self.host_channels = int(host_channels)
-        # Propagate options.shared_link_gb_s in cascade mode; if both are set, keep the tighter cap.
-        opt_link = self.packaging.shared_link_gb_s
-        if shared_link_gb_s is not None and opt_link is not None:
-            self.shared_link_gb_s = min(float(shared_link_gb_s), float(opt_link))
-        elif shared_link_gb_s is not None:
-            self.shared_link_gb_s = float(shared_link_gb_s)
-        else:
-            self.shared_link_gb_s = opt_link
         self.cache = {}
 
     def describe(self):
@@ -92,13 +90,16 @@ class Clock(StepClock):
             })
         return desc
 
-    def _evaluate(self, rows, b, all_stacks):
+    def _evaluate(self, rows, b, all_stacks, *, hbm_resident_bytes=None):
         """(step row, layer rows) of ``evaluate`` for one step of ``b`` requests (per stack unless all_stacks)."""
         meta = ({"batch": b, "stacks": self.stacks, "analysis_batch": b, "all_stacks": True,
                  "selection": self.selection, "kv_format": self.kv_format}
                 if all_stacks else
                 {"batch": b * self.stacks, "stacks": self.stacks, "analysis_batch": b,
                  "selection": self.selection, "kv_format": self.kv_format})
+        meta["attention_dense"] = all(self.ratios.get(key, 1.0) == 1.0 for key in ("attended", "elements", "pages"))
+        if hbm_resident_bytes is not None:
+            meta["hbm_resident_bytes"] = hbm_resident_bytes
         if self.weight_split.has_hbf_weights:
             meta |= {
                 "hbf_banks": self.banks, "hbf_read_ns": self.read_ns,
@@ -157,9 +158,12 @@ class Clock(StepClock):
             max_share_l = tuple(item[1] for item in res)
             layer_pages = np.array([item[2] for item in res], dtype=float)
             layer_demands = [
-                {key: value * r.get(scale[key], 1.0) for key, value in ld.items()}
+                {key: value * r.get(scale.get(key), 1.0) for key, value in ld.items()}
                 for ld in geo.layer_demand(hbf_ctx, None if hbm_tokens is None else hbm_tokens)
             ]
+            hbm_resident_bytes = None
+            if any("hbm_reuse_write_bytes" in ld for ld in layer_demands):
+                hbm_resident_bytes = float(np.sum(geo.hbm_bytes(hbf_ctx, hbm_tokens=hbm_tokens)))
             d_sig = tuple(
                 int(round(math.log1p(val) * 200))
                 for k in sorted(scale)
@@ -173,7 +177,8 @@ class Clock(StepClock):
                     demand["kv_link_bytes"] = float(link_bytes / multiplier)
                     demand["kv_staging_bytes"] = float(stage_bytes)
                 link_sig = (totals, tuple(max_stack_bytes), tuple(shared), tuple(physical))
-            key = ("L", all_stacks, b, layer_rounds, d_sig, link_sig)
+            copies = tuple(ld.get("hbm_reuse_write_bytes", 0.0) for ld in layer_demands)
+            key = ("L", all_stacks, b, layer_rounds, d_sig, link_sig, hbm_resident_bytes, copies)
             hit = self.cache.get(key)
             if hit is not None:
                 return hit
@@ -194,7 +199,7 @@ class Clock(StepClock):
                 h.append(est)
             rows = [{"step": 0, "layer": l, "est_ns": h[l], "bound_ns": layer_rounds[l] * self.read_ns}
                     | layer_demands[l] for l in range(self.model.layers)]
-            row, layers = self._evaluate(rows, b, all_stacks)
+            row, layers = self._evaluate(rows, b, all_stacks, hbm_resident_bytes=hbm_resident_bytes)
             h_eff = [x["hbf_est_ns"] for x in layers] if self.weight_split.has_hbf_weights else h
             gaps, gap_layers = self._gaps(row)
             if self.weight_split.has_hbf_weights:

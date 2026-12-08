@@ -39,6 +39,42 @@ def _small_dense_model(layers=4, hidden=256, q_heads=4, kv_heads=2, head_dim=64,
     )
 
 
+def test_request_interleaved_residency_crosses_a_stack_boundary():
+    from hbf.device.config import Config
+    from hbf.frontend.trace.tokens import Access
+
+    cfg = Config(1, 1, stacks=2, stack_interleave="request", blocks_per_plane=8, pages_per_block=2, op_ratio=0)
+    model = _small_dense_model(layers=1, hidden=32, q_heads=1, kv_heads=1, head_dim=16, intermediate=32, vocab=32)
+    layout = LAYOUTS["layer_contiguous"](cfg, Shape(1, 1, 16, 1152))
+    meta, chunks = iter_trace(cfg, layout, [Access(0, 0, 0, "K", "R", 0, 1)], expected_steps=(0,))
+    kv = AddressTrace(meta, list(chunks))
+    assert kv.meta["resident"] == [[0, 18]]
+    with pytest.raises(ValueError, match="exceed HBF stack capacity"):
+        attach_weights(cfg, kv, model)
+
+    # A larger stack leaves enough room before its boundary and accommodates the resident weights.
+    cfg = replace(cfg, blocks_per_plane=16)
+    combined, weights = attach_weights(cfg, kv, model)
+    validate(cfg, combined)
+    kv_blocks = set(block_ids(cfg, place(cfg, np.arange(18))))
+    assert kv_blocks.isdisjoint(block_ids(cfg, place(cfg, weights.all_lpas())))
+
+
+def test_weight_snapshot_proxy_uses_device_read_latency(tmp_path):
+    import csv
+    import json
+
+    from hbf.cli import main
+
+    model = _small_dense_model(layers=1, hidden=32, q_heads=1, kv_heads=1, head_dim=16, intermediate=32, vocab=32)
+    out = tmp_path / "weight-proxy"
+    main(["run", "--analysis-only", "--model", json.dumps(vars(model)), "--context", "16",
+          "--stacks", "2", "--weights", "hbf", "--read-ns", "1024", "--output", str(out)])
+    with (out / "system_layers.csv").open() as stream:
+        (layer,) = csv.DictReader(stream)
+    assert float(layer["hbf_pre_read_cold_bound_ns"]) == 1024
+
+
 class TestWeightSplit:
     def test_hbm_default_and_hbf_full(self):
         m = load_model("llama-3.1-8b")
@@ -160,7 +196,8 @@ class TestWeightFrontendStriping:
         # Rounds backend times KV + weights > KV alone, and step 1 (prefill_iters=1) reads all weights.
         kv_layers, kv_steps = analyze_trace(cfg, kv_trace.chunks, timing=True)
         comb_layers, comb_steps = analyze_trace(cfg, combined.chunks, timing=True)
-        assert comb_steps[0]["pages"] == kv_steps[0]["pages"] + wl.total_pages
+        assert wl.embed_page_count == math.ceil(m.vocab * m.hidden * m.weight_bytes / cfg.page_bytes)
+        assert comb_steps[0]["pages"] == kv_steps[0]["pages"] + wl.total_pages - wl.embed_page_count
         assert comb_steps[0]["bound_ns"] > kv_steps[0]["bound_ns"]
         # Step 1 is the prefill iteration reading every HBF weight page once.
         assert comb_steps[1]["pages"] == wl.total_pages

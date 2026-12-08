@@ -13,13 +13,14 @@ class Access:
     token_start: int
     token_end: int
     bits: int = 16
+    attend: bool = True  # this interval participates in a representative query head's selection
 
     def validate(self, layout):
         """``kind`` names a tensor of the layout and ``bits`` must match its stored format."""
         shape = layout.shape
         numbers = (self.step, self.layer, self.kv_head, self.token_start, self.token_end, self.bits)
         spec = layout.specs.get(self.kind)
-        if any(type(n) is not int for n in numbers) or spec is None or not (
+        if any(type(n) is not int for n in numbers) or type(self.attend) is not bool or spec is None or not (
             self.step >= -1 and 0 <= self.layer < shape.layers and
             0 <= self.kv_head < shape.kv_heads and
             self.op in {"R", "W", "H"} and layout.windows[self.kind][0] <= self.token_start < self.token_end
@@ -29,24 +30,34 @@ class Access:
 
 
 def write_access(path, accesses):
+    if not isinstance(accesses, (list, tuple)):
+        accesses = list(accesses)
+    names = [f.name for f in fields(Access)]
+    if all(access.attend for access in accesses):
+        names.remove("attend")
     with path.open("w", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow([f.name for f in fields(Access)])
-        writer.writerows(vars(access).values() for access in accesses)
+        writer.writerow(names)
+        writer.writerows(tuple(int(a.attend) if name == "attend" else getattr(a, name) for name in names)
+                         for a in accesses)
 
 
 def read_access(path):
     with path.open(newline="") as stream:
         reader = csv.DictReader(stream)
         names = [field.name for field in fields(Access)]
-        if reader.fieldnames != names:
+        if reader.fieldnames not in (names, names[:-1]):
             raise ValueError(f"Invalid logical access CSV header in {path}: expected {','.join(names)}")
         for row in reader:
             if None in row or None in row.values():
                 raise ValueError(f"Invalid logical access CSV row at line {reader.line_num} of {path}: "
                                  f"expected {len(names)} fields")
             try:
-                access = Access(**{key: val if key in {"op", "kind"} else int(val) for key, val in row.items()})
+                attend = row.pop("attend", "1")
+                if attend not in ("0", "1"):
+                    raise ValueError("attend must be 0 or 1")
+                access = Access(**{key: val if key in {"op", "kind"} else int(val) for key, val in row.items()},
+                                attend=attend == "1")
             except ValueError as error:
                 raise ValueError(f"Invalid logical access CSV row at line {reader.line_num} of {path}: {error}") from None
             yield access

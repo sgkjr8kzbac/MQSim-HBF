@@ -1,7 +1,7 @@
 """K5 selection realism (density, select_static, reuse, query_groups, full_tensors) and K6 channel_select."""
 import numpy as np
 
-from ...frontend.trace.synthetic import share
+from ...frontend.trace.synthetic import query_selection, share
 from ...frontend.trace.tokens import Access
 
 
@@ -71,7 +71,8 @@ def _detect_channel_groups(layout):
 
 
 def generate_channel_select(cfg, layout, *, rng, steps, eff_fraction, select_tokens,
-                            select_static, reuse, full, channels, channel_groups):
+                            select_static, reuse, full, channels, channel_groups,
+                            query_fraction=None, query_seed=None):
     """K6 channel_select mode (Loki / SparQ partial-dimension scoring + exact-phase reads)."""
     shape = layout.shape
     windows = layout.windows
@@ -80,9 +81,9 @@ def generate_channel_select(cfg, layout, *, rng, steps, eff_fraction, select_tok
     def whole(step, layer, head, spec):
         return Access(step, layer, head, spec.name, "R", *windows[spec.name], spec.bits)
 
-    def clipped(step, layer, head, spec, lo, hi, op="R"):
+    def clipped(step, layer, head, spec, lo, hi, op="R", attend=True):
         lo, hi = max(lo, windows[spec.name][0]), min(hi, windows[spec.name][1])
-        return [Access(step, layer, head, spec.name, op, lo, hi, spec.bits)] if lo < hi else []
+        return [Access(step, layer, head, spec.name, op, lo, hi, spec.bits, attend)] if lo < hi else []
 
     groups = tuple(channel_groups) if channel_groups else _detect_channel_groups(layout)
     if any(not isinstance(name, str) or name not in layout.specs for name in groups):
@@ -135,13 +136,17 @@ def generate_channel_select(cfg, layout, *, rng, steps, eff_fraction, select_tok
                     exact_tensors = untouched_data + base_selective
                 else:
                     exact_tensors = base_selective
-                picked, reused = select_blocks(rng, blocks, pick_n, step, (layer, head), prev,
-                                               select_static, reuse)
+                key = (layer, head)
+                picked, reused = select_blocks(rng, blocks, pick_n, step, key, prev, select_static, reuse)
+                selected = (None if query_fraction is None else
+                            query_selection(picked, blocks, query_fraction, query_seed,
+                                            0 if select_static else step, key))
                 for block in picked:
                     lo, hi = block * select_tokens, min((block + 1) * select_tokens, shape.context)
                     op = "H" if block in reused else "R"
                     for spec in exact_tensors:
-                        yield from clipped(step, layer, head, spec, lo, hi, op)
+                        yield from clipped(step, layer, head, spec, lo, hi, op,
+                                           selected is None or block in selected)
                 for spec in always:
                     yield whole(step, layer, head, spec)
 

@@ -52,10 +52,9 @@ class LayerPages:
 
     ``useful``, ``burst`` and ``runs`` equal ``Request.useful_bytes``, ``burst_bytes`` and
     ``burst_runs``. The remaining fields are the demand the system model needs: bytes read from
-    HBM-tier tensors, tokens attended (union over the data tensors of each head), attended
-    elements (tokens x dims summed over the data tensors: the K and V elements attention
-    multiplies) and the part of them read from HBF, tokens read per tensor and dequantization
-    operations.
+    HBM-tier tensors, the union of tokens read per KV head, attended elements (tokens x dims
+    for one representative query per KV head), data elements read from HBF, tokens read per
+    tensor and dequantization operations.
     """
     step: int
     layer: int
@@ -117,12 +116,16 @@ def union_size(intervals):
     return total
 
 
-def burst_chunks(intervals, start, token_bytes, burst=BURST_BYTES):
+def burst_chunks(intervals, start, token_bytes, burst=BURST_BYTES, *, payload_bytes=None):
+    if payload_bytes is not None and payload_bytes != token_bytes:
+        return [(offset // burst, -(-(offset + payload_bytes) // burst))
+                for lo, hi in intervals for row in range(lo - start, hi - start)
+                for offset in (row * token_bytes,)]
     return [((lo - start) * token_bytes // burst, -(-(hi - start) * token_bytes // burst))
             for lo, hi in intervals]
 
 
-def burst_bytes(intervals, start, token_bytes, burst=BURST_BYTES):
+def burst_bytes(intervals, start, token_bytes, burst=BURST_BYTES, *, payload_bytes=None):
     """Bytes moved when a page read returns only the 64 B bursts covering the wanted tokens.
 
     The OCP HBF base-die spec v0.7.0 (section 4.1) allows host read bursts of 64 B to 4 KiB in
@@ -130,13 +133,13 @@ def burst_bytes(intervals, start, token_bytes, burst=BURST_BYTES):
     base die and the core dies the minimum is still 4 KiB (section 4.6, device logical unit), so
     this counts host-side bytes only; sensing and the NAND-side transfer stay whole pages.
     """
-    return union_size(burst_chunks(intervals, start, token_bytes, burst)) * burst
+    return union_size(burst_chunks(intervals, start, token_bytes, burst, payload_bytes=payload_bytes)) * burst
 
 
-def burst_runs(intervals, start, token_bytes, burst=BURST_BYTES):
+def burst_runs(intervals, start, token_bytes, burst=BURST_BYTES, *, payload_bytes=None):
     """Contiguous runs of wanted 64 B units in a page; adjacent or overlapping units merge."""
     runs, end = 0, None
-    for lo, hi in sorted(burst_chunks(intervals, start, token_bytes, burst)):
+    for lo, hi in sorted(burst_chunks(intervals, start, token_bytes, burst, payload_bytes=payload_bytes)):
         if end is None or lo > end:
             runs += 1
         end = hi if end is None else max(end, hi)
@@ -170,17 +173,18 @@ def schedule(cfg, layout, accesses):
     for (step, layer, op), pages in sorted(logical.items(), key=lambda item: (*item[0][:2], item[0][2] == "R")):
         requests = []
         for lpa, (t, start, intervals) in sorted(pages.items()):
-            useful = union_size(intervals) * layout.token_bytes(t)
+            payload = layout.tensors[t].useful_token_bytes
+            useful = union_size(intervals) * payload
             filled = min(start + layout.tokens(t), layout.windows[layout.tensors[t].name][1]) - start
-            if op == "W" and useful != filled * layout.token_bytes(t):
+            if op == "W" and useful != filled * payload:
                 raise ValueError("Partial-page prefill write would cause an update read")
             token = layout.token_bytes(t)
             mask = 0
             if op == "R" and cfg.page_bytes <= 64 * BURST_BYTES:
-                for lo, hi in burst_chunks(intervals, start, token):
+                for lo, hi in burst_chunks(intervals, start, token, payload_bytes=payload):
                     mask |= (1 << hi) - (1 << lo)
-            requests.append(Request(lpa, op, useful, burst_bytes(intervals, start, token),
-                                    burst_runs(intervals, start, token), mask))
+            requests.append(Request(lpa, op, useful, burst_bytes(intervals, start, token, payload_bytes=payload),
+                                    burst_runs(intervals, start, token, payload_bytes=payload), mask))
         for start in range(0, len(requests), limit):
             serial = serials[step, layer]
             serials[step, layer] += 1
@@ -270,13 +274,13 @@ def attended_tokens(head, lo, hi, context):
     return int(tokens.sum())
 
 
-def layer_pages(cfg, layout, step, layer, rows, cached=None):
+def layer_pages(cfg, layout, step, layer, rows, cached=None, attend=None):
     """Pages of one (step, layer) from an (n, 4) int64 array of (head, tensor, token_start, token_end),
     where tensor indexes ``layout.all_tensors``. HBM-tier rows (and HBM-cached hits flagged by
     ``cached``) become ``hbm_bytes``; every row counts towards the tokens read per tensor
     (``tensor_tokens``, for dequantization) and data rows towards ``attended_tokens``.
-    ``attended_elements`` sums tokens x ``attended_dims`` (data tensors and any tensor with
-    ``attn_dims``), ``hbf_elements`` tokens x ``logical`` of HBF data tensors read from HBF.
+    ``attended_elements`` sums tokens x ``attended_dims`` over the representative query's rows,
+    ``hbf_elements`` tokens x ``logical`` of HBF data tensors read from HBF.
     Tensors with ``density < 1`` map logical tokens into compacted storage coordinates."""
     specs = layout.all_tensors
     head, g, lo, hi = rows.T
@@ -296,8 +300,6 @@ def layer_pages(cfg, layout, step, layer, rows, cached=None):
     is_cached = None if cached is None else np.asarray(cached, dtype=bool)
     hbf_cached = None if is_cached is None else (is_cached & ~hbm[g])
     if hbf_cached is not None and hbf_cached.any():
-        from ..registry import REGISTRY
-        REGISTRY.get_hook("selection_k5", required=True)
         hbf_read = ~hbm[g] & ~is_cached
         hbf_tokens = per_tensor_tokens(head[hbf_read], g[hbf_read], eff_lo[hbf_read], eff_hi[hbf_read],
                                        layout.shape.context, len(specs))
@@ -308,7 +310,9 @@ def layer_pages(cfg, layout, step, layer, rows, cached=None):
         hbm_bytes = sum(tensor_tokens[i] * specs[i].token_bytes for i in np.flatnonzero(hbm).tolist())
         hbf_tokens = tensor_tokens
     dequant = sum(tensor_tokens[i] * specs[i].logical * specs[i].dequant_ops for i in range(len(specs)))
-    elements = sum(int(tensor_tokens[i]) * specs[i].attended_dims for i in range(len(specs))
+    query_tokens = tensor_tokens if attend is None or attend.all() else per_tensor_tokens(
+        head[attend], g[attend], eff_lo[attend], eff_hi[attend], layout.shape.context, len(specs))
+    elements = sum(int(query_tokens[i]) * specs[i].attended_dims for i in range(len(specs))
                    if specs[i].attended_dims)
     hbf_elements = sum(int(hbf_tokens[i]) * specs[i].logical for i in range(len(specs))
                        if specs[i].role == "data" and specs[i].tier == "hbf")
@@ -346,16 +350,31 @@ def layer_pages(cfg, layout, step, layer, rows, cached=None):
     group = np.cumsum(new) - 1
     tokens, _ = _union(group, lo, hi, int(tpp.max()) + 1 if len(tpp) else 1)
     token_bytes = np.asarray([spec.token_bytes for spec in layout.tensors], dtype=np.int64)[t]
-    chunk_lo = lo * token_bytes // BURST_BYTES
-    chunk_hi = -(-(hi * token_bytes) // BURST_BYTES)
-    chunks, runs = _union(group, chunk_lo, chunk_hi, cfg.page_bytes // BURST_BYTES + 1)
+    payload = np.asarray([spec.useful_token_bytes for spec in layout.tensors], dtype=np.int64)[t]
+    useful = tokens * payload[new]
+    first_byte, end_byte = lo * token_bytes, hi * token_bytes
+    burst_group, burst_starts = group, np.flatnonzero(new)
+    padded = payload != token_bytes
+    if padded.any():
+        counts = np.where(padded, hi - lo, 1)
+        expand = np.repeat(np.arange(len(t)), counts)
+        within = np.arange(len(expand)) - np.repeat(np.cumsum(counts) - counts, counts)
+        first_byte = first_byte[expand] + within * token_bytes[expand]
+        end_byte = np.where(padded[expand], first_byte + payload[expand], end_byte[expand])
+        burst_group = group[expand]
+        order = np.lexsort((first_byte, burst_group))
+        first_byte, end_byte, burst_group = first_byte[order], end_byte[order], burst_group[order]
+        burst_starts = np.searchsorted(burst_group, np.arange(len(tokens)))
+    chunk_lo = first_byte // BURST_BYTES
+    chunk_hi = -(-end_byte // BURST_BYTES)
+    chunks, runs = _union(burst_group, chunk_lo, chunk_hi, cfg.page_bytes // BURST_BYTES + 1)
     mask = None
     if cfg.page_bytes <= 64 * BURST_BYTES and np.any(chunks * BURST_BYTES < cfg.page_bytes):
         # Unsigned subtraction also handles an interval ending at bit 64.
         lo_bits = np.left_shift(np.uint64(1), chunk_lo.astype(np.uint64))
         hi_bits = np.left_shift(np.uint64(1), chunk_hi.astype(np.uint64))
-        mask = np.bitwise_or.reduceat(hi_bits - lo_bits, np.flatnonzero(new))
-    return LayerPages(step, layer, lpa[new], t[new], tokens * token_bytes[new], chunks * BURST_BYTES, runs,
+        mask = np.bitwise_or.reduceat(hi_bits - lo_bits, burst_starts)
+    return LayerPages(step, layer, lpa[new], t[new], useful, chunks * BURST_BYTES, runs,
                       hbm_bytes=int(hbm_bytes), attended_tokens=attended,
                       tensor_tokens={specs[i].name: int(tensor_tokens[i]) for i in range(len(specs))},
                       dequant_ops=float(dequant), attended_elements=elements, hbf_elements=hbf_elements,
@@ -369,8 +388,9 @@ def iter_layer_pages(cfg, layout, accesses):
     (its prefill and partial-page checks) and are not part of the read pages.
     """
     groups = defaultdict(lambda: array("q"))
-    cached_groups = defaultdict(lambda: array("b"))
+    flags_by_layer = defaultdict(lambda: array("b"))
     has_cached = False
+    has_query_subset = False
     writes = []
     index = {spec.name: g for g, spec in enumerate(layout.all_tensors)}
     for access in accesses:
@@ -383,10 +403,13 @@ def iter_layer_pages(cfg, layout, accesses):
         is_cached = access.op == "H"
         if is_cached:
             has_cached = True
-        cached_groups[key].append(is_cached)
+        flags_by_layer[key].append(is_cached | ((not access.attend) << 1))
+        has_query_subset |= not access.attend
     if writes:
         schedule(cfg, layout, writes)
     for step, layer in sorted(groups):
         rows = np.frombuffer(groups.pop((step, layer)), dtype=np.int64).reshape(-1, 4)
-        cached = np.frombuffer(cached_groups.pop((step, layer)), dtype=bool) if has_cached else None
-        yield layer_pages(cfg, layout, step, layer, rows, cached=cached)
+        flags = np.frombuffer(flags_by_layer.pop((step, layer)), dtype=np.int8)
+        cached = (flags & 1) != 0 if has_cached else None
+        attend = (flags & 2) == 0 if has_query_subset else None
+        yield layer_pages(cfg, layout, step, layer, rows, cached=cached, attend=attend)

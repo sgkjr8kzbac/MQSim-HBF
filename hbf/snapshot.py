@@ -169,7 +169,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
              skip_trace_files=False, hbf_write=False, write_order=None,
              weights="hbm", weight_hbf_frac=None, weight_hbf_layers=None, model=None, stacks=1,
              backend=None, hbfsim_die_blocking=True, hbfsim_event_timing=False, hbfsim_speed_grade=None,
-             hbfsim_submit="refill", hbfsim_inflight_pages=None, hbfsim_refill_pages=None):
+             hbfsim_submit="refill", hbfsim_inflight_pages=None, hbfsim_refill_pages=None,
+             topology=None, batch=None, kv_format_arg=None, kv_spec_arg=None, density_arg=None):
     """Schedule the accesses, write the mechanism analysis (with read-time estimates), and run
     MQSim or HBFSim unless running rounds-only (``backend='rounds'`` or ``binary is None``).
 
@@ -257,19 +258,27 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     directory.mkdir(parents=True, exist_ok=False)  # after the inputs are known to be valid
     access_path = directory / "access.csv"
     write_access(access_path, accesses)
+    read_unit = protocol.read_unit if protocol is not None else "page"
     system_meta = None
     if system is not None:
         from .run import system_option_extras
-        contexts = [r.context for r in requests.requests] if placed else None
-        stored = layout.request_bytes(cfg) if kv_spec is not None else request_bytes(cfg, layout, system["heads"],
-                                                                                         contexts)
+        stored = (layout.request_bytes(cfg) if placed or kv_spec is not None else
+                  request_bytes(cfg, layout, system["heads"]))
         so = system["options"]
+        stock_windows = kv_spec is None or (system["model"].layer_pattern and kv_spec_arg is None)
+        topology_grade = hbfsim_geom.speed_grade if is_hbfsim else None
         system_meta = stored | {
             "model": system["model"].name, "gpu": system["gpu"].name,
             "model_spec": asdict(system["model"]), "gpu_spec": asdict(system["gpu"]),
             "batch": system["batch"],
             "stacks": system["stacks"], "analysis_batch": system["analysis_batch"], "selection": system["selection"],
+            "attention_dense": bool(input_csv is None and mode == "dense" and not has_density and stock_windows),
             "kv_format": kv_format.name if kv_format else "tensors" if tensors else "bf16",
+            "read_unit": read_unit, "hbf_read_ns": cfg.read_ns, "hbf_banks": cfg.units,
+            "hbf_page_bytes": cfg.page_bytes, "host_channels": cfg.host_channels,
+            "ucie_grade": (protocol.ucie_grade if protocol is not None else None) or topology_grade,
+            "hbf_round_ns": cfg.read_ns + cfg.multiplane_read_command_ns(1) + cfg.rb_ns,
+            "hbf_layer_ns": (cfg.coalesce_ns or 0) + cfg.host_ns + cfg.transfer_ns,
             "overlap": so.overlap, "kv_consume": so.kv_consume} | system_option_extras(
             so, WeightOptions(weights, weight_hbf_frac, weight_hbf_layers), weights_in_trace=True)
         if hbfsim_event_timing:
@@ -336,6 +345,10 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         cfg, shape, layout_name, mode, generation, input_csv, physical, tensors, plane_groups,
         prefill_layout, protocol, system, kv_format, requests, check_writes, kv_spec,
         effective_backend,
+        topology=topology, model=weight_model, stacks=system["stacks"] if system else stacks, batch=batch,
+        kv_format_arg=kv_format_arg, kv_spec_arg=kv_spec_arg, density_arg=density_arg,
+        weights=WeightOptions(weights, weight_hbf_frac, weight_hbf_layers),
+        hbf_write=hbf_write, write_order=write_order,
         hbfsim_die_blocking=hbfsim_die_blocking if is_hbfsim else None,
         hbfsim_event_timing=hbfsim_event_timing,
         hbfsim_speed_grade=hbfsim_geom.speed_grade if is_hbfsim else None,
@@ -447,6 +460,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             speed_grade=hbfsim_geom.speed_grade, streaming=hbfsim_event_timing,
             die_blocking=bool(hbfsim_die_blocking),
             match_core_bw=True,
+            read_bytes="page" if read_unit == "page" else "burst",
             initial_free_blocks_erased=True,
             write_order=write_order,
             submit=hbfsim_submit, inflight_pages=hbfsim_inflight_pages, refill_pages=hbfsim_refill_pages,
@@ -463,17 +477,18 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         report += ["## HBFSim", "",
                    f"HBFSim 用时 {stats['wall_seconds']:.3f} s（die 阻塞：{'开' if hbfsim_die_blocking else '关'}；"
                    f"提交方式：{submit_text}）。", "",
-                   f"| Step | 读页 | HBFSim ns | rounds 估算 ns（`{reference}`） | 理想 HBF ns |",
-                   "|---:|---:|---:|---:|---:|"]
+                   f"| Step | 读页 | 主机读取字节 | HBFSim ns | rounds 估算 ns（`{reference}`） | 理想 HBF ns |",
+                   "|---:|---:|---:|---:|---:|---:|"]
         for row in h_steps:
             if row["step"] == -1:
-                report.append(f"| −1（prefill 写，不计入读） | 0 | {row['hbfsim_ns']:.1f} | — | — |")
+                report.append(f"| −1（prefill 写，不计入读） | 0 | 0 | {row['hbfsim_ns']:.1f} | — | — |")
                 continue
             est_r = est_by_step.get(row["step"], {})
             est_ns = est_r.get(reference)
             bound_ns = est_r.get("bound_ns")
+            transfer = est_r.get("page_bytes" if read_unit == "page" else "burst_bytes")
             report.append(
-                f"| {row['step']} | {row['read_pages']} | {row['hbfsim_ns']:.1f} | "
+                f"| {row['step']} | {row['read_pages']} | {fixed(transfer, 0)} | {row['hbfsim_ns']:.1f} | "
                 f"{'—' if est_ns is None else f'{est_ns:.0f}'} | "
                 f"{'—' if bound_ns is None else f'{bound_ns:.0f}'} |"
             )

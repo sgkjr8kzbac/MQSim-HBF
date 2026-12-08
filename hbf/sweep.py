@@ -153,23 +153,42 @@ def load_grid(text):
     if seeds is not None and (not isinstance(seeds, list) or not seeds
                               or not all(type(seed) is int for seed in seeds)):
         raise ValueError("seeds must be a non-empty list of integers")
-    zip_keys = {key for entry in zipped for key in entry}
-    if set(vary) & zip_keys:
-        raise ValueError(f"Keys in both vary and zip: {', '.join(sorted(set(vary) & zip_keys))}")
-    if seeds is not None and "seed" in set(vary) | zip_keys:
-        raise ValueError("Give the seed in seeds or in vary/zip, not both")
-    tool_name = grid.get("tool") or "analysis"
     tool = tool_of(grid)
+    tool_name = grid.get("tool") or "analysis"
     options = tool.parser()._option_string_actions
-    for key in set(base) | set(vary) | zip_keys:
-        if not isinstance(key, str):
-            raise ValueError(f"Unknown option {key!r}: keys must be strings")
-        opt_key = resolve_grid_key(key, tool_name)
+    validated = {"tool": tool_name, "base": base, "vary": vary, "zip": zipped, "seeds": seeds}
+    base_axis, vary_axis, zip_axes = _canonical_axes(validated, tool_name)
+    for opt_key in dict.fromkeys(key for axis in (base_axis, vary_axis, *zip_axes) for key in axis):
         if opt_key in tool.reserved:
-            raise ValueError(f"{key} is set by the sweep")
+            raise ValueError(f"{opt_key} is set by the sweep")
         if flag(opt_key) not in options:
-            raise ValueError(f"Unknown option {key!r}: use config keys or {tool.module} long options with _ for -")
-    return {"tool": tool_name, "base": base, "vary": vary, "zip": zipped, "seeds": seeds}
+            raise ValueError(f"Unknown option {opt_key!r}: use config keys or {tool.module} long options with _ for -")
+    return validated
+
+
+def _canonical_options(values, tool_name):
+    """Map each parameter to the original label and value in this grid section."""
+    options = {}
+    for label, value in values.items():
+        if not isinstance(label, str):
+            raise ValueError(f"Unknown option {label!r}: keys must be strings")
+        key = resolve_grid_key(label, tool_name).replace("-", "_")
+        if key in options:
+            raise ValueError(f"Options {options[key][0]!r} and {label!r} both define {key!r}")
+        options[key] = (label, value)
+    return options
+
+
+def _canonical_axes(grid, tool_name):
+    base, vary = (_canonical_options(grid[key], tool_name) for key in ("base", "vary"))
+    zipped = [_canonical_options(entry, tool_name) for entry in grid["zip"]]
+    zip_keys = {key for entry in zipped for key in entry}
+    overlap = vary.keys() & zip_keys
+    if overlap:
+        raise ValueError(f"Keys in both vary and zip: {', '.join(sorted(overlap))}")
+    if grid["seeds"] is not None and "seed" in vary.keys() | zip_keys:
+        raise ValueError("Give the seed in seeds or in vary/zip, not both")
+    return base, vary, zipped
 
 
 def flag(key):
@@ -179,15 +198,20 @@ def flag(key):
 def expand(grid):
     """Runs as (params, varied) pairs: product of vary, times each zip entry, times each seed."""
     tool_name = grid.get("tool") or "analysis"
+    base_axis, vary, zipped = _canonical_axes(grid, tool_name)
+    base = {k: v for k, (_, v) in base_axis.items()}
+    labels = {"seed": "seed"}
+    for axis in (vary, *zipped):
+        for key, (label, _) in axis.items():
+            labels.setdefault(key, label)
     seeds = [{"seed": seed} for seed in grid["seeds"]] if grid["seeds"] is not None else [{}]
     runs = []
-    for values in itertools.product(*grid["vary"].values()):
-        for entry in grid["zip"] or [{}]:
+    for values in itertools.product(*(v for _, v in vary.values())):
+        for entry in zipped or [{}]:
             for seed in seeds:
-                varied = dict(zip(grid["vary"], values)) | entry | seed
-                raw = grid["base"] | varied
-                params = {resolve_grid_key(k, tool_name): v for k, v in raw.items()}
-                runs.append((params, varied))
+                varied = dict(zip(vary, values)) | {k: v for k, (_, v) in entry.items()} | seed
+                params = base | varied
+                runs.append((params, {labels[k]: params[k] for k in varied}))
     return runs
 
 
@@ -217,6 +241,8 @@ def to_argv(params, join_lists=False):
 
 def cell(value):
     """Summary cell of a varied value: scalars as they are, anything else as JSON."""
+    if isinstance(value, Path):
+        return str(value)
     return value if value is None or isinstance(value, (str, int, float)) else json.dumps(value)
 
 
@@ -323,6 +349,12 @@ def run_one(task, tool_name="analysis"):
     try:
         args = parser.parse_args(argv)
         row["seed"] = args.seed
+        for label in varied.keys() - {"seed"}:
+            option = flag(resolve_grid_key(label, tool_name))
+            dest = parser._option_string_actions[option].dest
+            # The raw dictionary/list is already the portable representation of structured CLI values.
+            if not isinstance(varied[label], (dict, list)):
+                row[label] = cell(getattr(args, dest))
         tool.check(args)
         run = tool.configure(args)
     except (OSError, TypeError, ValueError) as error:  # as hbf.cli.main

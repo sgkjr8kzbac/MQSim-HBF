@@ -173,7 +173,17 @@ def config_to_run_argv(config):
     """Translate a structured config dict into CLI argv tokens for ``hbf run``."""
     argv = []
     key_map = _run_key_map()
-    for dotted, value in flatten_config(config).items():
+    flat = flatten_config(config)
+    # Resolved artifacts group generation and protocol flags, and allow flat overrides.
+    for section in ("trace.generation", "trace.protocol"):
+        for key, value in (flat.pop(section, None) or {}).items():
+            flat.setdefault(f"trace.{key}", value)
+    for dotted, value in flat.items():
+        if dotted in ("device.channels", "device.chips", "device.dies", "device.address_map",
+                      "trace.shared_link_gb_s", "trace.channels", "trace.channel_groups"):
+            continue
+        if dotted == "placement.alloc" and value == "layer_major":
+            continue
         if dotted == "backend.name":
             if value in ("rounds", "mqsim", "hbfsim"):
                 argv += ["--backend", value]
@@ -188,12 +198,12 @@ def config_to_run_argv(config):
             elif value is not None:
                 raise ValueError(f"backend.hbfsim_die_blocking must be a boolean, got {value!r}")
             continue
-        if dotted.startswith("lifetime."):
+        if dotted.startswith("lifetime.") or (dotted in ("ext.system", "ext.kv_terms") and value is None):
             continue
         if dotted not in key_map:
             raise ValueError(f"Unknown config key {dotted!r} for run")
         opt = key_map[dotted]
-        if isinstance(value, list) and opt in tuple_flags(BatchSpec):
+        if isinstance(value, list) and opt in (*tuple_flags(BatchSpec), "contexts", "generated", "full_tensors"):
             value = ",".join(str(item) for item in value)
         argv += _option_argv(opt, value)
     return argv
@@ -268,100 +278,121 @@ def _resolved_system_ext(gpu_name, options, *, selection=None):
 def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, physical, tensors,
                         plane_groups, prefill_layout, protocol, system, kv_format, requests,
                         check_writes, kv_spec, backend_name, *, hbfsim_die_blocking=None,
-                        hbfsim_event_timing=False, hbfsim_speed_grade=None, hbfsim_submit=None):
-    """Build the structured resolved config dict written to ``config.json`` for every run."""
+                        hbfsim_event_timing=False, hbfsim_speed_grade=None, hbfsim_submit=None,
+                        topology=None, model=None, stacks=1, batch=None, kv_format_arg=None, kv_spec_arg=None,
+                        density_arg=None, weights=None, hbf_write=False, write_order=None):
+    """Build the resolved CLI configuration written to a snapshot's config.json."""
     from dataclasses import asdict
-    from .device.config import topology_name
+    from .device.config import load, topology_name
+    from .frontend.kv.tensors import _tensor_meta
+    from .models import load_model
+
     generation = generation or {}
-    placed = requests if isinstance(requests, BatchSpec) else None  # request placement (BatchSpec)
-    emulated = requests if isinstance(requests, tuple) else None    # --batch emulation (per stack, heads)
+    placed = requests if isinstance(requests, BatchSpec) else None
+    emulated = requests if isinstance(requests, tuple) else None
 
-    def placement(field, default):
-        return default if placed is None else getattr(placed, field)
+    def named_spec(spec, loader):
+        if spec is None:
+            return None
+        try:
+            if loader(spec.name) == spec:
+                return spec.name
+        except ValueError:
+            pass
+        return asdict(spec)
 
+    def parameterized(spec):
+        params = ",".join(f"{key}={value}" for key, value in spec.params.items())
+        return f"{spec.name}:{params}" if params else spec.name
+
+    system_ext = None
     if system:
-        heads, batch = system["heads"], system["batch"]
+        from .ext.system.gpu import load_gpu
+        heads, local_batch, model, stacks = system["heads"], system["analysis_batch"], system["model"], system["stacks"]
+        batch = system["batch"]
+        system_ext = _resolved_system_ext(
+            named_spec(system["gpu"], load_gpu), system["options"], selection=system["selection"],
+        )
     elif emulated is not None:
-        heads, batch = emulated[1], emulated[0]
+        heads, local_batch = emulated[1], emulated[0]
     elif placed is not None:
-        heads, batch = shape.kv_heads // max(1, len(placed.requests)), len(placed.requests)
+        local_batch = len(placed.requests)
+        heads = shape.kv_heads // local_batch
     else:
-        heads, batch = shape.kv_heads, 1
+        heads, local_batch = shape.kv_heads, 1
+    if batch is None:
+        batch = local_batch * stacks
+    if not system and weights is not None and weights.weights != "hbm":
+        system_ext = {key: value for key, value in asdict(weights).items() if value is not None}
+
+    topology = topology or topology_name(cfg)
+    device = {"topology": topology, "channels": cfg.channels, "chips": cfg.chips, "dies": cfg.dies,
+              "address_map": cfg.address_map}
+    default_device = load(topology) if backend_name == "hbfsim" else None
+    for key in ("planes", "plane_rule", "read_plane_ns", "coalesce_ns", "cache_read", "aggregate_gb_s",
+                "read_ns", "program_ns", "erase_ns", "pages_per_block", "blocks_per_plane", "batch_pages"):
+        value = getattr(cfg, key)
+        if default_device is None or getattr(default_device, key) != value:
+            device[key] = value
+
+    if kv_format is not None and kv_format_arg is None:
+        kv_format_arg = parameterized(kv_format)
+    if kv_spec is not None and kv_spec_arg is None and not (model is not None and model.layer_pattern):
+        kv_spec_arg = parameterized(kv_spec)
+    trace_protocol = {} if protocol is None else asdict(protocol)
+    trace_protocol.pop("shared_link_gb_s", None)
+    placement = {"batch": batch, "stacks": stacks, "alloc": "layer_major", "check_writes": check_writes}
+    if placed is not None:
+        placement.update(
+            {key.removeprefix("placement."): getattr(placed, "allocation" if flag == "alloc" else flag)
+             for key, flag in config_keys(BatchSpec, "placement").items() if key.startswith("placement.")}
+        )
+        placement.update(contexts=[r.prompt for r in placed.requests], generated=[r.generated for r in placed.requests])
+        placement["lifetime_bucket_bounds"] = list(placement["lifetime_bucket_bounds"])
+
+    backend = {"name": backend_name, "hbf_write": hbf_write, "write_order": write_order}
+    if backend_name == "hbfsim":
+        backend.update(hbfsim_event_timing=hbfsim_event_timing, hbfsim_speed_grade=hbfsim_speed_grade,
+                       hbfsim_die_blocking=hbfsim_die_blocking)
+        if hbfsim_submit is not None:
+            submit, inflight, refill = hbfsim_submit
+            backend["hbfsim_submit"] = submit
+            if submit == "refill":
+                backend.update(hbfsim_inflight_pages=inflight, hbfsim_refill_pages=refill)
+
     return {
-        "device": {
-            "topology": topology_name(cfg),
-            "channels": cfg.channels,
-            "chips": cfg.chips,
-            "dies": cfg.dies,
-            "planes": cfg.planes,
-            "address_map": cfg.address_map,
-            "plane_rule": cfg.plane_rule,
-            "read_plane_ns": cfg.read_plane_ns,
-            "coalesce_ns": cfg.coalesce_ns,
-            "cache_read": cfg.cache_read,
-            "aggregate_gb_s": cfg.aggregate_gb_s,
-            "read_ns": cfg.read_ns,
-            "program_ns": cfg.program_ns,
-            "erase_ns": cfg.erase_ns,
-            "pages_per_block": cfg.pages_per_block,
-            "blocks_per_plane": cfg.blocks_per_plane,
-            "batch_pages": cfg.batch_pages,
-        },
+        "device": device,
         "trace": {
-            "mode": mode if input_csv is None else None,
-            "access_csv": str(input_csv) if input_csv else None,
+            "mode": mode,
+            "access_csv": str(Path(input_csv).resolve()) if input_csv else None,
             "physical": physical,
             "prefill": bool(prefill_layout),
             "plane_groups": list(plane_groups),
-            "protocol": None if protocol is None else asdict(protocol),
-            "generation": {k: v for k, v in generation.items()
-                           if k not in ("select_static", "reuse", "query_groups", "full_tensors",
-                                        "channel_groups", "channels")},
+            "protocol": trace_protocol or None,
+            "generation": {k: v for k, v in generation.items() if f"trace.{k}" in RUN_KEY_MAP},
         },
         "kv": {
-            "model": system["model"].name if system else None,
+            "model": named_spec(model, load_model),
             "layers": shape.layers,
             "heads": heads,
             "head_dim": shape.head_dim,
             "context": shape.context,
             "layout": layout_name,
-            "format": kv_format.name if kv_format else None,
+            "format": kv_format_arg,
+            "density": density_arg if kv_format is not None else None,
+            "tensors": ([_tensor_meta(spec) for spec in tensors]
+                        if tensors is not None and kv_format is None else None),
         },
-        "placement": {
-            "batch": batch,
-            "stacks": system["stacks"] if system else 1,
-            # The plain Phase A layout keeps its historical label in serialized metadata.
-            "alloc": placement("allocation", "layer_major"),
-            "partition": placement("partition", "none"),
-            "align": placement("align", "stagger"),
-            "flush_order": placement("flush_order", "rotate"),
-            "check_writes": check_writes,
-        },
-        "backend": (
-            {"name": backend_name, "hbfsim_die_blocking": bool(hbfsim_die_blocking)}
-            if backend_name == "hbfsim" and hbfsim_die_blocking is not None
-            else {"name": backend_name}
-        ) | ({"hbfsim_event_timing": True} if hbfsim_event_timing else {}) |
-        ({"hbfsim_speed_grade": hbfsim_speed_grade} if hbfsim_speed_grade is not None else {}) |
-        ({} if hbfsim_submit is None else {
-            "hbfsim_submit": hbfsim_submit[0],
-            **({"hbfsim_inflight_pages": hbfsim_submit[1], "hbfsim_refill_pages": hbfsim_submit[2]}
-               if hbfsim_submit[0] == "refill" else {}),
-        }),
+        "placement": placement,
+        "backend": backend,
         "ext": {
-            "system": None if system is None else _resolved_system_ext(
-                system["gpu"].name, system["options"], selection=system["selection"],
-            ),
+            "system": system_ext,
             "kv_terms": {
-                "kv_spec": kv_spec.name if kv_spec is not None else None,
+                "kv_spec": kv_spec_arg,
                 "select_static": bool(generation.get("select_static", False)),
                 "reuse": generation.get("reuse", 0.0),
                 "query_groups": generation.get("query_groups", 1),
                 "full_tensors": generation.get("full_tensors"),
-                "frontiers": placement("frontiers", "single"),
-                "prefix_tokens": placement("prefix_tokens", 0),
-                "prefix_groups": placement("prefix_groups", 1),
-                "prefix_reads": placement("prefix_reads", "coalesced"),
             },
         },
     }

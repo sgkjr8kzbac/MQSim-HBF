@@ -110,9 +110,10 @@ def test_system_model_in_the_pipeline(tmp_path):
     assert meta["shape"] == {"layers": 32, "kv_heads": 16, "head_dim": 128, "context": 4096}
     system = meta["system"]
     assert (system["batch"], system["stacks"], system["analysis_batch"], system["selection"]) == (4, 2, 2, "static")
-    per_head = (2 * 31 + 2 * 16) * 4096 + 2 * 128 * 256  # K, V 31 pages and K_qp, V_qp 16 pages; residual in HBM
+    hbm_per_head = 2 * (128 * 256 + 128 * 16)  # BF16 residual and incomplete scale/zero pages
+    per_head = (2 * 31 + 2 * 15) * 4096 + hbm_per_head
     assert system["kv_bytes_per_request"] == per_head * 32 * 8
-    assert system["hbm_tier_bytes_per_request"] == 2 * 128 * 256 * 32 * 8
+    assert system["hbm_tier_bytes_per_request"] == hbm_per_head * 32 * 8
     (step,) = csv.DictReader((out / "system_steps.csv").open())
     assert float(step["tpot_hbf_est_ns"]) > float(step["tpot_hbf_bound_ns"]) > 0
     layers = list(csv.DictReader((out / "analysis_layers.csv").open()))
@@ -254,6 +255,20 @@ def test_fused_quantization_rows():
             parse_format(text, 128)
     assert parse_format("kivi2:fused=1", 128).tensors[1].name == "K_res"  # the HBM residual stays apart
 
+
+def test_padded_int4_separates_payload_and_burst_offsets():
+    cfg = load("ocp")
+    (spec,) = parse_format("int4:fused=1,pow2=1", 128).tensors
+    layout = LAYOUTS["layer_contiguous"](cfg, Shape(1, 1, 128, 16), tensors=(spec,))
+    demand = [Access(0, 0, 0, spec.name, "R", 0, 16, spec.bits)]
+    (pages,) = iter_layer_pages(cfg, layout, demand)
+    assert pages.useful.tolist() == [16 * 136]
+    assert pages.burst.tolist() == [16 * 192]
+    assert pages.runs.tolist() == [16]
+    assert int(pages.burst_mask[0]) == 0x7777777777777777
+    assert cfg.page_bytes / pages.useful[0] == pytest.approx(1.88, abs=.01)
+    (row,), _ = analyze_accesses(cfg, layout, demand, timing=True)
+    assert row["useful_bytes"] == 16 * 136
 
 @pytest.mark.parametrize("name,per_block", [("kivi2:residual=0", 4.0), ("kivi2:residual=0,fused=1,pow2=1", 1.0),
                                             ("kivi2:residual=0,fused=1", 28 / 21)])

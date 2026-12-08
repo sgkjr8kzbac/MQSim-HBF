@@ -73,7 +73,7 @@ def fuse(tensors, k_dims, d, pow2):
     row = sum(spec.token_bytes for spec in body)
     size = 1 << (row - 1).bit_length() if pow2 else row
     fused = TensorSpec("KV", 8, size, body[0].window, attn_dims=k_dims + d, logical_dims=k_dims + d,
-                       dequant_ops=INT_DEQUANT_OPS)
+                       dequant_ops=INT_DEQUANT_OPS, payload_bytes=row if size != row else None)
     note = (f"量化参数与数据同页：K、V 与两组 scale/zero 合成一行 {row} B"
             + (f"，补齐到 {size} B（2 的幂，2 的幂选择块对齐页边界）" if size != row else "（行不整除页时页尾留空）"))
     return (fused,) + tuple(spec for spec in tensors if spec.tier != "hbf"), note

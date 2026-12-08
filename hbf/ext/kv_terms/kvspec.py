@@ -23,7 +23,7 @@ the kept tokens' positions are not.
 from dataclasses import dataclass, field, replace
 
 from ...frontend.kv.layouts import Layout, decode_region
-from ...frontend.kv.placement import _clamp_window, _peak_live_owners, _striped_gap
+from ...frontend.kv.placement import _clamp_window, _copy_spans, _peak_copy_bytes, _striped_gap
 from ...frontend.kv.tensors import TensorSpec
 from ...lifetime.geometry import row_burst_bytes, shared_read_load
 
@@ -345,7 +345,8 @@ class GroupedLayout(Layout):
         self.shape, self.base, self.spec, self.requests = shape, base, spec, requests
         per_request = shape.kv_heads // requests
         flat, reads = [], {}  # reads[name] = (layers read, stored layers, heads, owner of each layer)
-        self.copy_owners = {}  # HBM copy tensor -> number of owner layers it copies
+        self.copy_spans = {}  # HBM copy tensor -> producer/last-consumer spans
+        self.copy_layers = {}  # HBF source tensor -> layers that produce a copy
         for group in spec.groups:
             if max(group.layers) >= shape.layers:
                 raise ValueError(f"Group {group.name} names layer {max(group.layers)} of a {shape.layers}-layer model")
@@ -371,7 +372,8 @@ class GroupedLayout(Layout):
                 copy = replace(spec_, name=f"{spec_.name}_copy", tier="hbm")
                 flat.append(copy)
                 reads[copy.name] = (tuple(owner), (), heads, {})
-                self.copy_owners[copy.name] = _peak_live_owners(group.alias)
+                self.copy_spans[copy.name] = _copy_spans(group.alias)
+                self.copy_layers[spec_.name] = frozenset(owner.values())
         names = [s.name for s in flat]
         if not flat or len(set(names)) != len(names):
             raise ValueError("A KV spec needs uniquely named tensors")
@@ -422,6 +424,9 @@ class GroupedLayout(Layout):
     def reads(self, layer, name, head):
         return head in self._present.get((layer, name), ())
 
+    def copies_to_hbm(self, layer, name):
+        return layer in self.copy_layers.get(name, ())
+
     def lpa(self, layer, head, t, block):
         start = int(self._start_table[layer, t, head])
         if start < 0 or not 0 <= block < self.block_counts[t]:
@@ -439,17 +444,28 @@ class GroupedLayout(Layout):
         and HBM footprint under HBF (permanent HBM-tier tensors plus peak live staging copies for
         ``reuse="hbm"``)."""
         hbf = self.pages * cfg.page_bytes
-        hbm_stored = hbm_copies = 0
+        hbm_stored = 0
+        copy_sizes = []
         for s in self.hbm_tensors:
             _, stored, heads, _ = self.read_map[s.name]
             lo, hi = self.windows[s.name]
             size = len(heads) * (hi - lo) * s.token_bytes
-            if s.name in self.copy_owners:
-                hbm_copies += self.copy_owners[s.name] * size
+            if s.name in self.copy_spans:
+                copy_sizes.append((self.copy_spans[s.name], size))
             else:
                 hbm_stored += len(stored) * size
-        return {"kv_bytes_per_request": round((hbf + hbm_stored) / self.requests),
-                "hbm_tier_bytes_per_request": round((hbm_stored + hbm_copies) / self.requests)}
+        hbm_copies = int(_peak_copy_bytes(copy_sizes, self.shape.layers)) if copy_sizes else 0
+        result = {"kv_bytes_per_request": round((hbf + hbm_stored) / self.requests),
+                  "hbm_tier_bytes_per_request": round((hbm_stored + hbm_copies) / self.requests)}
+        if copy_sizes:
+            copy_writes = [0] * self.shape.layers
+            for name, producers in self.copy_layers.items():
+                lo, hi = self.windows[name]
+                size = len(self.read_map[name][2]) * (hi - lo) * self.specs[name].useful_token_bytes
+                for layer in producers:
+                    copy_writes[layer] += size
+            result.update(hbm_resident_bytes=hbm_stored + hbm_copies, hbm_reuse_write_bytes_by_layer=copy_writes)
+        return result
 
 
 def layer_head_specs(layout, layer):
@@ -772,7 +788,8 @@ class _GeoEntry:
     head_range: tuple
     heads: int
     reuse: str
-    peak_copies: int
+    copy_spans: tuple
+    copy_layers: frozenset
     tpp: int
     sliding: bool
 
@@ -807,9 +824,9 @@ class KVGeometry:
             stored_layers = tuple(l for l in group.layers if l not in owner_map)
             consumer_layers = frozenset(owner_map)
             group_window = (0, group.budget) if group.budget is not None else group.window
-            peak_copies = _peak_live_owners(group.alias) if (group.reuse == "hbm" and consumer_layers) else 0
             for base_spec in group_tensors:
                 tier = group.tier or base_spec.tier
+                copy_spans = _copy_spans(group.alias) if tier == "hbf" and group.reuse == "hbm" else ()
                 tpp = page_bytes // base_spec.token_bytes if tier == "hbf" else 0
                 if tier == "hbf" and tpp < 1:
                     raise ValueError(f"Tensor {group.name}_{base_spec.name} row exceeds {page_bytes} B page")
@@ -820,7 +837,8 @@ class KVGeometry:
                     name=f"{group.name}_{base_spec.name}", spec=base_spec, group_window=group_window,
                     tier=tier, layers=group.layers, stored_layers=stored_layers,
                     consumer_layers=consumer_layers, head_range=head_range, heads=g_heads,
-                    reuse=group.reuse, peak_copies=peak_copies, tpp=tpp,
+                    reuse=group.reuse, copy_spans=copy_spans, tpp=tpp,
+                    copy_layers=frozenset(owner for owner, _ in copy_spans),
                     sliding=_is_sliding(base_spec.window, group_window),
                 ))
         self._entries = tuple(entries)
@@ -953,18 +971,24 @@ class KVGeometry:
         """Mean HBF pages sensed per layer, summed over requests."""
         return float(self.per_request_row_pages(ctx, role_share).sum())
 
-    def hbm_bytes(self, ctx):
+    def hbm_bytes(self, ctx, *, hbm_tokens=None):
         """HBM-tier KV bytes per request (permanent HBM tensors plus peak live ``reuse="hbm"`` copies)."""
         np = __import__("numpy")
         ctx = np.asarray(ctx, dtype=np.int64)
         total = np.zeros_like(ctx)
+        copies = []
         for e in self._entries:
             if e.tier == "hbm":
                 lo, hi = _combined_bounds(e.spec.window, e.group_window, ctx)
                 total += len(e.stored_layers) * e.heads * (hi - lo) * e.spec.token_bytes
-            elif e.peak_copies:
-                lo, hi = _combined_bounds(e.spec.window, e.group_window, ctx)
-                total += e.peak_copies * e.heads * (hi - lo) * e.spec.token_bytes
+            else:
+                if hbm_tokens is not None:
+                    total += len(e.stored_layers) * e.heads * np.asarray(hbm_tokens) * e.spec.token_bytes
+                if e.copy_spans:
+                    lo, hi = _combined_bounds(e.spec.window, e.group_window, ctx)
+                    copies.append((e.copy_spans, e.heads * (hi - lo) * e.spec.token_bytes))
+        if copies:
+            total += _peak_copy_bytes(copies, self.layers)
         return total
 
     def partial_pages(self):
@@ -989,7 +1013,7 @@ class KVGeometry:
 
         out = []
         for l in range(self.layers):
-            burst = hbm = elements = hbf_elements = dequant = 0.0
+            burst = hbm = elements = hbf_elements = dequant = copy_writes = 0.0
             by_heads = {}
             for e in self._layer_entries[l]:
                 lo, hi = bounds_of(e)
@@ -998,6 +1022,8 @@ class KVGeometry:
                 on_hbf = e.tier == "hbf" and not (l in e.consumer_layers and e.reuse == "hbm")
                 if on_hbf:
                     burst += e.heads * float(np.sum(row_burst_bytes(tokens, e.tpp, e.spec.token_bytes)))
+                    if l in e.copy_layers:
+                        copy_writes += e.heads * tok_sum * e.spec.useful_token_bytes
                     if e.spec.role == "data":
                         hbf_elements += e.heads * tok_sum * e.spec.logical
                     if extra_sum:
@@ -1017,6 +1043,8 @@ class KVGeometry:
                     attended += (hi_h - lo_h) * float(np.sum(union))
             out.append({"burst_bytes": burst, "hbm_bytes": hbm, "attended_tokens": attended,
                         "attended_elements": elements, "hbf_elements": hbf_elements, "dequant_ops": dequant})
+            if copy_writes:
+                out[-1]["hbm_reuse_write_bytes"] = copy_writes
         return out
 
     def demand(self, ctx, hbm_tokens=None):

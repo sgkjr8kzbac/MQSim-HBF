@@ -233,13 +233,24 @@ def _compose_window(own, group):
     return (lo, hi)
 
 
-def _peak_live_owners(alias):
-    """Peak number of simultaneously live aliased owners during layer-by-layer execution."""
+def _copy_spans(alias):
+    """Inclusive layer span from each producer through its last consumer."""
     spans = {}
     for consumer, owner in alias:
-        lo, hi = spans.get(owner, (owner, owner))
-        spans[owner] = (min(lo, consumer), max(hi, consumer))
-    return max((sum(lo <= point <= hi for lo, hi in spans.values()) for point, _ in spans.values()), default=0)
+        if consumer < owner:
+            raise ValueError("reuse='hbm' requires the producer to precede its consumers")
+        spans[owner] = max(spans.get(owner, owner), consumer)
+    return tuple(spans.items())
+
+
+def _peak_copy_bytes(copies, layers):
+    """Peak concurrent residency across copy spans, including the last consumer layer."""
+    changes = [0] * (layers + 1)
+    for spans, size in copies:
+        for start, end in spans:
+            changes[start] = changes[start] + size
+            changes[end + 1] = changes[end + 1] - size
+    return np.max(np.cumsum(np.broadcast_arrays(*changes), axis=0), axis=0)
 
 
 def _striped_gap(units, counts):
@@ -276,6 +287,7 @@ class _TensorPlacement:
     own_window: tuple | None
     group_window: tuple | None
     short_lived: bool
+    copy_layers: frozenset = frozenset()
 
 
 def _compile_tensors(shape, tensors, kv_spec):
@@ -394,7 +406,7 @@ class PageTableLayout(Layout):
         self.spec, self.heads = spec, shape.kv_heads
         contexts = [r.context for r in spec.requests]
         max_ctx = max(contexts)
-        all_tensors, hbf_tensors, hbm_tensors, hbf_meta, hbm_meta, copy_owners = _compile_tensors(
+        all_tensors, hbf_tensors, hbm_tensors, hbf_meta, hbm_meta, copy_spans = _compile_tensors(
             shape, tensors, spec.kv_spec)
         if not hbf_tensors:
             raise ValueError("At least one tensor must be stored on HBF")
@@ -416,7 +428,8 @@ class PageTableLayout(Layout):
         self.windows = {s.name: (0, max_ctx) for s in all_tensors}
         self.window_starts = (0,) * len(hbf_tensors)
         self._hbm_meta = hbm_meta
-        self._copy_owners = copy_owners
+        self._hbf_meta = {m.spec.name: m for m in hbf_meta}
+        self._copy_spans = copy_spans
         self._present = {}
         for m in hbf_meta:
             hset = frozenset(m.heads)
@@ -466,23 +479,49 @@ class PageTableLayout(Layout):
             return _window_at(own, group, context)
         return _clamp_window(self.specs[name].window, context)
 
+    def tensor_window(self, r, name):
+        """Logical window, including tokens still in HBM while their HBF page fills."""
+        m = self._hbf_meta.get(name)
+        if m is None:
+            return self.hbm_window(r, name)
+        return _window_at(m.own_window, m.group_window, self.spec.requests[r].context)
+
+    def copies_to_hbm(self, layer, name):
+        return layer in self._hbf_meta[name].copy_layers
+
     def request_bytes(self, cfg):
         """Stored KV per request (all tiers; HBF pages deduplicated across aliases/prefixes) and HBM footprint."""
         count = len(self.spec.requests)
         hbf = len(self.snapshot.live_lpas()) * cfg.page_bytes
-        hbm_stored = hbm_copies = 0
+        hbm_stored = 0
+        copy_sizes = []
+        copy_writes = [0] * self.shape.layers
+        for t, s in enumerate(self.tensors):
+            m = self._hbf_meta[s.name]
+            for r in range(count):
+                lo, hi = self.tensor_window(r, s.name)
+                full_lo, full_hi = self.request_window(r, t)
+                tail = max(0, hi - max(lo, full_hi))
+                hbm_stored += len(m.stored_layers) * len(m.heads) * tail * s.token_bytes
+                for layer in m.copy_layers:
+                    copy_writes[layer] += max(0, hi - lo) * len(m.heads) * s.useful_token_bytes
         for s in self.hbm_tensors:
             _, stored_layers, heads, own, group = self._hbm_meta[s.name]
+            size = 0
             for request in self.spec.requests:
                 lo, hi = _window_at(own, group, request.context)
-                width = max(0, hi - lo)
-                size = len(heads) * width * s.token_bytes
-                if s.name in self._copy_owners:
-                    hbm_copies += self._copy_owners[s.name] * size
-                else:
-                    hbm_stored += len(stored_layers) * size
-        return {"kv_bytes_per_request": round((hbf + hbm_stored) / count),
-                "hbm_tier_bytes_per_request": round((hbm_stored + hbm_copies) / count)}
+                size += len(heads) * max(0, hi - lo) * s.token_bytes
+            if s.name in self._copy_spans:
+                copy_sizes.append((self._copy_spans[s.name], size))
+            else:
+                hbm_stored += len(stored_layers) * size
+        hbm_copies = int(_peak_copy_bytes(copy_sizes, self.shape.layers)) if copy_sizes else 0
+        result = {"kv_bytes_per_request": round((hbf + hbm_stored) / count),
+                  "hbm_tier_bytes_per_request": round((hbm_stored + hbm_copies) / count)}
+        if copy_sizes:
+            result["hbm_resident_bytes"] = hbm_stored + hbm_copies
+            result["hbm_reuse_write_bytes_by_layer"] = copy_writes
+        return result
 
     def lpa(self, layer, head, t, block):
         return int(self.lpa_array(layer, np.array([head]), np.array([t]), np.array([block]))[0])
@@ -1234,33 +1273,44 @@ def check_write_order(cfg, lpas, *, dead_lpas=None, live_lpas=None, partition="n
 
 def generate_batch(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, select_tokens=16):
     """Reads of a placed batch: ``dense``, ``uniform_tokens`` or ``sink_recent`` per request, over each
-    request's live full pages (see ``generate``; the draw order is step, layer, request, head)."""
+    request's logical KV (the draw order is step, layer, request, head)."""
     if mode not in ("dense", "uniform_tokens", "sink_recent"):
         raise ValueError("A placed batch supports the dense, uniform_tokens and sink_recent modes")
     rng = Random(seed)
     heads, spec = layout.heads, layout.spec
-    grouped = spec.kv_spec is not None
     always = [spec_t for spec_t in layout.all_tensors if spec_t.role == "meta" or spec_t.tier == "hbm"]
+    selective = [spec_t for spec_t in layout.tensors if spec_t.role != "meta"]
+    windows = [{s.name: layout.tensor_window(r, s.name) for s in layout.all_tensors}
+               for r in range(len(spec.requests))]
+    full = [{s.name: layout.request_window(r, t) for t, s in enumerate(layout.tensors)}
+            for r in range(len(spec.requests))]
     for step in range(steps):
         for layer in range(layout.shape.layers):
             for r, request in enumerate(spec.requests):
                 context = request.context
-                windows = {spec_t.name: layout.request_window(r, layout.index[spec_t.name])
-                           for spec_t in layout.tensors}
                 for h in range(heads):
                     head = r * heads + h
-                    if grouped:
-                        hbf_specs = [s for s in layout.tensors if s.role != "meta" and layout.reads(layer, s.name, head)]
-                        always_specs = [s for s in always if layout.reads(layer, s.name, head)]
-                        if not hbf_specs and not always_specs:
-                            continue
-                    else:
-                        hbf_specs = [s for s in layout.tensors if s.role != "meta"]
-                        always_specs = always
+                    hbf_specs = [s for s in selective if layout.reads(layer, s.name, head)]
+                    always_specs = [s for s in always if layout.reads(layer, s.name, head)]
+                    if not hbf_specs and not always_specs:
+                        continue
 
-                    def clipped(spec_t, lo, hi):
-                        lo, hi = max(lo, windows[spec_t.name][0]), min(hi, windows[spec_t.name][1])
-                        return [Access(step, layer, head, spec_t.name, "R", lo, hi, spec_t.bits)] if lo < hi else []
+                    def clipped(spec_t, lo, hi, attend=True):
+                        name = spec_t.name
+                        start, end = windows[r][name]
+                        lo, hi = max(lo, start), min(hi, end)
+                        if lo >= hi:
+                            return
+                        if spec_t.tier == "hbm":
+                            yield Access(step, layer, head, name, "R", lo, hi, spec_t.bits, attend)
+                            return
+                        full_lo, full_hi = full[r][name]
+                        page_lo, page_hi = max(lo, full_lo), min(hi, full_hi)
+                        if page_lo < page_hi:
+                            yield Access(step, layer, head, name, "R", page_lo, page_hi, spec_t.bits, attend)
+                        tail_lo = max(lo, full_hi)
+                        if tail_lo < hi:
+                            yield Access(step, layer, head, name, "H", tail_lo, hi, spec_t.bits, attend)
 
                     if mode == "dense":
                         for spec_t in hbf_specs:
@@ -1279,9 +1329,8 @@ def generate_batch(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, 
                                 yield from clipped(spec_t, 0, sink)
                             yield from clipped(spec_t, context - recent, context)
                     for spec_t in always_specs:
-                        if spec_t.tier == "hbm":
-                            lo, hi = layout.hbm_window(r, spec_t.name)
-                        else:
-                            lo, hi = windows[spec_t.name]
-                        if lo < hi:
-                            yield Access(step, layer, head, spec_t.name, "R", lo, hi, spec_t.bits)
+                        yield from clipped(spec_t, 0, context)
+                    if mode != "dense":
+                        for spec_t in hbf_specs:
+                            if layout.copies_to_hbm(layer, spec_t.name):
+                                yield from clipped(spec_t, 0, context, attend=False)

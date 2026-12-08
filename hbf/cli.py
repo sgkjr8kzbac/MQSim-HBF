@@ -107,7 +107,7 @@ def build_run_parser(prog="python -m hbf run"):
     parser.add_argument("--read-burst", action="store_true",
                         help="analysis: the product supports burst reads (one command per contiguous run)")
     parser.add_argument("--read-unit", choices=READ_UNITS, default="page",
-                        help="analysis: read whole pages or only the 64 B units with wanted tokens")
+                        help="rounds and HBFSim: read whole pages or only the 64 B units with wanted tokens")
     parser.add_argument("--host-order", choices=HOST_ORDERS, default="fcfs",
                         help="analysis: fcfs queues a page's commands together (they hold credits during the "
                              "sense); trigger sends one 64 B read first and the rest as cache hits")
@@ -436,7 +436,8 @@ def configure(args):
             "hbf_write": args.hbf_write, "write_order": args.write_order,
             "weights": args.weights, "weight_hbf_frac": args.weight_hbf_frac,
             "weight_hbf_layers": args.weight_hbf_layers, "model": model, "stacks": args.stacks,
-            "backend": backend,
+            "backend": backend, "topology": args.topology, "batch": args.batch, "kv_format_arg": args.kv_format,
+            "kv_spec_arg": args.kv_spec, "density_arg": args.density,
             "hbfsim_die_blocking": True if die_blocking is None else bool(die_blocking),
             "hbfsim_event_timing": native, "hbfsim_speed_grade": args.hbfsim_speed_grade,
             "hbfsim_submit": args.hbfsim_submit or "refill", "hbfsim_inflight_pages": args.hbfsim_inflight_pages,

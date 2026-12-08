@@ -75,6 +75,7 @@ class TensorSpec:
       2-bit K and V plus their scales (``bits=8``, ``dims`` = bytes, ``logical_dims`` = d_k + d_v).
     * ``density`` - share of the window's tokens stored compacted in token order, in (0, 1]
       (default 1). Stored as ``1`` when full and a ``Fraction`` when < 1; numpy engine only.
+    * ``payload_bytes`` - useful bytes at the start of a padded row (unset: the full row stride).
     """
     name: str
     bits: int
@@ -86,6 +87,7 @@ class TensorSpec:
     attn_dims: int | None = None
     logical_dims: int | None = None
     density: Fraction | int = 1
+    payload_bytes: int | None = None
 
     def __post_init__(self):
         if (not isinstance(self.name, str) or not self.name.isidentifier()
@@ -106,11 +108,19 @@ class TensorSpec:
             raise ValueError(f"Tensor {self.name}: attn_dims must be a nonnegative integer")
         if self.logical_dims is not None and (type(self.logical_dims) is not int or self.logical_dims <= 0):
             raise ValueError(f"Tensor {self.name}: logical_dims must be a positive integer")
+        if self.payload_bytes is not None and (
+            type(self.payload_bytes) is not int or not 0 < self.payload_bytes <= self.token_bytes
+        ):
+            raise ValueError(f"Tensor {self.name}: payload_bytes must be within the row stride")
         object.__setattr__(self, "density", parse_density(self.density))
 
     @property
     def token_bytes(self):
         return self.dims * self.bits // 8
+
+    @property
+    def useful_token_bytes(self):
+        return self.token_bytes if self.payload_bytes is None else self.payload_bytes
 
     @property
     def attended_dims(self):
@@ -169,7 +179,7 @@ def parse_tensors(text):
     return tuple(TensorSpec(**item) for item in items)
 
 
-OPTIONAL_FIELDS = ("attn_dims", "logical_dims")  # left out of meta.json while unset, so older runs compare equal
+OPTIONAL_FIELDS = ("attn_dims", "logical_dims", "payload_bytes")
 
 
 def _tensor_meta(spec):

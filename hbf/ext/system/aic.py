@@ -958,12 +958,11 @@ def model_hbm_decode_attn_ns(
     kv_format: str | None,
     *,
     hbm_bw_scale: float = 1.0,
+    dense: bool = True,
 ) -> tuple[float | None, str | None]:
-    """AIC generation-attention lookup (ns) for the HBM-resident decode baseline ONLY.
-
-    NEVER call this for HBF KV reads (when KV resides in HBF, decode attention uses HBF
-    backend read time + analytic compute).
-    """
+    """AIC generation-attention lookup (ns) for a dense HBM-resident decode kernel."""
+    if not dense:
+        return None, "generation_attention: sparse or unknown selection, fallback to roofline"
     if seq_len <= 0:
         return 0.0, None
     kind = model.layer_kind(layer)

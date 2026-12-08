@@ -182,8 +182,29 @@ def test_query_groups_gqa_union(mode):
     expected_share = 1 - 0.95 ** 4  # 0.18549375
     dense_pages = 8 * 2 * (context // 16)
     assert len(pages) / dense_pages == pytest.approx(expected_share, abs=0.001)
+    query_tokens = 103 * 16 * 8
+    assert pages.attended_elements == query_tokens * 256
     if mode == "uniform_tokens":
         assert pages.attended_tokens / (8 * context) == pytest.approx(expected_share, abs=0.001)
+
+
+def test_query_groups_preserve_attention_flops_and_share_dequantization(tmp_path):
+    model = {"name": "grouped-queries", "layers": 1, "hidden": 512, "q_heads": 4, "kv_heads": 1,
+             "head_dim": 128, "intermediate": 1024, "vocab": 1024}
+    results = []
+    for groups in ("1", "auto"):
+        out = tmp_path / groups
+        main(HBF_FLAGS + ["--model", json.dumps(model), "--format", "fp8", "--context", "8192",
+                          "--mode", "uniform_tokens", "--fraction", ".05", "--query-groups", groups,
+                          "--output", str(out)])
+        with (out / "system_layers.csv").open() as stream:
+            (system,) = csv.DictReader(stream)
+        with (out / "analysis_layers.csv").open() as stream:
+            (analysis,) = csv.DictReader(stream)
+        assert float(system["attn_flops"]) == 2 * 4 * 26 * 16 * 256
+        results.append((int(analysis["pages"]), float(analysis["dequant_ops"])))
+    assert results[1][0] > results[0][0]
+    assert [result[1] for result in results] == [26 * 16 * 256, 95 * 16 * 256]
 
 
 def test_eviction_live_pages_random_vs_clustered():

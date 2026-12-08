@@ -28,7 +28,7 @@ def _quickstart_commands():
     return commands
 
 
-def test_readme_quickstart_commands_execute(tmp_path):
+def test_readme_quickstart_commands_execute_mqsim(tmp_path):
     """R3.6: every python3 -m hbf command in README Quick Start runs cleanly end-to-end."""
     commands = _quickstart_commands()
     assert len(commands) >= 5, f"Expected at least 5 Quick Start commands, found {len(commands)}"
@@ -102,3 +102,26 @@ def test_toml_and_json_configs_with_set_overrides_and_subcommands(tmp_path):
     # Invalid subcommand exits cleanly.
     with pytest.raises(SystemExit):
         main(["unknown-cmd"])
+
+
+def test_resolved_run_config_replays_custom_specs_and_placement(tmp_path):
+    from hbf.cli import main
+
+    model = {"name": "custom-model", "layers": 2, "hidden": 256, "q_heads": 2, "kv_heads": 1,
+             "head_dim": 128, "intermediate": 512, "vocab": 1024}
+    gpu = {"preset": "b200", "memory_eff": .72}
+    original, replay = tmp_path / "original", tmp_path / "replay"
+    main(["run", "--backend", "rounds", "--model", json.dumps(model), "--gpu", json.dumps(gpu),
+          "--batch", "2", "--contexts", "130,65", "--generated", "7,4", "--alloc", "packed",
+          "--format", "int4:fused=1,pow2=1", "--kv-spec", "cla:share=2,reuse=hbm",
+          "--mode", "uniform_tokens", "--seed", "4", "--steps", "2", "--fraction", ".45",
+          "--read-unit", "wanted", "--read-burst", "--ucie-grade", "2", "--weights", "split",
+          "--weight-hbf-frac", ".4", "--output", str(original)])
+    main(["run", str(original / "config.json"), "--output", str(replay)])
+    for path in ("config.json", "access.csv", "analysis_layers.csv", "system_steps.csv"):
+        assert (original / path).read_bytes() == (replay / path).read_bytes(), path
+    import numpy as np
+    for name in ("addr.npz", "layers.npz"):
+        with np.load(original / name) as first, np.load(replay / name) as second:
+            assert first.files == second.files
+            assert all(np.array_equal(first[key], second[key]) for key in first.files)

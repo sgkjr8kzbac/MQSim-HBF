@@ -55,6 +55,28 @@ def test_to_argv():
                     "--context", "2048", "--fraction", "0.5", "--format", "kivi2:residual=64"]
 
 
+@pytest.mark.parametrize("grid", [
+    {"vary": {"format": ["bf16", "fp8"]}, "zip": [{"kv.format": "int4"}]},
+    {"vary": {"trace.seed": [1]}, "seeds": [2]},
+    {"base": {"seed": 1, "trace.seed": 2}},
+    {"zip": [{"kv.format": "bf16", "format": "fp8"}]},
+])
+def test_grid_rejects_colliding_aliases(grid):
+    with pytest.raises(ValueError):
+        load_grid(grid)
+
+
+def test_sweep_aliases_resolve_before_applying_base_defaults(tmp_path):
+    grid = {"base": {"format": "int4", "context": 64, "heads": 1},
+            "zip": [{"kv.format": "bf16"}, {"format": "fp8"}]}
+    output = tmp_path / "sweep"
+    summary = sweep(grid, output, progress=io.StringIO())
+    assert [row["kv.format"] for row in summary] == ["bf16", "fp8"]
+    for row in summary:
+        meta = json.loads((output / "runs" / row["run"] / "meta.json").read_text())
+        assert meta["format"]["name"] == row["kv.format"]
+
+
 def test_invalid_points_are_infeasible_rows(tmp_path):
     grid = {"base": {"layers": 1, "heads": 2, "head_dim": 64, "context": 1024},
             "vary": {"layout": ["layer_contiguous", "no_such_layout"]},

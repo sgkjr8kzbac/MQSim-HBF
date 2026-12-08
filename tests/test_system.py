@@ -172,11 +172,34 @@ def test_missing_duplicate_or_extra_layer_raises():
 def test_hbm_fits_boundary():
     weights = LLAMA.weights_bytes
     meta = META | {"batch": 4, "stacks": 2, "kv_bytes_per_request": 1_000_000}
-    fits = evaluate(rows(), LLAMA, gpu(hbm_capacity=weights + 4_000_000), SystemOptions(), meta).steps[0]
+    peak = weights + 4_000_000 + decode_activation_workspace_bytes(LLAMA, 4)
+    fits = evaluate(rows(), LLAMA, gpu(hbm_capacity=peak), SystemOptions(strict_hbm_fit=True), meta).steps[0]
     assert fits["hbm_fits"] is True and fits["hbm_fits_hbf"] is True
-    over = evaluate(rows(), LLAMA, gpu(hbm_capacity=weights + 3_999_999), SystemOptions(), meta).steps[0]
+    over = evaluate(rows(), LLAMA, gpu(hbm_capacity=peak - 1), SystemOptions(strict_hbm_fit=True), meta).steps[0]
     assert over["hbm_fits"] is False
+    assert over["tokens_per_s_hbm"] is None and over["hbf_over_hbm"] is None
     assert evaluate(rows(), LLAMA, gpu(), SystemOptions(), META).steps[0]["hbm_fits"] is None
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_cross_layer_reuse_capacity_and_write_traffic(tmp_path, batch):
+    from hbf.cli import main as run
+
+    model = ModelSpec("shared-cache", 8, 128, 2, 1, 64, 256, 1024)
+    out = tmp_path / "reuse"
+    run(["run", "--analysis-only", "--model", json.dumps(vars(model)), "--context", "128", "--batch", str(batch),
+         "--kv-spec", "cla:share=4,reuse=hbm", "--output", str(out)])
+    meta = json.loads((out / "meta.json").read_text())["system"]
+    copy_bytes = batch * 128 * 2 * 64 * 2
+    assert meta["hbm_resident_bytes"] == copy_bytes
+    analysis = read_layers(out / "analysis_layers.csv")
+    assert sum(row["hbm_bytes"] for row in analysis) == 6 * copy_bytes
+    target_gpu = gpu(hbm_capacity=model.weights_bytes + decode_activation_workspace_bytes(model, batch) + copy_bytes)
+    outcome = evaluate(analysis, model, target_gpu, SystemOptions(strict_hbm_fit=True), meta)
+    assert outcome.context["hbm_pinned_kv_gb"] == pytest.approx(copy_bytes / 1e9)
+    assert [layer["hbm_staging_write_kv_bytes"] for layer in outcome.layers] == ([copy_bytes] + [0] * 3) * 2
+    assert outcome.steps[0]["hbm_staging_write_bytes"] == 2 * copy_bytes
+    assert outcome.steps[0]["hbm_fits_hbf"] and not outcome.steps[0]["hbm_fits"]
 
 
 @pytest.mark.parametrize(("overlap", "consume", "buffers"), [

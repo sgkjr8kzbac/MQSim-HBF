@@ -178,6 +178,7 @@ class WeightLayout:
                  weight_hbf_layers: int | None = None, base_local: int = 0, include_lm_head: bool = True):
         self.cfg = cfg
         self.model = model
+        self.options = WeightOptions(weights, weight_hbf_frac, weight_hbf_layers)
         self.split = resolve_weight_split(
             model, weights, weight_hbf_frac=weight_hbf_frac, weight_hbf_layers=weight_hbf_layers,
         )
@@ -201,6 +202,11 @@ class WeightLayout:
             )
         else:
             self.lm_head_page_count, self.lm_head_rounds = 0, 0
+        # The tied embedding shares the LM-head pages. An untied embedding is resident
+        # after the LM head and does not add a decode weight phase.
+        embed_bytes = (0 if model.tied_embeddings and self.include_lm_head else
+                       model.vocab * model.hidden * model.weight_bytes * self.split.embed_hbf_frac)
+        self.embed_page_count, _ = weight_pages_and_rounds(embed_bytes, page_bytes=cfg.page_bytes)
         # Assign contiguous cursor ranges [start, end) for each layer and LM head.
         offsets = []
         cursor = 0
@@ -210,8 +216,13 @@ class WeightLayout:
         self._layer_ranges = tuple(offsets)
         self._lm_head_range = (cursor, cursor + self.lm_head_page_count)
         cursor += self.lm_head_page_count
-        self.total_pages = cursor
-        self.per_stack_pages = math.ceil(self.total_pages / cfg.stacks) if self.total_pages else 0
+        self.total_pages = cursor + self.embed_page_count
+        self._embed_range = (cursor, self.total_pages)
+        if cfg.stacks > 1 and cfg.stack_interleave == "row":
+            rows, tail = divmod(self.total_pages, cfg.stacks * cfg.units)
+            self.per_stack_pages = rows * cfg.units + min(tail, cfg.units)
+        else:
+            self.per_stack_pages = math.ceil(self.total_pages / cfg.stacks)
         if self.base_local + self.per_stack_pages > cfg.stack_capacity_pages:
             raise ValueError(
                 f"Resident HBF weights ({self.total_pages} pages, {self.per_stack_pages} per stack "
@@ -266,12 +277,17 @@ class WeightLayout:
         lo, hi = self._lm_head_range
         return self._range_lpas(lo, hi)
 
+    def embedding_lpas(self) -> np.ndarray:
+        return self._range_lpas(*self._embed_range)
+
     def all_lpas(self) -> np.ndarray:
         return self._range_lpas(0, self.total_pages)
 
     def meta(self) -> dict:
         return {
             "mode": self.split.mode,
+            "weight_hbf_frac": self.options.weight_hbf_frac,
+            "weight_hbf_layers": self.options.weight_hbf_layers,
             "model": self.model.name,
             "base_local": self.base_local,
             "total_pages": self.total_pages,
@@ -281,6 +297,7 @@ class WeightLayout:
             "hbf_frac": self.split.hbf_frac,
             "hbm_frac": self.split.hbm_frac,
             "include_lm_head": self.include_lm_head,
+            "embed_pages": self.embed_page_count,
             "resident": [[int(a), int(b)] for a, b in self.resident],
         }
 
@@ -311,18 +328,44 @@ def weight_chunks(cfg, layout: WeightLayout, steps, *, include_lm_head: bool = T
     return chunks
 
 
+def _resident_local_bounds(cfg, intervals):
+    """Stack-local extrema of intervals, including the edges of interior stack slices."""
+    lower, upper = cfg.stack_capacity_pages, 0
+    width = None
+    if cfg.stacks > 1 and cfg.stack_interleave in ("request", "row"):
+        width = cfg.stack_capacity_pages if cfg.stack_interleave == "request" else cfg.units
+    for lo, hi in intervals:
+        if hi <= lo:
+            continue
+        last = hi - 1
+        candidates = [lo, last]
+        if width and lo // width != last // width:
+            # Slice boundaries repeat (request) or increase monotonically (row).
+            candidates.extend(((lo // width + 1) * width, last // width * width - 1))
+        _, local = split_stacks(cfg, np.asarray(candidates, dtype=np.int64))
+        lower = min(lower, int(local.min()))
+        upper = max(upper, int(local.max()) + 1)
+    return lower, upper
+
+
 def _max_local_lpa(cfg, trace: AddressTrace) -> int:
-    """Exclusive upper bound on stack-local LPAs used by ``trace`` (resident intervals + chunks)."""
-    top = 0
-    for lo, hi in trace.meta.get("resident", ()):
-        if hi > lo:
-            _, local = split_stacks(cfg, np.array([lo, hi - 1], dtype=np.int64))
-            top = max(top, int(local.max()) + 1)
+    """Exclusive upper bound on stack-local LPAs used by the resident intervals and chunks."""
+    _, top = _resident_local_bounds(cfg, trace.meta.get("resident", ()))
     for ch in trace.chunks:
         if len(ch):
             _, local = split_stacks(cfg, ch.lpa)
             top = max(top, int(local.max()) + 1)
     return top
+
+
+def _validate_weight_region(cfg, trace_resident, base_local, kv_top):
+    if any(lo < 0 or hi > cfg.total_capacity_pages or lo >= hi for lo, hi in trace_resident):
+        raise ValueError("Resident weight interval exceeds HBF capacity")
+    lower, upper = _resident_local_bounds(cfg, trace_resident)
+    if upper > cfg.stack_capacity_pages:
+        raise ValueError("Resident weight interval exceeds HBF stack capacity")
+    if trace_resident and (kv_top > base_local or lower < base_local or base_local % (cfg.units * cfg.pages_per_block)):
+        raise ValueError("Resident weights and KV must occupy disjoint erase blocks")
 
 
 def _merge_chunk(cfg, base: LayerChunk, weight_lpas: np.ndarray, *, weights_first=False) -> LayerChunk:
@@ -414,6 +457,7 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
         trace_resident = ((base_local, base_local + len(all_trace_lpas)),) if len(all_trace_lpas) else ()
     else:
         trace_resident = layout.resident
+    _validate_weight_region(cfg, trace_resident, base_local, kv_top)
 
     meta = dict(trace.meta)
     if not prefill_weights:
@@ -457,10 +501,9 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
                 lpas = _layer_trace_lpas(layer)
                 if len(lpas):
                     out_chunks.append(_weight_chunk(cfg, step, layer, lpas))
-            if include_lm_head and layout.lm_head_page_count > 0:
-                lm_lpas = _trace_lpas(layout.lm_head_lpas())
-                if len(lm_lpas):
-                    out_chunks.append(_weight_chunk(cfg, step, model.layers, lm_lpas))
+            tail = _trace_lpas(np.concatenate((layout.lm_head_lpas(), layout.embedding_lpas())))
+            if len(tail):
+                out_chunks.append(_weight_chunk(cfg, step, model.layers, tail))
     return AddressTrace(meta=meta, chunks=out_chunks), layout
 
 
@@ -473,6 +516,7 @@ def attach_read_weights(cfg, meta, chunks, model, *, weights, weight_hbf_frac=No
         cfg, model, weights=weights, weight_hbf_frac=weight_hbf_frac,
         weight_hbf_layers=weight_hbf_layers, base_local=base_local,
     )
+    _validate_weight_region(cfg, layout.resident, base_local, kv_top)
     resident = list(meta["resident"]) + [[int(lo), int(hi)] for lo, hi in layout.resident]
 
     def with_weights():
