@@ -37,3 +37,40 @@ def test_rounds_lockstep_offsets_are_local_to_each_stack(interleave):
     (row,), _ = analyze_trace(cfg, [chunk], groups=(64,), protocol=Protocol(None))
     assert row["rounds"] == row["protocol_rounds"] == 1
     assert row["bound_ns"] == cfg.read_ns
+
+
+def test_addrtrace_validate_rejects_mismatched_burst_mask():
+    from hbf.device.config import Config
+    from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta, validate
+
+    cfg = Config(channels=1, chips=1, planes=2, blocks_per_plane=4, pages_per_block=4)
+    chunk = LayerChunk(
+        step=0, layer=0,
+        subbatch=np.array([0, 0], dtype=np.int64),
+        request=np.array([0, 0], dtype=np.int64),
+        op=np.array(["R", "R"], dtype="U1"),
+        lpa=np.array([0, 1], dtype=np.int64),
+        useful_bytes=np.array([64, 64], dtype=np.int64),
+        burst_bytes=np.array([64, 64], dtype=np.int64),
+        burst_runs=np.array([1, 1], dtype=np.int64),
+        cls=np.array(["kv", "kv"], dtype="U8"),
+        burst_mask=np.array([1], dtype=np.uint64),
+    )
+    trace = AddressTrace(meta=make_meta(cfg, resident=((0, 2),)), chunks=[chunk])
+    with pytest.raises(ValueError, match="Burst masks"):
+        validate(cfg, trace)
+
+
+def test_trace_for_stack_row_interleave_preserves_tail_row_resident():
+    from hbf.device.config import Config
+    from hbf.frontend.addrtrace import AddressTrace, make_meta, trace_for_stack, validate
+
+    cfg = Config(channels=1, chips=1, planes=4, stacks=2, stack_interleave="row",
+                 blocks_per_plane=2, pages_per_block=2)
+    # Each stack has 14 pages = 3 full rows (12) + 2-page tail row; stack 1 tail is global [26, 28).
+    chunk = page_chunk(cfg, 0, 0, np.array([26, 27], dtype=np.int64), "R", "kv")
+    trace = AddressTrace(meta=make_meta(cfg, resident=((0, 28),)), chunks=[chunk])
+    sliced = trace_for_stack(cfg, trace, 1)
+    assert sliced.meta["resident"] == [[0, 14]]
+    from dataclasses import replace
+    validate(replace(cfg, stacks=1), sliced)

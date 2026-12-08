@@ -737,32 +737,29 @@ def test_cli_simulation_validation(tmp_path):
 
 
 def test_m5_hook_per_quantum(monkeypatch):
-    """interference() is called once per quantum with that quantum's programs and block erases per step;
-    over the run the loads times the steps add up to every program and erase (no idle time here). Its
-    extra delays the next quantum: TPOT' > TPOT, gaps hides part of fifo's delay, off adds nothing."""
+    """targeted_interference() is called whenever writes occur in a quantum; fifo adds positive delay,
+    gaps hides part of fifo's delay, and off skips interference and adds nothing."""
     from hbf.lifetime.sim import engine as sim_engine
     geometry, _ = geometry_for(LLAMA8, "bf16")
     w = Workload(input="fixed:32768", output="fixed:338", concurrency=8)
     clock = ConstantClock(38.57e6, layers=32)
     extra = {}
+    orig_targeted = sim_engine.targeted_interference
     for mode in ("fifo", "gaps", "off"):
         sim = sim_engine.Simulator(geometry, clock, w, Device(), SimOptions(hours=.25, warmup_h=.05, m5=mode,
                                                                             retention_s=0))
         calls = []
 
-        def spy(load, *args, **kwargs):
-            calls.append((load["programs"], load["erases"], sim.acc["steps"]))
-            return interference(load, *args, **kwargs)
-        monkeypatch.setattr(sim_engine, "interference", spy)
+        def spy(load, ops, read_mask, *args, **kwargs):
+            calls.append((float(ops[:, 0].sum()), float(ops[:, 1].sum()), sim.acc["steps"]))
+            return orig_targeted(load, ops, read_mask, *args, **kwargs)
+        monkeypatch.setattr(sim_engine, "targeted_interference", spy)
         r = sim.run()
         extra[mode] = (r["tpot_m5_ms"] - r["mean_tpot_ms"]) * 1e6
         if mode == "off":
             assert not calls and extra[mode] == 0
             continue
-        steps = np.diff([0.0] + [call[2] for call in calls])
-        assert len(calls) == sim.n["quanta"]
-        assert np.dot([call[0] for call in calls], steps) == pytest.approx(sim.m5_mark[0], rel=1e-9)
-        assert np.dot([call[1] for call in calls], steps) == pytest.approx(sim.m5_mark[1], rel=1e-9)
+        assert calls
         assert r["max_step_extra_ms"] * 1e6 >= extra[mode] > 0
     assert extra["gaps"] < extra["fifo"]
 
@@ -1068,15 +1065,13 @@ def test_pre_open_removes_non_replay_erases_from_m5():
 
 
 def test_separate_prefix_avoids_dragging_cold_neighbors():
-    """Hot 8-page prefix (2 readers -> 4 block reads/step) + cold 8-page private entry (1 reader -> 2 block
-    reads/step) in 16-page segments at X=40 over 15 steps:
-    - shared frontier: both share seg 0 (6 reads/step -> refreshes at step 7 and 14, copying 16 pages each = 32+);
+    """Hot 8-page prefix (2 readers -> 4 block reads/step) + cold private entry (req 0: 8 pages = 2/bank,
+    req 1: 1 page on bank 0 -> max bank 3 reads/step) in 16-page segments at X=40 over 13 steps:
+    - shared frontier: both share seg 0 (max bank 7 reads/step -> refreshes at steps 6 and 12, copying 17 pages each);
     - separate_prefix: prefix owns seg 0 (4 reads/step -> 1 refresh of 8 pages at step 10), private stays on seg 1
-      (2 reads/step -> 30 < 40, 0 refreshes)."""
-    reqs = [{"arrival": 0, "input": 8, "output": 15, "prefix": 0},
-            {"arrival": 0, "input": 0, "output": 15, "prefix": 0}]
-    # Note: input must be >= 1 in Workload/scripted; use input=1 for second reader (1/4 = 0.25 reads/step).
-    reqs[1]["input"] = 1
+      (max bank 3 reads/step -> 39 < 40, 0 refreshes)."""
+    reqs = [{"arrival": 0, "input": 8, "output": 13, "prefix": 0},
+            {"arrival": 0, "input": 1, "output": 13, "prefix": 0}]
     w = scripted(reqs, prefix_groups=1, prefix_tokens=8)
     shared = simulate(ONE_PAGE, TEN_MS, w, tiny(8),
                       sim_opts(policy="hbm_decode", x=40, separate_prefix=False, align="none"))

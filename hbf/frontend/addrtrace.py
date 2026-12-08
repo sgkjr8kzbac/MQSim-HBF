@@ -19,9 +19,9 @@ from zipfile import ZipFile
 
 import numpy as np
 
-from ..device.address import block_and_page, join_stack, place, split_stacks, stack_block_page
+from ..device.address import _row_tail, block_and_page, join_stack, place, split_stacks, stack_block_page
 from ..util import dump
-from .pages import LayerPages, check_prefill_base, iter_layer_pages, schedule
+from .pages import BURST_BYTES, LayerPages, check_prefill_base, iter_layer_pages, schedule
 
 VALID_OPS = frozenset(("R", "W", "D"))
 
@@ -187,7 +187,31 @@ class TraceValidator:
         return state
 
     def feed(self, chunk: LayerChunk):
+        if not isinstance(chunk.lpa, np.ndarray) or chunk.lpa.ndim != 1:
+            raise ValueError("Address trace lpa must be a one-dimensional array")
         n = len(chunk.lpa)
+        shape = (n,)
+        for name in ("subbatch", "request", "op", "useful_bytes", "burst_bytes", "burst_runs", "cls"):
+            column = getattr(chunk, name)
+            if not isinstance(column, np.ndarray) or column.shape != shape:
+                raise ValueError(f"Address trace {name} must contain one value per record")
+        masks = chunk.burst_mask
+        if masks is not None:
+            if not isinstance(masks, np.ndarray) or masks.shape != shape or masks.dtype != np.uint64:
+                raise ValueError("Burst masks must contain one unsigned 64-bit value per record")
+            specified = masks != 0
+            full_mask = (1 << min(self.cfg.page_bytes // BURST_BYTES, 64)) - 1
+            if np.any(specified & ((masks > full_mask) | (chunk.op != "R"))):
+                raise ValueError("Burst mask selects units outside the page or belongs to a non-read record")
+            full = specified & (masks == full_mask)
+            if np.any(full & ((chunk.burst_bytes != full_mask.bit_count() * BURST_BYTES) |
+                              (chunk.burst_runs != 1))):
+                raise ValueError("Burst mask does not match the record's burst byte and run counts")
+            for i in np.flatnonzero(specified & ~full):
+                mask = int(masks[i])
+                runs = (mask & ~(mask << 1)).bit_count()
+                if chunk.burst_bytes[i] != mask.bit_count() * BURST_BYTES or chunk.burst_runs[i] != runs:
+                    raise ValueError("Burst mask does not match the record's burst byte and run counts")
         if n == 0:
             return
         lpas = chunk.lpa
@@ -291,16 +315,31 @@ def trace_for_stack(cfg, trace: AddressTrace, stack_id: int) -> AddressTrace:
             if a < b:
                 resident_local.append((a - s_lo, b - s_lo))
         else:  # "row"
-            # Compute exact min/max local LPA for rows belonging to stack_id.
+            # Full rows interleave across stacks; any final partial row is packed per stack.
             u = cfg.units
-            r_lo = lo // u
-            r_hi = (hi - 1) // u
-            first_r = r_lo + (stack_id - r_lo) % cfg.stacks
-            last_r = r_hi - (r_hi - stack_id) % cfg.stacks
-            if first_r <= last_r:
-                a = (first_r // cfg.stacks) * u + (lo % u if first_r == r_lo else 0)
-                b = (last_r // cfg.stacks) * u + ((hi - 1) % u if last_r == r_hi else u - 1) + 1
-                resident_local.append((a, b))
+            tail_start, tail = _row_tail(cfg)
+            full_end = tail_start * cfg.stacks
+            parts = []
+            if lo < full_end:
+                f_hi = min(hi, full_end)
+                r_lo = lo // u
+                r_hi = (f_hi - 1) // u
+                first_r = r_lo + (stack_id - r_lo) % cfg.stacks
+                last_r = r_hi - (r_hi - stack_id) % cfg.stacks
+                if first_r <= last_r:
+                    a = (first_r // cfg.stacks) * u + (lo % u if first_r == r_lo else 0)
+                    b = (last_r // cfg.stacks) * u + ((f_hi - 1) % u if last_r == r_hi else u - 1) + 1
+                    parts.append((a, b))
+            if tail and hi > full_end:
+                t_lo = full_end + stack_id * tail
+                t_hi = t_lo + tail
+                a, b = max(lo, t_lo), min(hi, t_hi)
+                if a < b:
+                    parts.append((tail_start + a - t_lo, tail_start + b - t_lo))
+            if len(parts) == 2 and parts[0][1] == parts[1][0]:
+                resident_local.append((parts[0][0], parts[1][1]))
+            else:
+                resident_local.extend(parts)
     meta = dict(trace.meta)
     meta["device_sha256"] = device_digest(single_cfg)
     meta["stacks"] = 1
