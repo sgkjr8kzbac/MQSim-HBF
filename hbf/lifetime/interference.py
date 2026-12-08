@@ -167,11 +167,13 @@ def _extra(mode, gaps, k, m, t_prog, t_bers, suspend_ns, step_ns, units):
     if mode in ("random", "correlated"):
         if step_ns is None or step_ns <= 0:
             raise ValueError(f"{mode} mode needs step_ns (the step time) for the busy fraction")
+        if busy >= step_ns:
+            return np.full(layers, math.inf), busy - step_ns
         u_p, u_e = k * t_prog / step_ns, m * t_bers / step_ns
         if mode == "random":
             delay = residual_max(u_p, t_prog, units) + residual_max(u_e, t_bers, units)
         else:
-            delay = min(u_p, 1.0) * t_prog / 2 + min(u_e, 1.0) * t_bers / 2
+            delay = u_p * t_prog / 2 + u_e * t_bers / 2
         return np.full(layers, delay), 0.0
     raise ValueError(f"mode must be one of {', '.join(MODES)}")
 
@@ -279,7 +281,7 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
                     "extra_step_bank_ns": bank_res[0], "max_step_extra_bank_ns": bank_res[2],
                     "program_ops": k, "erase_ops": m,
                     "busy_ns": k * t_prog + m * t_bers, "idle_ns": float(gaps.sum()), "overflow_ns": overflow,
-                    "write_model": "arrival", "prefill_duty": duty}
+                    "write_model": "arrival", "prefill_duty": duty, "stable": math.isfinite(total)}
 
     die_res = _eval_unit(mode, gaps, programs, erases, burst, wave, t_prog, t_bers, suspend_ns, step_ns,
                          dies, banks_per_die, "die")
@@ -291,7 +293,33 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
             "extra_step_die_ns": die_res[0], "max_step_extra_die_ns": die_res[2],
             "extra_step_bank_ns": bank_res[0], "max_step_extra_bank_ns": bank_res[2],
             "program_ops": k, "erase_ops": m,
-            "busy_ns": k * t_prog + m * t_bers, "idle_ns": float(gaps.sum()), "overflow_ns": overflow}
+            "busy_ns": k * t_prog + m * t_bers, "idle_ns": float(gaps.sum()), "overflow_ns": overflow,
+            "stable": math.isfinite(total)}
+
+
+def targeted_interference(step, operations, readers, mode, t_prog, t_bers, suspend_ns, steps):
+    """Merge per-unit delay on the read path across the windows of one decode step.
+
+    Operations are queued, so a transient burst can drain by extending this step.
+    Independent units with equal load use the random residual maximum of their group.
+    """
+    active = operations[readers & operations.any(axis=1)]
+    if not len(active):
+        return 0.0
+    if mode == "fifo":
+        return float((active @ (t_prog, t_bers)).max()) / steps
+    gaps = _gaps(step)
+    delays = np.zeros_like(gaps)
+    for (programs, erases), units in zip(*np.unique(active, axis=0, return_counts=True)):
+        k, m = programs / steps, erases / steps
+        step_ns = step["step_ns"]
+        busy = k * t_prog + m * t_bers
+        service = max(step_ns, math.nextafter(busy, math.inf)) if mode in ("random", "correlated") else step_ns
+        extra, _ = _extra(mode, gaps, k, m, t_prog, t_bers, suspend_ns, service, int(units))
+        drain = max(0.0, busy - step_ns) if mode in ("random", "correlated") else 0.0
+        extra += drain / len(gaps)
+        np.maximum(delays, extra, out=delays)
+    return float(delays.sum())
 
 
 def prefill_step_pages(prefill_events, duration_s, step_s, *, steps=None):
@@ -402,27 +430,36 @@ def hbf_gaps(h, pre, attn, post, overlap="serial", staged=False, tail_ns=0.0):
     layers = len(h)
     if not layers:
         return []
+    positive = [l for l in range(layers) if h[l] > 0]
     if mode == "ideal":
         work = sum(pre[l] + attn[l] + post[l] for l in range(layers))
         idle = max(0.0, work - sum(h)) + tail_ns
-        return [idle / layers] * layers
+        count = max(1, len(positive))
+        return [idle / count] * count
     if mode == "serial":
-        # Layer l: pre, then the read (with attention when streaming), then post.
-        gaps = []
+        # Accumulate work until a positive-length HBF read interrupts the idle window.
+        gaps, idle = [], 0.0
         for l in range(layers):
-            before = l - 1 if l else layers - 1
-            slack = attn[before] if staged else max(0.0, attn[before] - h[before])
-            gaps.append(post[before] + slack + pre[l] + (tail_ns if l == 0 else 0.0))
-        return gaps
+            idle += pre[l]
+            if h[l] > 0:
+                gaps.append(idle)
+                idle = 0.0
+            idle += post[l] + (attn[l] if staged else max(0.0, attn[l] - h[l]))
+        if gaps:
+            gaps[0] += idle + tail_ns
+        return gaps or [idle + tail_ns]
     r_end, c_end, gaps = 0.0, [], []
     for l in range(layers):
         before = c_end[l - 1] if l else 0.0
         start = max(r_end, c_end[l - 1 - depth] if l - 1 - depth >= 0 else 0.0)
-        gaps.append(start - r_end)
-        r_end = start + h[l]
-        c_end.append(max(before + pre[l], r_end) + attn[l] + post[l])
-    gaps[0] += c_end[-1] - r_end + tail_ns
-    return gaps
+        read_end = start + h[l]
+        if h[l] > 0:
+            gaps.append(start - r_end)
+            r_end = read_end
+        c_end.append(max(before + pre[l], read_end) + attn[l] + post[l])
+    if gaps:
+        gaps[0] += c_end[-1] - r_end + tail_ns
+    return gaps or [c_end[-1] + tail_ns]
 
 
 def _rows(path):
@@ -461,19 +498,29 @@ def _infer_geometry(run_dir, topology=None, dies=None, banks_per_die=None, wave_
 
 def _fixed_point(tpot, idle, *, mode, write_gb_s, erases_per_s, programs_per_step, erases_per_step,
                  t_prog, t_bers, suspend_ns, wave_banks, page_bytes, dies, banks_per_die, block_unit, iterations):
-    current, result, converged = tpot, None, False
+    minimum = 0.0
+    if mode in ("random", "correlated"):
+        units, width = blocking_units(dies, banks_per_die, block_unit)
+        rate = (unit_ops(write_gb_s / page_bytes, wave_banks, units, width) * t_prog
+                + unit_ops(erases_per_s / 1e9, wave_banks, units, width) * t_bers)
+        fixed = (unit_ops(programs_per_step, wave_banks, units, width) * t_prog
+                 + unit_ops(erases_per_step, wave_banks, units, width) * t_bers)
+        minimum = math.nextafter(fixed / (1 - rate), math.inf) if rate < 1 else math.inf
+    current, result, converged = max(tpot, minimum) if math.isfinite(minimum) else tpot, None, False
     for _ in range(iterations):
-        load = {"programs": programs_per_step + write_gb_s * 1e9 / page_bytes * current / 1e9,
+        load = {"programs": programs_per_step + write_gb_s / page_bytes * current,
                 "erases": erases_per_step + erases_per_s * current / 1e9,
                 "wave_banks": wave_banks, "step_ns": current, **idle}
         result = interference(load, mode, t_prog, t_bers, suspend_ns, dies, banks_per_die, block_unit)
         following = tpot + result["extra_step_ns"]
+        if following < minimum - 1e-6 * tpot or not math.isfinite(following):
+            break
         if abs(following - current) <= 1e-6 * tpot:
             current, converged = following, True
             break
         if following > 1e3 * tpot:
             break
-        current = following
+        current = max(following, minimum)
     return (current if converged else math.inf), converged, load, result
 
 
@@ -548,7 +595,7 @@ def retime(run_dir, *, mode="gaps", write_gb_s=0.0, erases_per_s=0.0, programs_p
                     "erases_per_step": load["erases"], "busy_ns": result["busy_ns"], "idle_ns": result["idle_ns"],
                     "overflow_ns": result["overflow_ns"], "t_prog_ns": t_prog, "t_bers_ns": t_bers,
                     "suspend_ns": suspend_ns, "dies": dies, "banks_per_die": banks_per_die,
-                    "wave_banks": wave_banks, "block_unit": block_unit})
+                    "wave_banks": wave_banks, "block_unit": block_unit, "converged": converged})
     return out
 
 
@@ -580,6 +627,7 @@ def report_lines(rows, mode, write_gb_s, erases_per_s):
               f"- 编程、擦除按波次进行；条带化写入一个波次覆盖全部 {total_banks:,} 个 bank，按 die 阻塞时每 die 阻塞一次 tPROG（或 tBERS）。",
               "- 每层读都覆盖所有 die，所以最忙的阻塞单元决定延迟。",
               "- 时间驱动的负载（GB/s、块/s）随 TPOT′ 增长，取不动点；不动点不存在时 TPOT′ 记为无穷大。",
+              "- random 和 correlated 还要求每个阻塞单元的平均编程与擦除负载低于其服务容量。",
               "- tPROG、tBERS 默认值取自 hbf/configs/parameters.json（SPLASH 表 1：100 µs、1 ms）。"]
     return lines
 

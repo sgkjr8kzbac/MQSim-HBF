@@ -36,14 +36,14 @@ def report_lines(rows, config, calibrations=()):
         lines.append(f"- 负载 {w.describe()}。来源：{w.source}")
     lines += ["", "下表每行是一个 stack 的稳态（写入速率、P/E 均按每个 stack 计）。P/E 每天按理想磨损均衡（AVGPEC）。"
               "“到 N 的天数”= N_PE / 每天 P/E。阈值步数 = X / (ppb × 读比例 × h)。写放大 = 编程页 / 主机 KV 页；"
-              "擦除放大 = 擦除容量 / 编程页（dedicated 可大于 1）。等量 X：读扰刷新写入等于 KV 写入时的 X"
-              "（连续近似）。批是每个 stack 平均同时解码的请求数。写入干扰同时给出按 die 阻塞（保守端，§11.5）与"
+              "擦除/编程和擦除/KV 分别以实际编程页和主机 KV 页为分母。等量 X 指读扰刷新写入等于 KV 写入时的 X"
+              "（连续近似）。时钟批是查询时钟使用的整数批，吞吐按每 stack 实际并发权重计算。写入干扰同时给出按 die 阻塞（保守端，§11.5）与"
               "按 bank/plane 阻塞（乐观端）的 TPOT′ 与单步最大额外时延。", "",
-              "| 模型 | 格式 | 负载 | ppb | X | 批 | TPOT ms | TPOT′(die) ms | 最大单步(die) ms "
+              "| 模型 | 格式 | 负载 | ppb | X | 时钟批 | TPOT ms | TPOT′(die) ms | 最大单步(die) ms "
               "| TPOT′(bank) ms | 最大单步(bank) ms | KV 写 GB/s | 读扰刷新 GB/s | 保持刷新 GB/s "
-              "| 重放 GB/s | 编程 GB/s | 刷新/KV | 写放大 | 擦除放大 | P/E 每天 | "
+              "| 重放 GB/s | 编程 GB/s | 刷新/KV | 写放大 | 擦除/编程 | 擦除/KV | P/E 每天 | "
               + " | ".join(f"到 {sci(limit)} 天" for limit in limits) + " | 阈值步数 | 刷新/请求 | 等量 X |",
-              "|" + "---|" * 3 + "---:|" * (21 + len(limits))]
+              "|" + "---|" * 3 + "---:|" * (22 + len(limits))]
     for row in rows:
         cells = [row["model"], row["format"], row["workload"], str(row["pages_per_block"]), sci(row["x"]),
                  str(row["mean_batch"]), _fmt(row["mean_tpot_ms"]),
@@ -53,7 +53,7 @@ def report_lines(rows, config, calibrations=()):
                  _fmt(row.get("max_step_extra_bank_ms", row["max_step_extra_ms"])),
                  _fmt(row["kv_write_gb_s"], 3), _fmt(row["refresh_rd_gb_s"], 3), _fmt(row["refresh_ret_gb_s"], 3),
                  _fmt(row["replay_gb_s"], 3), _fmt(row["program_gb_s"], 3), _fmt(row["refresh_to_kv"]),
-                 _fmt(row["wa"]), _fmt(row["erase_amp"]), _fmt(row["avg_pec_per_day"], 1)]
+                 _fmt(row["wa"]), _fmt(row["erase_amp"]), _fmt(row["erase_wa"]), _fmt(row["avg_pec_per_day"], 1)]
         cells += [_fmt(row[f"days_to_limit_avg@{sci(limit)}"], 1) for limit in limits]
         cells += [_fmt(row["threshold_steps"], 1), _fmt(row["refreshes_per_request"]), _fmt(row["break_even_x"], 0)]
         lines.append("| " + " | ".join(cells) + " |")
@@ -123,10 +123,13 @@ def sim_report_lines(rows, config, calibrations=()):
     dies = config.get("dies", 64)
     bpd = config.get("banks_per_die", 16)
     banks = config.get("banks", dies * bpd)
+    fleet = config.get("stack_policy") is not None and config["stacks"] > 1
+    scope = "全机" if fleet else "每 stack"
+    topology_scope = "显式模拟所有 stack" if fleet else "模拟单个 stack 的负载份额"
     lines = ["# 寿命评估（事件模拟）", "",
              f"分配方式：{SIM_NAMES[config['policy']]}，分区 `{config['partition']}`；读取方式 `{config['mode']}`；"
              f"拓扑 `{topo}`（{dies} die × {bpd} bank = {banks:,} bank），"
-             f"每个 stack 容量 {config['capacity_gib']:g} GiB，{config['stacks']} 个 stack 分担请求（模拟其中一个）；"
+             f"每个 stack 容量 {config['capacity_gib']:g} GiB，{config['stacks']} 个 stack 分担请求（{topology_scope}）；"
              f"tPROG {config['t_prog'] / 1e3:g} µs，tBERS {config['t_bers'] / 1e3:g} µs；"
              f"保持刷新间隔 {config['retention_s'] / 3600:g} h（0 表示关闭），持续读偏斜 h = {config['hot']:g}；"
              f"模拟 {config['hours']:g} h，前 {config['warmup_h']:g} h 预热不计入速率；"
@@ -135,17 +138,17 @@ def sim_report_lines(rows, config, calibrations=()):
              f"{extra_note}。", ""]
     for w in config["workloads"]:
         lines.append(f"- 负载 {w.describe()}。来源：{w.source}")
-    lines += ["", "下表每行是一次模拟（一个 stack，预热之后的速率）。P/E 每天取各段 PEC 的增量：平均即 AVGPEC，"
-              "最大即 MAXPEC（第 5.9.2.17–18 节）；“到 N 的天数”= N_PE / 每天 P/E。写放大 = 编程页 / 主机 KV 页；"
-              "擦除放大 = 擦除的页 / 主机 KV 页。时钟步时是模拟实际用于推进解码的平均时间，应用上一量子的写入干扰反馈。"
-              "TPOT′ 使用当前量子的 M5 估算，同时给出按 die（保守端）与按 bank/plane（乐观端）的均值与单步最大额外时延。"
-              "“解析”两列是同一设置下 `--analytic` 的值，用来对照。", "",
-              "| 模型 | 格式 | 负载 | ppb | X | 批 | TPOT ms | 时钟步时 ms | TPOT′(die) ms | 最大单步(die) ms "
-              "| TPOT′(bank) ms | 最大单步(bank) ms | KV 写 GB/s | 读扰刷新 GB/s "
-              "| 保持刷新 GB/s | 搬移 GB/s | 重放 GB/s | 编程 GB/s | 刷新/KV | 写放大 | 擦除放大 | P/E 每天（平均） "
+    lines += ["", f"下表按{scope}汇总半开观察窗口内的速率。P/E 每天按各物理块计算，"
+              "平均为 AVGPEC，最大为 MAXPEC。“到 N 的天数”= N_PE / 每天 P/E。写放大 = 编程页 / 主机 KV 页。"
+              "擦除/编程和擦除/KV 分别以实际编程页和主机 KV 页为分母。时钟步时与 TPOT 分位数使用实际调度的步时，"
+              "包括所选阻塞单位的 M5 延迟。die 与 bank 列给出各阻塞口径在同一负载下的估计。"
+              "解析列按每 stack 的稳态负载计算。", "",
+              f"| 模型 | 格式 | 负载 | ppb | X | {scope}批 | 基础 TPOT ms | 时钟步时 ms | TPOT′(die) ms | 最大单步(die) ms "
+              f"| TPOT′(bank) ms | 最大单步(bank) ms | {scope} KV 写 GB/s | 读扰刷新 GB/s "
+              "| 保持刷新 GB/s | 搬移 GB/s | 重放 GB/s | 编程 GB/s | 刷新/KV | 写放大 | 擦除/编程 | 擦除/KV | P/E 每天（平均） "
               "| P/E 每天（最大） | " + " | ".join(f"到 {sci(limit)} 天（最大）" for limit in limits)
               + " | 驱逐 GB | 解析 P/E 每天 | 解析 刷新/KV |",
-              "|" + "---|" * 3 + "---:|" * (23 + len(limits))]
+              "|" + "---|" * 3 + "---:|" * (24 + len(limits))]
     for row in rows:
         cells = [row["model"], row["format"], row["workload"], str(row["pages_per_block"]), sci(row["x"]),
                  _fmt(row["mean_batch"]), _fmt(row["mean_tpot_ms"]), _fmt(row.get("mean_scheduled_tpot_ms")),
@@ -155,7 +158,8 @@ def sim_report_lines(rows, config, calibrations=()):
                  _fmt(row.get("max_step_extra_bank_ms", row["max_step_extra_ms"])),
                  _fmt(row["kv_write_gb_s"], 3), _fmt(row["refresh_rd_gb_s"], 3),
                  _fmt(row["refresh_ret_gb_s"], 3), _fmt(row["compaction_gb_s"], 3), _fmt(row["replay_gb_s"], 3),
-                 _fmt(row["program_gb_s"], 3), _fmt(row["refresh_to_kv"]), _fmt(row["wa"]), _fmt(row["erase_wa"]),
+                 _fmt(row["program_gb_s"], 3), _fmt(row["refresh_to_kv"]), _fmt(row["wa"]),
+                 _fmt(row["erase_amp"]), _fmt(row["erase_wa"]),
                  _fmt(row["avg_pec_per_day"], 1), _fmt(row["max_pec_per_day"], 1)]
         cells += [_fmt(row[f"days_to_limit_max@{sci(limit)}"], 1) for limit in limits]
         cells += [_fmt(row["evicted_gb"], 1), _fmt(row["analytic_avg_pec_per_day"], 1),
@@ -168,6 +172,19 @@ def sim_report_lines(rows, config, calibrations=()):
                   "时间序列（运行与排队请求、TPOT、最近完成量子的时钟步时、各原因累计写入与擦除、空闲段、有效页、平均与最大 PEC、"
                   "最大读次数 / X）在 endurance_timeseries.csv，每段的 PEC、各原因擦除次数和有效页在 endurance_segments.csv。"
                   f"HBM 暂存峰值 {first['staging_peak_mib']:.1f} MiB。"]
+    if first:
+        lines += ["", "## 回放延迟", "",
+                  "TPOT 按解码步取样。FIFO 排队延迟从到达计至准入，TTFT 从到达计至首 token。"
+                  "分位数纳入对应结束事件发生在观察窗口内的样本。逐请求时间戳见 endurance_requests.csv。", "",
+                  "| 模型 | 格式 | 负载 | ppb | X | 排队 P50 / P90 / P99 ms | TTFT P50 / P90 / P99 ms | TPOT P50 / P90 / P99 ms |",
+                  "|---|---|---|---:|---:|---:|---:|---:|"]
+        for row in rows:
+            metrics = [" / ".join(_fmt(row.get(f"{metric}_p{pct}_ms")) for pct in (50, 90, 99))
+                       for metric in ("queue_delay", "ttft", "tpot")]
+            cells = [row["model"], row["format"], row["workload"], str(row["pages_per_block"]), sci(row["x"])]
+            lines.append("| " + " | ".join(cells + metrics) + " |")
+        lines += ["", "逐 stack 的 KV 写入、编程、请求和块擦除速率见 endurance_summary.csv 的 stack_* 列。"
+                  "条带化时，每个请求按参与的 stack 数等分。"]
     observed = [row for row in rows if "hbm_capacity_gb" in row]
     if observed:
         lines += [
@@ -212,8 +229,8 @@ def assumptions(config):
         return items
     replace_items = {
         "一个请求的所有页": "读扰按块计：一个段（分区内所有 bank 的同一块号）里的条目每步各读一次自己的页，块读次数 = "
-                    "Σ 条目页数 × 读比例 × h / 段的 bank 数；块读次数达到 X 时刷新整段。命中共享前缀或会话历史时，"
-                    "缓存的每页在 prefill 读一次（不乘读比例和 h，与解析模型一致）。",
+                    "实际覆盖的页数 × 读比例 × h；段内任一块读次数达到 X 时刷新整段。"
+                    "命中共享前缀或会话历史时，缓存的每页在 prefill 读一次。",
         "每天 P/E = 编程页数": "每天 P/E 取预热后各段 PEC 的增量除以天数：平均即理想磨损均衡下的 AVGPEC，"
                          "最大即 MAXPEC（第 5.9.2.17–18 节）；wear ideal 时最大按平均报告。",
         "packed：每个新条目": "packed：每个新条目（请求、前缀或会话）的 prompt 从前沿的下一行起点开始（--align row，填充按实际计）；"
@@ -224,9 +241,9 @@ def assumptions(config):
                        "（第 i 个解码 out − round(i·out/B) 个 token），会话从第 ⌊i·calls/B⌋ 次调用开始，使完成时间错开；"
                        "预热时间不计入速率（假设）。TPOT 每个量子按当时运行请求的上下文计算。",
         "写入干扰（M5）": "写入干扰（M5）：默认 gaps 模式（主机把编程、擦除放进 HBF 空闲间隙，符合第 11.5 节“刷新与读不同时发往同一 die”），"
-                     "以 die 为阻塞单位；OCP v0.7.0 没有挂起（suspend）。每个量子按该量子的编程页数和块擦除数（每步平均）计算一次，"
-                     "加到下一个量子的步时上（滞后一个量子），所以会降低请求速率；最大单步拖慢取预热后各量子的最大值。",
-        "速率按每个 stack 计": "速率按每个 stack 计；N 个 stack 时只模拟一个 stack（并发 round(C/N) 或到达率 λ/N），GPU 计算批为 b × N。",
+                     "按配置的 die 或 bank 阻塞单位，用已有写入在读取覆盖区域内的队列负载计算当前步延迟。"
+                     "平均模型在量子内分摊，定时到达模型在首个可服务步计入；解码空闲期间可消化待服务写入。",
+        "速率按每个 stack 计": "显式多 stack 策略按全机汇总。单 stack 份额模式使用该 stack 的并发或到达率，GPU 计算批为 b × N。",
         "vllm_pool：": None,
     }
     if config.get("weights", "hbm") != "hbm":
@@ -244,10 +261,10 @@ def assumptions(config):
             out.append(replace_items[prefix])
     out += [
         "段级状态（设计 B 第 4.1 节）：段 = 分区内所有 bank 的同一块号（ppb 256 时超级块 1 GiB、通道块 64 MiB、die 块 16 MiB）；"
-        "按行对齐放置时一个条目在段内每个块里的页数相同，所以按段计数是精确的（假设：主机按行写入）。",
+        "整行共用累计计数，部分行按实际覆盖 bank 计算读次数。",
         f"量子：每个量子至多 {config.get('quantum_s', 1.0):g} s，在最早的预计读扰阈值或保持到期处截断，但不短于最快的段阈值步数的 "
         f"{config.get('rd_slack', .01):g}（刷新最多晚这么多的 X，计数偏差不超过这个比例）；量子内步时不变，"
-        "请求在准确的步完成和到达。暂存在 HBM 的页不计 HBF 读次数，量子内新写入的页从下一个量子开始计读。",
+        "准入、完成、prefill 就绪及 HBF 读取轮数变化时重算时钟。暂存在 HBM 的页从编程后开始计 HBF 读次数。",
         "读扰与保持刷新：relocate（日志式分配的默认）把段内有效页写到前沿（dedicated 写到条目自己的新段），旧段在下次写第 0 行时才擦除；"
         "replay（第 5.7 节）原地重写第 0 行到最后写入的行，包括无效页和填充页（不得跳跃），需要一段的 HBM 副本。"
         "--refresh-idle evict 时段内的空闲缓存条目直接丢弃（以后重算）。",
@@ -264,7 +281,9 @@ def assumptions(config):
         "vllm_pool：磨损按 packed 计，同时由 VllmTracker 跟踪每层块池的块号分配与释放，统计写序违规"
         "（skip/overlap/live_erase）、时间平均滞留比例（stranded_frac）与合法化所需重放写入量（legalize_gb）；"
         "该策略在规范下不合法（legal = False）。",
-        "可选开关：`--prefill colocated` 在每次准入时串行计入 input / prefill_tok_s 的 prefill 时间；"
+        "`--prefill colocated` 在同一 GPU 上串行调度 prefill 与 decode。定时分离式 prefill 在 KV 传输完成时提交 NAND，"
+        "传输包含解码所需的 HBM 尾页和残留 KV。prefill_s 是窗口内准入所安排的 GPU prefill 时长，"
+        "prefill_busy_s 是窗口内实际占用的时长。"
         "`--pre-open` 在空闲时预先打开段（非重放擦除不计入 M5 干扰，P/E 照计）；"
         "`--separate-prefix` 把共享前缀写到独立前沿以实现冷热分离。",
     ]
@@ -296,7 +315,7 @@ def _analytic_assumptions():
         "packed：每个新条目（请求或会话）的 prompt 从一行（1,024 页，分区时 64/16 页）的起点开始，平均补 (行宽 − 1)/2 页填充（假设）；"
         "解码页先在 HBM 暂存，攒满一行再写；擦除放大为 1。",
         "dedicated：每个条目独占整段（超级块 1 GiB，分区时 64/16 MiB），擦除放大 = ⌈P/P_seg⌉·P_seg/P。",
-        "hbm_decode：生成的 KV 从不写入 HBF（SK hynix H³ 式，[S]）；HBM 暂存随输出长度增长。",
+        "hbm_decode：生成的 KV 留在 HBM；有后续调用时，上一轮输出在下一轮 prefill 转写 HBF。",
         "vllm_pool：磨损按 packed 计，但空闲块重用会写入仍有有效数据的块中间，违反第 5.4.1 节，规范下不合法。",
         "时钟：每层估算 est = layer_ns + round_ns × 轮数，轮数 = ⌈κ × 每层读页 / 1,024⌉（分区时取最忙分区）；"
         "F1 常数（4,000 ns + 4,406 ns × 轮数）只在 HBF 命令模型、tR = 4,096 ns 下与 MQSim 校准过；"
@@ -304,7 +323,7 @@ def _analytic_assumptions():
         "闭环：每个 stack 保持 concurrency / stacks 个请求（会话负载为会话数）在解码；prefill 分离（默认），"
         "KV 写入完成后才开始解码，不占解码时间。TPOT 取平均解码上下文下的值。",
         "共享前缀：per_request 时每个共享的请求每步各读一次前缀（序列级），once 时每步只读一次（级联注意力）；"
-        "phase A 的按 (step, layer) 去重对应 once。",
+        "phase A 的按 (step, layer) 去重对应 once。解析用各前缀组的请求份额、并发重叠和空闲保留时间估计命中率与驻留时间。",
         "写入干扰（M5）：默认 gaps 模式（主机把编程、擦除放进 HBF 空闲间隙，符合第 11.5 节“刷新与读不同时发往同一 die”），"
         "以 die 为阻塞单位；OCP v0.7.0 没有挂起（suspend）。只算一遍，不反馈到请求速率。",
         "逐页涓流写需要每个运行请求每 (层, head, HBF 张量) 一个未完成 4 KiB 单元，每个单元要开 tpp × TPOT；"

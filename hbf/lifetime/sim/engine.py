@@ -1,4 +1,5 @@
 """Segment-level event simulation engine (M4b)."""
+from collections import deque
 import math
 import time
 
@@ -6,40 +7,30 @@ import numpy as np
 
 from ...frontend.trace.requests import Stream
 from ...frontend.weights import resolve_weight_split
-from ..clock import ReadPlacement
-from ..geometry import CAUSES, DAY, GIB, Device, sci, threshold_steps, validate_lifetime_policy
-from ..interference import interference
+from ..clock import ConstantClock, ReadPlacement, stack_read_load
+from ..geometry import CAUSES, DAY, GIB, Device, lifetime_geometry, sci, threshold_steps, validate_lifetime_policy
+from ..interference import targeted_interference
 from .hbm import HbmObserver
 from .ops import _OpsMixin
 from .options import (ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, WEIGHT,
                       CapacityError, SimOptions)
-from .prefill import PrefillArrivals
-from .storage import _StorageMixin
+from .prefill import PrefillQueue
+from .storage import _StorageMixin, add_edges, row_edges
 from .vllm import VllmTracker
 
 
 class Simulator(_StorageMixin, _OpsMixin):
-    """Segment-level event simulation of one HBF stack (design-B section 4); ``simulate`` runs it.
+    """Replay requests against segment storage and a shared decode clock.
 
-    A segment is one block index across the banks of a partition (a superblock of 1,024 banks, a
-    channel block of 64 or a die block of 16). Placement is row-aligned, so an entry with n pages
-    in a segment puts n / banks pages in each of its blocks and segment-level counts are exact.
-
-    State (struct of arrays): segments (fill, live, pec, block reads since erase x hot, state,
-    owner: a dedicated entry, erases per cause); entries (a request's own
-    KV, a shared prefix or a session history: pages, readers, active or idle, idle deadline);
-    occupancy rows (entry, segment, pages, oldest write time) in COO arrays; running requests in
-    slot arrays (context, end context, staged decode pages, entry, prefix entry, partition).
-
-    One quantum: step time T from the Clock plus the previous quantum's M5 extra; n = quantum / T
-    steps, cut at the earliest predicted read-threshold or retention crossing (not below rd_slack
-    of the fastest segment's threshold in steps); requests complete and arrive at their exact step
-    inside it. Then block reads are applied, staged decode pages are written in whole rows, and
-    idle expiry, read-disturb refresh, retention refresh and reclaim run (design-B section 4.2).
+    Segments span a partition's banks at one block index. Full-row read counts
+    are shared across banks, with corrections for the physical partial rows.
+    A decode quantum ends at a batch or clock change, write/refresh deadline,
+    or observation boundary.
     """
 
     def __init__(self, geometry, clock, workload, device=None, options=None, model=None, gpu=None):
-        self.geo, self.clock, self.workload = geometry, clock, workload
+        self.geo, self.clock = lifetime_geometry(geometry, clock)
+        self.workload = workload
         self.dev = d = device or Device()
         self.opt = o = options or SimOptions()
         validate_lifetime_policy(geometry, o.policy)
@@ -61,9 +52,10 @@ class Simulator(_StorageMixin, _OpsMixin):
         if S < 2 * self.parts:
             raise ValueError(f"The device holds {S} segments of {self.P} pages: need at least 2 per partition")
         self.read_mult = float(getattr(self.geo, "read_multiplier", 1.0))
-        self.read_scale = o.share * o.hot * self.read_mult / self.row
+        self.read_scale = o.share * o.hot * self.read_mult
         # segments
         self.fill, self.live, self.reads = np.zeros(S), np.zeros(S), np.zeros(S)
+        self.read_base, self.read_edges = np.zeros(S), {}
         self.pec = np.zeros(S, dtype=np.int64)
         self.remap_epoch = np.zeros(S, dtype=np.int64)
         self.state = np.zeros(S, dtype=np.int8)
@@ -92,7 +84,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.prefix_frontier = [-1] * self.parts
         self.weight_frontier = [-1] * self.parts
         self.is_weight_seg = np.zeros(S, dtype=bool)
-        self.weight_read_scale = o.hot / self.row
+        self.weight_read_scale = o.hot
         self.weight_split = None
         self.weight_entries = ()
         self.weight_entry_idx = np.zeros(0, dtype=np.int64)
@@ -115,11 +107,14 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.c_n = np.zeros(4096)
         self.c_t = np.zeros(4096)
         self.c_v = np.zeros(4096, dtype=bool)
+        self.c_full = np.zeros(4096)
+        self.c_runs, self.c_edges = {}, {}
         self.c_count = self.dead_rows = 0
         # running requests
         w = workload
         self.cap = cap = o.slots or (w.concurrency if w.arrival == "closed" else w.max_batch)
         self.sl_on = np.zeros(cap, dtype=bool)
+        self.sl_ready = np.zeros(cap, dtype=bool)
         self.sl_req = [None] * cap
         self.sl_entry = np.full(cap, -1, dtype=np.int64)
         self.sl_prefix = np.full(cap, -1, dtype=np.int64)
@@ -133,9 +128,10 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.sl_dead = np.zeros(cap)
         self.free_slots = list(range(cap - 1, -1, -1))
         self.n_running = 0
-        self.queue = []
+        self.queue = deque()
+        self.request_times = {} if w.arrival != "closed" else None
         self.stream = Stream(workload, stagger=o.stagger)
-        self.prefill_arrivals = PrefillArrivals(cap, self.n_stacks) if o.prefill_write_model == "arrival" else None
+        self.prefill_queue = PrefillQueue()
         # vLLM free-list tracker (runs alongside packed wear when policy == "vllm_pool")
         self.vllm = None
         self.block_tokens = 0
@@ -146,24 +142,26 @@ class Simulator(_StorageMixin, _OpsMixin):
             self._init_vllm_pool()
         # clocks and counters
         self.t = 0.0
+        self.horizon = o.hours * 3600
+        self.warmup = o.warmup_h * 3600
         self.page_cache = {}
         self.written_cache = {}
         self.programs = np.zeros(len(CAUSES))
         self.seg_erases = np.zeros(len(CAUSES), dtype=np.int64)
         self.block_erases = 0
-        self.m5_erases = 0
         self.stack_programs = np.zeros(self.n_stacks)
+        self.stack_kv_programs = np.zeros(self.n_stacks)
+        self.stack_completed = np.zeros(self.n_stacks)
         self.stack_erases = np.zeros(self.n_stacks, dtype=np.int64)
         self.acc = dict.fromkeys(("steps", "tokens", "batch_s", "ctx_s", "decode_s", "tpot_s", "m5_s",
                                   "m5_die_s", "m5_bank_s", "m5_affected_s", "m5_active_s",
-                                  "stranded_s", "prefill_s"), 0.0)
+                                  "stranded_s", "prefill_s", "prefill_busy_s"), 0.0)
         self.n = dict.fromkeys(("completed", "admitted", "refresh_rd", "refresh_ret", "compaction", "evicted_pages",
                                 "recompute_tokens", "stalls", "reclaims", "waves", "quanta", "dead_pages",
                                 "prefix_write_pages", "cross_stack_read_pages",
-                                "prefix_blocks_hit", "prefix_blocks_miss"), 0.0)
-        self.prefill_dt = 0.0
-        if self.prefill_arrivals is not None:
-            self.acc.update(m5_average_s=0.0, prefill_decode_pages=0.0)
+                                "prefix_blocks_hit", "prefix_blocks_miss", "hbm_stalls"), 0.0)
+        self.acc.update(m5_average_s=0.0, prefill_decode_pages=0.0)
+        self.max_average_extra = 0.0
         self.guard = False
         self.pending_reads = False
         self.drops = 0  # bumps whenever live data dies or moves (retry point of a stalled admission)
@@ -172,10 +170,11 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.m5_affected_frac = 0.0
         self.m5_any_write = False
         self.max_step_extra = self.max_step_extra_die = self.max_step_extra_bank = self.staging_peak = 0.0
-        self.m5_mark = (0.0, 0)
-        self.stack_m5_mark = (np.zeros(self.n_stacks), np.zeros(self.n_stacks, dtype=np.int64))
-        self.tpot_samples = []
-        self.imb_samples = []
+        self.m5_pending = []
+        self.m5_banks = np.zeros((self.n_stacks * d.banks, 2))
+        self.m5_dies = np.zeros((self.n_stacks * d.effective_dies, 2))
+        self.tpot_samples = {}
+        self.imb_samples = {}
         self.free_min = int(self.free_count.sum())
         self.warm = None
         self.timeseries = []
@@ -184,7 +183,14 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.part_segs = part_segs
         if o.weights != "hbm":
             self._place_resident_weights(part_segs)
-        self.hbm_observer = HbmObserver(self) if o.observe_hbm else None
+        sys_opts = getattr(self.clock, "options", None)
+        self.strict_hbm = getattr(sys_opts, "strict_hbm_fit", False)
+        self.hbm_blocked = False
+        self.report_hbm_fit = self.model is not None and self.gpu is not None and (
+            o.weights != "hbm" or getattr(sys_opts, "attach", "cascade") != "cascade"
+            or getattr(sys_opts, "hbm_stacks", None) is not None
+        )
+        self.hbm_observer = HbmObserver(self) if o.observe_hbm or self.strict_hbm or self.report_hbm_fit else None
         kv_part_segs = part_segs - (self.weight_segs_count // self.parts if self.weight_segs_count else 0)
         self.low_wm = o.low_watermark or min(2 + math.ceil(max_req_p / self.P - 1e-9),
                                              max(1, kv_part_segs // 2))
@@ -280,17 +286,9 @@ class Simulator(_StorageMixin, _OpsMixin):
         return float(self.e_ttl[idle].min()) if idle.any() else math.inf
 
     def _decode_slots(self):
-        if self.prefill_arrivals is None:
-            return np.flatnonzero(self.sl_on)
-        return np.flatnonzero(self.sl_on & (self.prefill_arrivals.ready_s <= self.t + 1e-12))
+        return np.flatnonzero(self.sl_on & self.sl_ready)
 
-    def _next_prefill_ready(self):
-        if self.prefill_arrivals is None:
-            return math.inf
-        ready = self.prefill_arrivals.ready_s
-        return float(ready[self.sl_on & (ready > self.t + 1e-12)].min(initial=math.inf))
-
-    def _prefix_read_placement(self, on):
+    def _prefix_read_placement(self, on, ctx=None):
         coalesced = self.opt.prefix_reads != "per_request"
         cross_stack = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
         if not (coalesced or cross_stack or self.intra_parts > 1):
@@ -308,7 +306,8 @@ class Simulator(_StorageMixin, _OpsMixin):
         reader, entry, first, end = np.array(reads, dtype=np.int64).T
         parts = self.sl_part[on]
         source = self.e_part[entry]
-        ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
+        if ctx is None:
+            ctx = self.sl_ctx[on] - self.sl_gen[on] if self.hbm_out else self.sl_ctx[on]
         prefix_pages, prefix_bursts = self.geo.shared_prefix_read_load(ctx[reader], first, end)
         full_pages = (self.geo.per_request_layer_row_pages(ctx) if hasattr(self.geo, "per_request_layer_row_pages")
                       else self.geo.per_request_row_pages(ctx)[None, :])
@@ -382,26 +381,83 @@ class Simulator(_StorageMixin, _OpsMixin):
             **placement,
         )
 
-    def _limit(self, n, T, horizon, warm):
-        """Cut the quantum at the earliest predicted threshold crossing, retention deadline, warm-up end or horizon."""
-        o, t = self.opt, self.t
-        rates = self._rates()
+    def _read_limit(self, n):
+        """Find the earliest threshold at any bank with live reads."""
+        rates, edges = self._rates()
         read = rates > 0
-        if read.any():
-            rate = rates[read]
-            floor = max(1, int(o.rd_slack * o.x / rate.max()))
-            first = float(((o.x - self.reads[read]) / rate).min())
+        if edges:
+            read[list(edges)] = False
+        first = float(((self.opt.x - self.reads[read]) / rates[read]).min(initial=math.inf))
+        highest = float(rates.max(initial=0.0))
+        for s, edge in edges.items():
+            bank_rates = rates[s] + edge
+            remaining = np.full(self.row, self.opt.x - self.read_base[s])
+            if s in self.read_edges:
+                remaining -= self.read_edges[s]
+            active = bank_rates > 0
+            if active.any():
+                deadlines = remaining[active] / bank_rates[active]
+                first = min(first, float(deadlines.min()))
+                highest = max(highest, float(bank_rates.max()))
+        if highest:
+            floor = max(1, int(self.opt.rd_slack * self.opt.x / highest))
             n = min(n, max(floor, math.ceil(first - 1e-9)))
-        for deadline in (self._next_retention(), warm if self.warm is None else math.inf, horizon):
-            if deadline < math.inf:
-                n = min(n, max(1, math.ceil((deadline - t) / T - 1e-9)))
         return n
 
-    def _advance(self, on, k, T):
+    def _context_limit(self, on, n, placement):
+        """Find the first context that changes the HBF read rounds or link load."""
+        if n <= 1 or type(self.clock) is ConstantClock:
+            return n
+        if not hasattr(self.clock, "geometry"):
+            return 1
+        if self.hbm_out:
+            return min(n, min(self.geo.tpp)) if hasattr(self.clock, "options") else n
+        if self.geo.has_hbf_sliding_window:
+            return 1
+        clock = self.clock
+        if not hasattr(clock, "banks"):
+            return 1
+        share = getattr(clock, "ratios", {}).get("pages", 1.0)
+        limited_link = (getattr(clock, "ucie_grade", None) is not None
+                        or getattr(clock, "shared_link_gb_s", None) is not None)
+        ctx = self.sl_ctx[on]
+        parts = self.sl_part[on] % self.intra_parts if self.intra_parts > 1 else None
+        req_stacks = self.sl_part[on] // self.intra_parts if self.multi_stack and not self.striped_stacks else None
+        stack_policy = self.opt.stack_policy if self.multi_stack else None
+        row_pages = getattr(self.geo, "per_request_layer_row_pages", self.geo.per_request_row_pages)
+
+        def load(offset):
+            if placement is not None:
+                placed = self._prefix_read_placement(on, ctx + offset) if offset else placement
+                if limited_link:
+                    return (tuple(placed.stack_burst_bytes.ravel()), tuple(placed.remote_burst_bytes))
+                return tuple(rounds for rounds, _, _ in placed.rounds(clock.banks, clock.balance, share))
+            pages = np.atleast_2d(row_pages(ctx + offset)) * share
+            if limited_link:
+                return tuple(self.geo.per_request_burst_bytes(ctx + offset).ravel())
+            return tuple(stack_read_load(
+                row, parts, self.row if parts is not None else None, req_stacks, stack_policy,
+                banks=clock.banks, stacks=clock.stacks, balance=clock.balance,
+            )[0] for row in pages)
+
+        initial = load(0)
+        if initial == load(n - 1):
+            return n
+        lo, hi = 1, n - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if initial == load(mid):
+                lo = mid + 1
+            else:
+                hi = mid
+        return lo
+
+    def _advance(self, on, k, T, start):
         ctx0 = self.sl_ctx[on]
         ctx1 = ctx0 + k
-        dt = k * T
-        self._update_stranded(dt)
+        if self.request_times is not None:
+            for slot in on[self.sl_gen[on] == 0].tolist():
+                self.request_times[self.sl_req[slot].id]["first_token_s"] = self.t if k == 1 else start + T
         if self.writes_decode:
             if hasattr(self.geo, "written_pages"):
                 self.sl_staged[on] += self.geo.written_pages(ctx0, ctx1)
@@ -460,66 +516,12 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.pending_reads = True
         self.sl_ctx[on] = ctx1
         self.sl_gen[on] += k
-        self.acc["batch_s"] += len(on) * dt
-        self.acc["ctx_s"] += float(ctx0.sum() + ctx1.sum()) / 2 * dt
+        observed = max(0.0, self.t - max(self.warmup, start))
+        self.acc["batch_s"] += len(on) * observed
+        self.acc["ctx_s"] += (float(ctx1.sum()) - len(on) * observed / (2 * T)) * observed
         self.acc["tokens"] += len(on) * k
 
-    def _consume_prefill(self):
-        """Advance clock by serial colocated-prefill time accumulated during admissions."""
-        if self.prefill_dt > 0:
-            dt = self.prefill_dt
-            self.prefill_dt = 0.0
-            self._update_stranded(dt)
-            self.t += dt
-            return dt
-        return 0.0
-
-    def _collect_m5_read_stacks(self, on, read_stacks):
-        """Collect the stacks supplying KV to this set of decoding requests."""
-        read_stacks.update((self.sl_part[on] // self.intra_parts).tolist())
-        if self.opt.prefix_scope == "global":
-            group = self.sl_prefix[on]
-            read_stacks.update((self.e_part[group[group >= 0]] // self.intra_parts).tolist())
-            for slot in on.tolist():
-                read_stacks.update(int(self.e_part[entry]) // self.intra_parts
-                                   for entry in self.sl_prefix_blocks[slot])
-
-    def _quantum(self, n, T, stop=math.inf, *, read_stacks=None):
-        """Run n decode steps of length T; requests complete and arrive at their exact step. Returns steps run."""
-        t0, done, prefill_q = self.t, 0, 0.0
-        while done < n:
-            on = self._decode_slots()
-            if not len(on):
-                break
-            if read_stacks is not None:
-                self._collect_m5_read_stacks(on, read_stacks)
-            k = max(1, min(n - done, int((self.sl_end[on] - self.sl_ctx[on]).min())))
-            if self.free_slots and self.blocked != self.drops:
-                arrival = self.stream.next_time()
-                if arrival < t0 + n * T + prefill_q:
-                    k = min(k, max(1, math.ceil((arrival - t0 - prefill_q) / T - 1e-9) - done))
-            ready = self._next_prefill_ready()
-            if ready < t0 + n * T:
-                k = min(k, max(1, math.ceil((ready - t0) / T - 1e-9) - done))
-            if self.hbm_observer is not None:
-                self.hbm_observer.observe(self, on, k, T)
-            self._advance(on, k, T)
-            done += k
-            self.t = t0 + done * T + prefill_q
-            finished = on[self.sl_ctx[on] >= self.sl_end[on]]
-            for slot in finished.tolist():
-                self._complete(slot)
-            if len(finished) or (self.free_slots and self.stream.next_time() <= self.t + 1e-12):
-                self._admit_pending()
-                prefill_q += self._consume_prefill()
-                if self.t >= stop - 1e-9:
-                    break
-            if self.prefill_arrivals is not None and (len(finished) or ready <= self.t + 1e-12
-                                                       or len(self._decode_slots()) != len(on)):
-                break
-        return done
-
-    def _flush_decode(self):
+    def _flush_decode(self, *, partial=False):
         """Write staged decode pages in whole rows (per partition for packed, per request for dedicated)."""
         if not self.writes_decode:
             return
@@ -529,7 +531,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         row = self.row * self.n_stacks if self.striped_stacks else self.row
         if self.opt.policy == "dedicated":
             for slot in on.tolist():
-                whole = math.floor(self.sl_staged[slot] / row + 1e-9) * row
+                whole = self.sl_staged[slot] if partial else math.floor(self.sl_staged[slot] / row + 1e-9) * row
                 if whole:
                     self.sl_staged[slot] -= whole
                     e = int(self.sl_entry[slot])
@@ -537,16 +539,19 @@ class Simulator(_StorageMixin, _OpsMixin):
                     if self.sl_dead[slot] > EPS:
                         self.sl_dead[slot] = self._retire_dead(e, float(self.sl_dead[slot]))
             return
-        part_keys = (self.sl_part[on] % self.intra_parts) if self.striped_stacks else self.sl_part[on]
-        for part in np.unique(part_keys).tolist():
-            group = on[part_keys == part]
+        part_keys = self.sl_part[on] % self.intra_parts if self.striped_stacks else self.sl_part[on]
+        frontiers = part_keys * self.n_buckets + self.e_bucket[self.sl_entry[on]]
+        for frontier in np.unique(frontiers).tolist():
+            group = on[frontiers == frontier]
             total = float(self.sl_staged[group].sum())
-            whole = math.floor(total / row + 1e-9) * row
+            whole = total if partial else math.floor(total / row + 1e-9) * row
             if whole <= 0:
                 continue
-            share = whole / total
             for slot in group.tolist():
-                pages = float(self.sl_staged[slot]) * share
+                pages = min(whole, float(self.sl_staged[slot]))
+                if pages <= EPS:
+                    break
+                whole -= pages
                 self.sl_staged[slot] -= pages
                 e = int(self.sl_entry[slot])
                 self._write(e, pages, "decode")
@@ -556,7 +561,7 @@ class Simulator(_StorageMixin, _OpsMixin):
     def _housekeeping(self):
         """Idle expiry, read-disturb refresh, retention refresh and background reclaim."""
         o = self.opt
-        for e in np.flatnonzero((self.e_state == IDLE) & (self.e_ttl <= self.t + 1e-9)).tolist():
+        for e in np.flatnonzero((self.e_state == IDLE) & (self.e_ttl <= self.t)).tolist():
             if self.e_state[e] == IDLE:
                 self._kill(e)
         self._flush_reads()
@@ -569,7 +574,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self._close(s)  # blocks past X take no new data
         if o.retention_s:
             n = self.c_count
-            due = self.c_v[:n] & (self.c_t[:n] <= self.t - o.retention_s + 1e-6)
+            due = self.c_v[:n] & (self.c_t[:n] + o.retention_s <= self.t)
             for s in np.unique(self.c_s[:n][due]).tolist():
                 if self.live[s] > EPS:
                     self._refresh(s, "refresh_ret")
@@ -589,170 +594,203 @@ class Simulator(_StorageMixin, _OpsMixin):
                     if self._reclaim(part, state=state, target_free=self.compact_free_wm):
                         state = None
 
-    def _m5(self, step, steps, read_stacks):
-        programs, erases = float(self.programs.sum()), self.m5_erases
-        if not self.multi_stack:
-            dp = programs - self.m5_mark[0]
-            de = erases - self.m5_mark[1]
-            self.m5_any_write = dp > EPS or de > 0
-            self.m5_affected_frac = 1.0 if self.m5_any_write else 0.0
-            if self.opt.m5 != "off":
-                o = self.opt
-                load = {"programs": dp / steps, "erases": de / steps,
-                        "wave_banks": self.row, **step.interference_gaps, "step_ns": step.tpot_ns}
-                result = interference(load, o.m5, o.t_prog, o.t_bers, o.suspend_ns,
-                                      dies=self.dev.effective_dies, banks_per_die=self.dev.effective_banks_per_die,
-                                      block_unit=o.block_unit)
-                self.m5_extra = result["extra_step_ns"]
-                self.m5_extra_die = result.get("extra_step_die_ns", self.m5_extra)
-                self.m5_extra_bank = result.get("extra_step_bank_ns", self.m5_extra)
-                if self.warm is not None:
-                    self.max_step_extra = max(self.max_step_extra, result["max_step_extra_ns"])
-                    self.max_step_extra_die = max(self.max_step_extra_die,
-                                                  result.get("max_step_extra_die_ns", result["max_step_extra_ns"]))
-                    self.max_step_extra_bank = max(self.max_step_extra_bank,
-                                                   result.get("max_step_extra_bank_ns", result["max_step_extra_ns"]))
-            self.m5_mark = (programs, erases)
-            self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
+    def _collect_writes(self):
+        """Convert append spans to per-bank and per-die operation counts."""
+        bpd = self.dev.effective_banks_per_die
+        for s, lo, hi, erase, _ in self.m5_pending:
+            start = int(self.part_of[s]) * self.row
+            kind = int(erase)
+            banks = self.m5_banks[start:start + self.row, kind]
+            banks += int(hi // self.row) - int(lo // self.row)
+            edges = row_edges(lo, hi, self.row)
+            if edges is not None:
+                add_edges(banks, edges, 1.0)
+            if self.row % bpd:
+                for die in range(start // bpd, (start + self.row - 1) // bpd + 1):
+                    first = max(0, die * bpd - start)
+                    stop = min(self.row, (die + 1) * bpd - start)
+                    self.m5_dies[die, kind] += max(
+                        0, math.ceil((hi - first) / self.row) - math.floor((lo - stop) / self.row) - 1)
+            else:
+                width = self.row // bpd
+                dies = self.m5_dies[start // bpd:start // bpd + width, kind]
+                first, stop = int(lo // bpd), math.ceil(hi / bpd)
+                dies += stop // width - first // width
+                edges = row_edges(first, stop, width)
+                if edges is not None:
+                    add_edges(dies, edges, 1.0)
+        self.m5_pending.clear()
+
+    def _m5(self, step, on, spread):
+        self._collect_writes()
+        self.m5_extra = self.m5_extra_die = self.m5_extra_bank = self.m5_affected_frac = 0.0
+        self.m5_any_write = bool(self.m5_banks.any())
+        if not self.m5_any_write:
+            return spread, 0.0
+        o = self.opt
+        steps = 1 if o.prefill_write_model == "arrival" else spread
+        readers = self._m5_reader_banks(on)
+        die_readers = readers.reshape(len(on), -1, self.dev.effective_banks_per_die).any(axis=2)
+        load = {**step.interference_gaps, "step_ns": step.tpot_ns}
+        profiles = ((self.m5_dies, die_readers), (self.m5_banks, readers))
+
+        def delay(unit, count):
+            ops, masks = profiles[unit]
+            return targeted_interference(load, ops, masks.any(axis=0), o.m5, o.t_prog, o.t_bers,
+                                         o.suspend_ns, count)
+
+        selected = 0 if o.block_unit == "die" else 1
+        ops, masks = profiles[selected]
+        self.m5_affected_frac = float((masks & ops.any(axis=1)).any(axis=1).mean())
+        self.m5_extra_die, self.m5_extra_bank = delay(0, steps), delay(1, steps)
+        self.m5_extra = (self.m5_extra_die, self.m5_extra_bank)[selected]
+        average = delay(selected, spread) if steps != spread else self.m5_extra
+        return steps, average
+
+    def _idle_writes(self, duration):
+        """Use idle HBF service time to drain queued operations."""
+        if self.opt.m5 == "off":
             return
-
-        # Multi-stack M5: evaluate write/erase interference independently per stack and track
-        # what fraction of currently running requests reside on a stack experiencing write/erase activity.
-        dp_s = self.stack_programs - self.stack_m5_mark[0]
-        de_s = self.stack_erases - self.stack_m5_mark[1]
-        active = (dp_s > EPS) | (de_s > 0)
-        self.m5_any_write = bool(active.any())
-        on = np.flatnonzero(self.sl_on)
-        if not self.m5_any_write or not len(on):
-            self.m5_affected_frac = 0.0
-        elif self.striped_stacks:
-            self.m5_affected_frac = 1.0
-        else:
-            req_st = self.sl_part[on] // self.intra_parts
-            self.m5_affected_frac = float(np.count_nonzero(active[req_st])) / len(on)
-
-        if self.opt.m5 != "off":
-            o = self.opt
-            ex = ex_die = ex_bank = 0.0
-            mx = mx_die = mx_bank = 0.0
-            for st in range(self.n_stacks) if read_stacks is None else sorted(read_stacks):
-                if not active[st]:
-                    continue
-                load = {"programs": float(dp_s[st]) / steps, "erases": float(de_s[st]) / steps,
-                        "wave_banks": self.row, **step.interference_gaps, "step_ns": step.tpot_ns}
-                result = interference(load, o.m5, o.t_prog, o.t_bers, o.suspend_ns,
-                                      dies=self.dev.effective_dies, banks_per_die=self.dev.effective_banks_per_die,
-                                      block_unit=o.block_unit)
-                ex = max(ex, result["extra_step_ns"])
-                ex_die = max(ex_die, result.get("extra_step_die_ns", result["extra_step_ns"]))
-                ex_bank = max(ex_bank, result.get("extra_step_bank_ns", result["extra_step_ns"]))
-                mx = max(mx, result["max_step_extra_ns"])
-                mx_die = max(mx_die, result.get("max_step_extra_die_ns", result["max_step_extra_ns"]))
-                mx_bank = max(mx_bank, result.get("max_step_extra_bank_ns", result["max_step_extra_ns"]))
-            self.m5_extra, self.m5_extra_die, self.m5_extra_bank = ex, ex_die, ex_bank
-            if self.warm is not None:
-                self.max_step_extra = max(self.max_step_extra, mx)
-                self.max_step_extra_die = max(self.max_step_extra_die, mx_die)
-                self.max_step_extra_bank = max(self.max_step_extra_bank, mx_bank)
-        self.m5_mark = (programs, erases)
-        self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
+        self._collect_writes()
+        for counts in (self.m5_dies, self.m5_banks):
+            busy_ns = counts @ (self.opt.t_prog, self.opt.t_bers)
+            left = np.maximum(0, busy_ns - duration * 1e9)
+            counts *= np.divide(left, busy_ns, out=np.zeros_like(left), where=busy_ns > 0)[:, None]
 
     def _staging(self):
         on = np.flatnonzero(self.sl_on)
         pages = float(self.sl_staged[on].sum()) + len(on) * self.geo.partial_pages()
-        held = float(self.sl_gen[on].sum()) * self.geo.hbf_token_bytes if self.hbm_out else 0.0
-        self.staging_peak = max(self.staging_peak, pages * self.dev.page_bytes + held)
+        self.staging_peak = max(self.staging_peak, pages * self.dev.page_bytes)
         self.peak_live_pages = max(self.peak_live_pages, float(self.live.sum()))
 
-    def run(self):
-        """Simulate ``hours``; returns the summary row (rates over the time after the warm-up)."""
-        o = self.opt
-        timed = self.prefill_arrivals
-        wall = time.perf_counter()
-        horizon, warm = o.hours * 3600, o.warmup_h * 3600
-        next_report, step, stuck = 0.0, None, 0
-        scheduled_tpot_ms = None
-        track_read_stacks = (o.m5 != "off" and self.multi_stack and not self.striped_stacks
-                             and not self.weight_entries)
-        if warm <= 0:
+    def _wall_to(self, when, *, idle=False):
+        dt = when - self.t
+        self._update_stranded(dt)
+        if idle:
+            if self.opt.prefill == "colocated" and self.prefill_queue.pending:
+                self.acc["prefill_busy_s"] += dt
+            self._idle_writes(dt)
+        self.t = when
+        if self.warm is None and self.t >= self.warmup:
             self.warm = self._snapshot()
+
+    def _events(self):
+        self._housekeeping()
+        self._commit_prefill()
         self._admit_pending()
-        self._consume_prefill()
-        while self.t < horizon - 1e-9:
-            if self.warm is None and self.t >= warm - 1e-9:
-                self.warm = self._snapshot()
-            if self.t >= next_report - 1e-9:
+        self._staging()
+
+    def _next_event(self):
+        return min(self.horizon, self.warmup if self.warm is None else math.inf,
+                   self.stream.next_time(), self.prefill_queue.next_ready(),
+                   self._next_retention(), self._next_ttl())
+
+    def _decode(self, step, on, placement):
+        base = step.tpot_ns / 1e9
+        if not math.isfinite(base) or base <= 0:
+            raise ValueError("decode step time must be finite and positive")
+        start, deadline = self.t, self._next_event()
+        tol = max(1e-14, 4 * math.ulp(deadline))
+        # A step finishing at warmup belongs to the new window. A step
+        # finishing at horizon would be outside it.
+        inclusive = deadline != self.horizon and (self.warm is not None or deadline != self.warmup)
+        until_event = deadline - start + (tol if inclusive else -tol)
+        remaining = int((self.sl_end[on] - self.sl_ctx[on]).min())
+        budget = max(1, min(int(self.opt.quantum_s / base + 1e-9), remaining))
+        spread = self._read_limit(self._context_limit(on, budget, placement))
+        imbalance = self._stack_imbalance(on, placement)
+        n = max(1, min(spread, math.floor(until_event / base)))
+        if self.strict_hbm:
+            n = self.hbm_observer.step_limit(self, on, n)
+            if n == 0:
+                # Flush a partly filled write row when necessary for strict capacity.
+                self._flush_reads()
+                self._flush_decode(partial=True)
+                n = self.hbm_observer.step_limit(self, on, 1)
+                if n == 0:
+                    raise CapacityError("The admitted batch exceeds HBM capacity for one decode step")
+        spread, mean_control = self._m5(step, on, spread)
+        scheduled = base + self.m5_extra / 1e9
+        n = max(1, min(n, spread, math.floor(until_event / scheduled),
+                       int(self.opt.quantum_s / scheduled + 1e-9)))
+        end = start + n * scheduled
+        if abs(end - deadline) <= tol:
+            end = deadline
+        affected = self.m5_affected_frac
+        extra = (self.m5_extra, self.m5_extra_die, self.m5_extra_bank)
+        writing = self.m5_any_write
+        if writing:
+            served_ns = min(end, self.horizon) - start
+            for counts in (self.m5_banks, self.m5_dies):
+                busy_ns = counts @ (self.opt.t_prog, self.opt.t_bers)
+                limit = np.divide(served_ns * 1e9, busy_ns, out=np.ones_like(busy_ns), where=busy_ns > 0)
+                counts *= (1 - np.minimum(n / spread, limit))[:, None]
+                counts[counts < EPS] = 0
+        if self.hbm_observer is not None:
+            self.hbm_observer.observe(self, on, n, scheduled)
+        wall_end = min(end, self.horizon)
+        while (event := self._next_event()) < wall_end:
+            self._wall_to(event)
+            self._housekeeping()
+            self._commit_prefill()
+            self._enqueue_arrivals()
+        self._wall_to(wall_end)
+        if self.t >= self.horizon:
+            observed = max(0.0, wall_end - max(self.warmup, start))
+            self.acc["batch_s"] += len(on) * observed
+            self.acc["ctx_s"] += float(self.sl_ctx[on].sum()) * observed
+            return None
+        self._advance(on, n, scheduled, start)
+        self._staging()
+        self._flush_reads()
+        for slot in on[self.sl_ctx[on] >= self.sl_end[on]].tolist():
+            self._complete(slot)
+        self._flush_decode()
+        self.n["quanta"] += 1
+        self.acc["steps"] += n
+        self.acc["decode_s"] += n * scheduled
+        self.acc["tpot_s"] += n * base
+        for key, delay in zip(("m5_s", "m5_die_s", "m5_bank_s"), extra):
+            self.acc[key] += n * delay / 1e9
+        self.acc["m5_average_s"] += n * mean_control / 1e9
+        self.acc["m5_affected_s"] += n * scheduled * affected
+        if writing:
+            self.acc["m5_active_s"] += n * scheduled
+        if self.warm is not None:
+            self.tpot_samples[scheduled * 1e3] = self.tpot_samples.get(scheduled * 1e3, 0) + n
+            self.imb_samples[imbalance] = self.imb_samples.get(imbalance, 0) + n
+            self.max_step_extra = max(self.max_step_extra, extra[0])
+            self.max_step_extra_die = max(self.max_step_extra_die, extra[1])
+            self.max_step_extra_bank = max(self.max_step_extra_bank, extra[2])
+            self.max_average_extra = max(self.max_average_extra, mean_control)
+        return scheduled * 1e3
+
+    def run(self):
+        """Replay events in the half-open window ending at the configured horizon."""
+        o = self.opt
+        wall = time.perf_counter()
+        next_report, step, scheduled_tpot_ms = 0.0, None, None
+        if self.warmup == 0:
+            self.warm = self._snapshot()
+        while self.t < self.horizon:
+            self._events()
+            if self.t >= next_report:
                 self._record(step, scheduled_tpot_ms)
                 next_report = (math.floor(self.t / o.report_s + 1e-9) + 1) * o.report_s
-            on_now = self._decode_slots()
-            if not len(on_now):
-                if not self.n_running and self.queue and self.blocked == self.drops and self._next_ttl() == math.inf:
+            on = self._decode_slots()
+            gpu_busy = o.prefill == "colocated" and self.prefill_queue.busy_until > self.t
+            if not len(on) or gpu_busy:
+                if (not self.n_running and self.queue and self.blocked == self.drops and not self.hbm_blocked
+                        and self._next_ttl() == math.inf):
                     raise CapacityError(f"The next request does not fit even after reclaim (t = {self.t:.1f} s, "
                                         f"{self.S} segments of {self.P} pages); raise --capacity-gib")
-                events = [self.stream.next_time(), horizon, next_report, self._next_retention(), self._next_ttl()]
-                if timed is not None:
-                    events.append(self._next_prefill_ready())
-                if self.warm is None:
-                    events.append(warm)
-                before = self.t
-                self.t = max(min(events), self.t)
-                self._update_stranded(self.t - before)
-                self._housekeeping()
-                self.m5_mark = (float(self.programs.sum()), self.m5_erases)
-                self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
-                if timed is not None:
-                    timed.mark = timed.written.copy()
-                    self.m5_extra = self.m5_extra_die = self.m5_extra_bank = 0.0
-                self._admit_pending()
-                self._consume_prefill()
-                stuck = stuck + 1 if self.t <= before and not self.n_running else 0
-                if stuck > 1000:
-                    raise RuntimeError(f"The simulation makes no progress at t = {self.t:.3f} s")
+                self._wall_to(min(next_report, self._next_event()), idle=True)
                 continue
-            placement = self._prefix_read_placement(on_now)
-            imb_now = self._stack_imbalance(on_now, placement)
-            step = self._clock_step(on_now, placement)
-            T = (step.tpot_ns + self.m5_extra) / 1e9
-            n = self._limit(max(1, int(o.quantum_s / T + 1e-9)), T, horizon, warm)
-            stop = min(horizon, warm) if self.warm is None else horizon
-            start = self.t
-            reader_stacks = self.sl_part[on_now] // self.intra_parts if timed is not None else None
-            read_stacks = set() if track_read_stacks else None
-            steps = self._quantum(n, T, stop, read_stacks=read_stacks)
-            self.n["quanta"] += 1
-            self._staging()
-            self._flush_reads()  # before the flush: staged pages were read from HBM, not HBF
-            self._flush_decode()
-            self._housekeeping()
-            if steps:
-                scheduled_tpot_ms = T * 1e3
-                self.acc["steps"] += steps
-                self.acc["decode_s"] += steps * T
-                self.acc["tpot_s"] += steps * step.tpot_ns / 1e9
-                if timed is not None:
-                    timed.interference(self, step, start, steps, reader_stacks, read_stacks)
-                    self.m5_mark = (float(self.programs.sum()), self.m5_erases)
-                    self.stack_m5_mark = (self.stack_programs.copy(), self.stack_erases.copy())
-                    self.acc["m5_average_s"] += steps * timed.mean_control / 1e9
-                self.acc["m5_s"] += steps * self.m5_extra / 1e9
-                self.acc["m5_die_s"] += steps * self.m5_extra_die / 1e9
-                self.acc["m5_bank_s"] += steps * self.m5_extra_bank / 1e9
-                if timed is None:
-                    self._m5(step, steps, read_stacks)
-                self.acc["m5_affected_s"] += steps * T * self.m5_affected_frac
-                if self.m5_any_write:
-                    self.acc["m5_active_s"] += steps * T * (1.0 if timed is None else timed.write_step_fraction)
-                if self.warm is not None:
-                    if timed is None:
-                        self.tpot_samples.append(((step.tpot_ns + self.m5_extra) / 1e6, float(steps)))
-                    else:
-                        times, counts = np.unique(timed.samples, return_counts=True)
-                        self.tpot_samples.extend(zip((step.tpot_ns + times) / 1e6, counts.astype(float)))
-                    self.imb_samples.append((imb_now, float(steps)))
-            self._admit_pending()
-            self._consume_prefill()
-        if self.warm is None:
-            self.warm = self._snapshot()
+            placement = self._prefix_read_placement(on)
+            step = self._clock_step(on, placement)
+            scheduled = self._decode(step, on, placement)
+            if scheduled is not None:
+                scheduled_tpot_ms = scheduled
         self._record(step, scheduled_tpot_ms)
         self.wall_s = time.perf_counter() - wall
         return self.summary()
@@ -761,6 +799,8 @@ class Simulator(_StorageMixin, _OpsMixin):
     def _snapshot(self):
         snap = {"t": self.t, "programs": self.programs.copy(), "seg_erases": self.seg_erases.copy(),
                 "block_erases": self.block_erases, "pec": self.pec.copy(), "acc": dict(self.acc), "n": dict(self.n),
+                "stack_programs": self.stack_programs.copy(), "stack_kv_programs": self.stack_kv_programs.copy(),
+                "stack_completed": self.stack_completed.copy(),
                 "vllm": dict(self.vllm.counts) if self.vllm is not None else {}}
         if self.weight_split is not None:
             snap["weight"] = {
@@ -785,7 +825,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         row = {"t_s": self.t, "running": self.n_running, "queued": len(self.queue),
                "sum_context": int(self.sl_ctx[on].sum()),
                "tpot_ms": step.tpot_ns / 1e6 if step else None,
-               "tpot_m5_ms": (step.tpot_ns + self.m5_extra) / 1e6 if step else None,
+               "tpot_m5_ms": scheduled_tpot_ms,
                "scheduled_tpot_ms": scheduled_tpot_ms}
         row |= {f"{cause}_gb": self.programs[i] * page / 1e9 for i, cause in enumerate(CAUSES)}
         row |= {f"erases_{cause}": int(self.seg_erases[i]) for i, cause in enumerate(CAUSES)}
@@ -797,7 +837,7 @@ class Simulator(_StorageMixin, _OpsMixin):
 
     def summary(self):
         o, d, w0 = self.opt, self.dev, self.warm
-        span = max(self.t - w0["t"], 1e-9)
+        span = self.horizon - self.warmup
         page, ppb = d.page_bytes, d.pages_per_block
         prog = self.programs - w0["programs"]
         host = prog[CAUSE["prefill"]] + prog[CAUSE["decode"]]
@@ -819,7 +859,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                "x": o.x, "stacks": o.stacks, "mean_batch": acc["batch_s"] / span, "mean_context": mean_ctx,
                "mean_tpot_ms": tpot * 1e3 if steps else None,
                "mean_scheduled_tpot_ms": acc["decode_s"] / steps * 1e3 if steps else None,
-               "tpot_m5_ms": (acc["tpot_s"] + acc["m5_s"]) / steps * 1e3 if steps else None,
+               "tpot_m5_ms": acc["decode_s"] / steps * 1e3 if steps else None,
                "max_step_extra_ms": self.max_step_extra / 1e6,
                "tpot_m5_die_ms": (acc["tpot_s"] + acc["m5_die_s"]) / steps * 1e3 if steps else None,
                "max_step_extra_die_ms": self.max_step_extra_die / 1e6,
@@ -861,11 +901,24 @@ class Simulator(_StorageMixin, _OpsMixin):
         row["cross_stack_read_gb"] = n["cross_stack_read_pages"] * page / 1e9
         row["prefix_blocks_hit"] = int(n["prefix_blocks_hit"])
         row["prefix_blocks_miss"] = int(n["prefix_blocks_miss"])
-        row["tpot_p50_ms"] = _weighted_pct(self.tpot_samples, 50)
-        row["tpot_p90_ms"] = _weighted_pct(self.tpot_samples, 90)
-        row["tpot_p99_ms"] = _weighted_pct(self.tpot_samples, 99)
-        row["stack_imbalance_mean"] = _weighted_mean(self.imb_samples)
-        row["stack_imbalance_p90"] = _weighted_pct(self.imb_samples, 90)
+        for pct in (50, 90, 99):
+            row[f"tpot_p{pct}_ms"] = _weighted_pct(self.tpot_samples.items(), pct)
+        for metric, end in (("queue_delay", "admission_s"), ("ttft", "first_token_s")):
+            samples = [((req[end] - req["arrival_s"]) * 1e3, 1)
+                       for req in (self.request_times or {}).values()
+                       if req[end] is not None and self.warmup <= req[end] < self.horizon]
+            for pct in (50, 90, 99):
+                row[f"{metric}_p{pct}_ms"] = _weighted_pct(samples, pct)
+        row["stack_imbalance_mean"] = _weighted_mean(self.imb_samples.items())
+        row["stack_imbalance_p90"] = _weighted_pct(self.imb_samples.items(), 90)
+        row["rate_scope"] = "fleet" if self.multi_stack else "per_stack"
+        for st in range(self.n_stacks):
+            row[f"stack_{st}_program_gb_s"] = (self.stack_programs[st] - w0["stack_programs"][st]) * page / span / 1e9
+            row[f"stack_{st}_kv_write_gb_s"] = (
+                (self.stack_kv_programs[st] - w0["stack_kv_programs"][st]) * page / span / 1e9)
+            row[f"stack_{st}_req_per_s"] = (self.stack_completed[st] - w0["stack_completed"][st]) / span
+            blocks = self.row * (self.pec[self.stack_of == st] - w0["pec"][self.stack_of == st]).sum()
+            row[f"stack_{st}_block_erases_per_s"] = blocks / span
         row["m5_affected_req_frac"] = (acc["m5_affected_s"] / acc["decode_s"]) if acc["decode_s"] > 0 else 0.0
         row["m5_affected_when_writing"] = (acc["m5_affected_s"] / acc["m5_active_s"]) if acc["m5_active_s"] > 0 else 0.0
         if self.n_stacks > 1:
@@ -889,17 +942,21 @@ class Simulator(_StorageMixin, _OpsMixin):
                 "violations_overlap": int(vllm.get("overlap", 0)),
                 "violations_live_erase": int(vllm.get("live_erase", 0)),
                 "legalize_gb": vllm.get("legalize_pages", 0) * page * self.geo.layers / 1e9,
-                "prefill_s": acc["prefill_s"], "quanta": int(self.n["quanta"]), "wall_s": self.wall_s}
-        if self.prefill_arrivals is not None:
+                "prefill_s": acc["prefill_s"], "prefill_busy_s": acc["prefill_busy_s"],
+                "quanta": int(self.n["quanta"]), "wall_s": self.wall_s}
+        if o.prefill_write_model == "arrival":
             row.update(prefill_write_model=o.prefill_write_model, prefill_transfer_gb_s=o.prefill_transfer_gb_s,
                        prefill_decode_pages=acc["prefill_decode_pages"],
                        m5_arrival_extra_ms=acc["m5_s"] / steps * 1e3 if steps else None,
                        m5_average_extra_ms=acc["m5_average_s"] / steps * 1e3 if steps else None,
-                       max_step_extra_average_ms=self.prefill_arrivals.max_control / 1e6)
+                       max_step_extra_average_ms=self.max_average_extra / 1e6)
         if self.weight_split is not None:
             row.update(self._weight_summary(w0, page, span, days))
-        row.update(self._hbm_fit(row["mean_batch"]))
-        if self.hbm_observer is not None:
+        if self.report_hbm_fit or self.strict_hbm:
+            row.update(self.hbm_observer.fit_summary(self))
+        if self.strict_hbm:
+            row["hbm_admission_stalls"] = int(n["hbm_stalls"])
+        if o.observe_hbm:
             row.update(self.hbm_observer.summary())
         return row
 
@@ -923,36 +980,6 @@ class Simulator(_StorageMixin, _OpsMixin):
             "weight_avg_pec_per_day": w_avg_day,
         }
 
-    def _hbm_fit(self, mean_batch):
-        """HBM capacity check at the run's mean batch; only with HBF weights or non-default packaging."""
-        o = self.opt
-        sys_opts = getattr(self.clock, "options", None)
-        non_default_pkg = sys_opts is not None and (
-            getattr(sys_opts, "attach", "cascade") != "cascade"
-            or getattr(sys_opts, "hbm_stacks", None) is not None
-            or getattr(sys_opts, "strict_hbm_fit", False)
-        )
-        if self.gpu is not None and self.model is not None and (o.weights != "hbm" or non_default_pkg):
-            from ...registry import REGISTRY
-            ev = REGISTRY.get_evaluator("system")
-            if ev is not None:
-                if sys_opts is None:
-                    sys_opts = ev.SystemOptions(
-                        weights=o.weights,
-                        weight_hbf_frac=o.weight_hbf_frac,
-                        weight_hbf_layers=o.weight_hbf_layers,
-                    )
-                cap_batch = max(1, int(round(mean_batch or 1)))
-                w_hbm_frac = self.weight_split.hbm_frac if self.weight_split is not None else 1.0
-                cap = ev.check_hbm_capacity(
-                    self.model, self.gpu, batch=cap_batch,
-                    options=sys_opts, hbf_stacks=o.stacks,
-                    staging_bytes=self.staging_peak,
-                    weights_on_hbm_frac=w_hbm_frac,
-                )
-                return {"hbm_fits": cap.fits, "hbm_fit_message": cap.message}
-        return {}
-
     def segment_rows(self):
         rows = []
         for s in range(self.S):
@@ -962,6 +989,10 @@ class Simulator(_StorageMixin, _OpsMixin):
             row |= {f"erases_{cause}": int(self.erases[s, i]) for i, cause in enumerate(CAUSES)}
             rows.append(row)
         return rows
+
+    @property
+    def m5_erases(self):
+        return int(self.stack_erases.sum())
 
 
 def _weighted_mean(samples):

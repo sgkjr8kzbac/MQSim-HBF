@@ -7,6 +7,26 @@ import numpy as np
 from ...frontend.kv.policy import choose_partition, frontier_bucket, request_stack_key
 from .options import ACTIVE, CAUSE, EPS, FULL, IDLE, OPEN, PREFIX, WEIGHT, CapacityError
 
+def row_edges(lo, hi, width):
+    first, last = lo % width, hi % width
+    if abs(first - last) <= EPS:
+        return None
+    return first, last
+
+
+def add_edges(counts, edges, scale):
+    first, last = edges
+    lo, hi = sorted((first, last))
+    start, stop = int(lo), math.ceil(hi) - 1
+    signed = scale if last > first else -scale
+    if start == stop:
+        counts[start] += signed * (hi - lo)
+        return
+    counts[start] += signed * (start + 1 - lo)
+    counts[start + 1:stop] += signed
+    counts[stop] += signed * (hi - stop)
+
+
 WRITTEN_CACHE_MAX = 1 << 16  # entries of the per-simulator _written cache
 
 
@@ -68,6 +88,7 @@ class _StorageMixin:
             else:
                 s = int(self.c_s[i])
                 p = self.part_of[s]
+                self._trim_runs(i, rem, newest=False)
                 self.c_n[i] -= rem
                 self.e_pages[e] -= rem
                 self.live[s] -= rem
@@ -99,6 +120,7 @@ class _StorageMixin:
             else:
                 s = int(self.c_s[i])
                 p = self.part_of[s]
+                self._trim_runs(i, rem, newest=True)
                 self.c_n[i] -= rem
                 self.e_pages[e] -= rem
                 self.live[s] -= rem
@@ -168,32 +190,67 @@ class _StorageMixin:
         self.programs[CAUSE[cause]] += n
 
     # ---- occupancy rows --------------------------------------------------------------------
-    def _row(self, e, s, n):
+    def _row(self, e, s, n, start=0.0):
         rows = self.e_rows[e]
         i = rows.get(s)
-        if i is not None:  # keeps the older write time (conservative for retention)
-            self.c_n[i] += n
-            return
-        if self.c_count == len(self.c_e):
-            if self.dead_rows > self.c_count // 2:
-                self._compact_rows()
+        if i is None:
+            if self.c_count == len(self.c_e):
+                if self.dead_rows > self.c_count // 2:
+                    self._compact_rows()
+                else:
+                    for name in ("c_e", "c_s", "c_n", "c_t", "c_v", "c_full"):
+                        array = getattr(self, name)
+                        grown = np.zeros(2 * len(array), dtype=array.dtype)
+                        grown[:len(array)] = array
+                        setattr(self, name, grown)
+            i = self.c_count
+            self.c_e[i], self.c_s[i], self.c_n[i], self.c_t[i], self.c_v[i] = e, s, 0.0, self.t, True
+            self.c_full[i] = 0.0
+            self.c_count += 1
+            rows[s] = i
+            self.c_runs[i] = []
+        runs = self.c_runs[i]
+        stop = start + n
+        if runs and abs(runs[-1][1] - start) <= EPS:
+            runs[-1] = (runs[-1][0], stop)
+        else:
+            runs.append((start, stop))
+        self.c_n[i] += n
+        self.c_full[i] += int(stop // self.row) - int(start // self.row)
+        self._add_read_edge(i, start, stop)
+
+    def _add_read_edge(self, i, lo, hi):
+        edges = row_edges(lo, hi, self.row)
+        if edges is not None:
+            if i not in self.c_edges:
+                self.c_edges[i] = np.zeros(self.row)
+            add_edges(self.c_edges[i], edges, 1.0)
+
+    def _trim_runs(self, i, pages, *, newest):
+        runs = self.c_runs[i]
+        at = -1 if newest else 0
+        while pages > EPS and runs:
+            lo, hi = runs[at]
+            if hi - lo <= pages + EPS:
+                pages -= hi - lo
+                runs.pop(at)
             else:
-                for name in ("c_e", "c_s", "c_n", "c_t", "c_v"):
-                    array = getattr(self, name)
-                    grown = np.zeros(2 * len(array), dtype=array.dtype)
-                    grown[:len(array)] = array
-                    setattr(self, name, grown)
-        i = self.c_count
-        self.c_e[i], self.c_s[i], self.c_n[i], self.c_t[i], self.c_v[i] = e, s, n, self.t, True
-        self.c_count += 1
-        rows[s] = i
+                runs[at] = (lo, hi - pages) if newest else (lo + pages, hi)
+                break
+        self.c_full[i] = 0
+        self.c_edges.pop(i, None)
+        for lo, hi in runs:
+            self.c_full[i] += int(hi // self.row) - int(lo // self.row)
+            self._add_read_edge(i, lo, hi)
 
     def _compact_rows(self):
         self._flush_reads()
         keep = np.flatnonzero(self.c_v[:self.c_count])
-        for name in ("c_e", "c_s", "c_n", "c_t", "c_v"):
+        for name in ("c_e", "c_s", "c_n", "c_t", "c_v", "c_full"):
             array = getattr(self, name)
             array[:len(keep)] = array[keep]
+        self.c_runs = {i: self.c_runs[old] for i, old in enumerate(keep.tolist())}
+        self.c_edges = {i: self.c_edges[old] for i, old in enumerate(keep.tolist()) if old in self.c_edges}
         self.c_v[len(keep):] = False
         self.c_count, self.dead_rows = len(keep), 0
         for rows in self.e_rows.values():
@@ -205,6 +262,8 @@ class _StorageMixin:
         """Invalidate occupancy row i; returns (entry, pages)."""
         e, s, n = int(self.c_e[i]), int(self.c_s[i]), float(self.c_n[i])
         self.c_v[i] = False
+        self.c_runs.pop(i)
+        self.c_edges.pop(i, None)
         self.dead_rows += 1
         self.drops += 1
         p = self.part_of[s]
@@ -253,9 +312,10 @@ class _StorageMixin:
         self.seg_erases[c] += 1
         self.block_erases += self.row
         if not self.opt.pre_open or cause == "replay":
-            self.m5_erases += self.row
             self.stack_erases[self.stack_of[s]] += self.row
-        self.reads[s] = 0.0
+            if self.opt.m5 != "off":
+                self.m5_pending.append((s, 0.0, float(self.row), True, self.t))
+        self._reset_reads(s)
 
     def _open(self, part, cause, owner=-1, prefix=False, bucket=0, epoch=-1, weight=False):
         """Take a free segment of ``part`` and write its row 0 (an erase), reclaiming first when none is free."""
@@ -340,9 +400,8 @@ class _StorageMixin:
                 if s >= 0 and align and self.opt.align == "row":
                     pad = math.ceil(self.fill[s] / self.row - 1e-9) * self.row - self.fill[s]
                     if pad > EPS:
+                        self._program_span(s, "padding", self.fill[s], pad)
                         self.fill[s] += pad
-                        self._program("padding", pad)
-                        self.stack_programs[st] += pad
                         if self.fill[s] >= self.P - EPS:
                             self._close(s)
                             s = -1
@@ -350,6 +409,7 @@ class _StorageMixin:
                     s = self._open(part, cause, prefix=use_prefix, bucket=bucket, epoch=epoch, weight=is_weight)
                 align = False
             k = min(n, self.P - self.fill[s])
+            start = self.fill[s]
             self.fill[s] += k
             self.live[s] += k
             self.part_live[self.part_of[s]] += k
@@ -357,13 +417,10 @@ class _StorageMixin:
             if tot_live > self.peak_live_pages:
                 self.peak_live_pages = tot_live
             self.e_pages[e] += k
-            self._row(e, s, k)
-            self._program(cause, k)
-            self.stack_programs[st] += k
+            self._row(e, s, k, start)
+            self._program_span(s, cause, start, k)
             if is_weight and cause in ("refresh_rd", "refresh_ret"):
                 self.weight_refresh_pages += k
-            if cause == "prefill" and self.prefill_arrivals is not None:
-                self.prefill_arrivals.written[st] += k
             n -= k
             if self.fill[s] >= self.P - EPS:
                 self._close(s)
@@ -381,43 +438,85 @@ class _StorageMixin:
             return
         self._write_part(e, int(self.e_part[e]), n, cause, align=align)
 
+    def _program_span(self, s, cause, start, pages):
+        self._program(cause, pages)
+        stack = self.stack_of[s]
+        self.stack_programs[stack] += pages
+        if cause in ("prefill", "decode"):
+            self.stack_kv_programs[stack] += pages
+        if self.opt.m5 != "off":
+            pending = self.m5_pending
+            stop = start + pages
+            if pending:
+                last, lo, hi, erase, when = pending[-1]
+                if last == s and not erase and when == self.t and abs(hi - start) <= EPS:
+                    pending.pop()
+                    start = lo
+            pending.append((s, start, stop, False, self.t))
+        if cause == "prefill" and self.opt.prefill_write_model == "arrival" and self._decode_slots().size:
+            self.acc["prefill_decode_pages"] += pages
+
+    def _reset_reads(self, s):
+        self.reads[s] = self.read_base[s] = 0.0
+        self.read_edges.pop(s, None)
+
+    def _read_row(self, i, scale):
+        s = int(self.c_s[i])
+        self.read_base[s] += self.c_full[i] * scale
+        if i in self.c_edges:
+            corrections = self.read_edges.setdefault(s, np.zeros(self.row))
+            corrections += self.c_edges[i] * scale
+        self.reads[s] = self.read_base[s] + (self.read_edges[s].max() if s in self.read_edges else 0.0)
+
     def _read_once(self, e):
-        """Prefill attention over a cached entry: every page is read once (no share, no skew)."""
-        for s, i in self.e_rows[e].items():
-            self.reads[s] += self.c_n[i] * self.read_mult / self.row
+        for i in self.e_rows[e].values():
+            self._read_row(i, self.read_mult)
 
     def _read_weights_once(self):
-        """One prefill forward pass reads every HBF-resident weight page once."""
-        for we in self.weight_entries:
-            for s, i in self.e_rows[we].items():
-                self.reads[s] += self.c_n[i] * self.weight_read_scale
+        for e in self.weight_entries:
+            for i in self.e_rows[e].values():
+                self._read_row(i, self.weight_read_scale)
 
-    # ---- block reads -----------------------------------------------------------------------
-    def _flush_reads(self):
-        """Apply the read steps accrued since the last flush to the segments holding each entry."""
-        if not self.pending_reads:
-            return
+    def _read_load(self, entry_steps):
         n = self.c_count
         ce = self.c_e[:n]
-        weight = self.c_n[:n] * self.e_steps[ce]
-        weight[~self.c_v[:n]] = 0.0
+        weight = entry_steps[ce] * self.read_scale
         if self.weight_entries:
-            is_w = self.e_kind[ce] == WEIGHT
-            kv_w = np.where(is_w, 0.0, weight)
-            wt_w = np.where(is_w, weight, 0.0)
-            self.reads += (np.bincount(self.c_s[:n], kv_w, self.S) * self.read_scale
-                           + np.bincount(self.c_s[:n], wt_w, self.S) * self.weight_read_scale)
-        else:
-            self.reads += np.bincount(self.c_s[:n], weight, self.S) * self.read_scale
+            is_weight = self.e_kind[ce] == WEIGHT
+            weight[is_weight] = entry_steps[ce[is_weight]] * self.weight_read_scale
+        weight[~self.c_v[:n]] = 0.0
+        base = np.bincount(self.c_s[:n], self.c_full[:n] * weight, self.S)
+        partial = {}
+        for i, corrections in self.c_edges.items():
+            if weight[i] > 0:
+                s = int(self.c_s[i])
+                if s not in partial:
+                    partial[s] = np.zeros(self.row)
+                partial[s] += corrections * weight[i]
+        return base, partial
+
+    def _flush_reads(self):
+        """Apply completed steps to the banks which supplied those reads."""
+        if not self.pending_reads:
+            return
+        base, partial = self._read_load(self.e_steps)
+        self.read_base += base
+        self.reads += base
+        for s, counts in partial.items():
+            if s in self.read_edges:
+                self.read_edges[s] += counts
+            else:
+                self.read_edges[s] = counts
+            self.reads[s] = self.read_base[s] + self.read_edges[s].max()
         self.e_steps[:] = 0.0
         self.pending_reads = False
 
     def _entry_reads(self, e):
-        k = self.e_steps[e]
-        if k:
+        steps = self.e_steps[e]
+        if steps:
             scale = self.weight_read_scale if self.e_kind[e] == WEIGHT else self.read_scale
-            for s, i in self.e_rows[e].items():
-                self.reads[s] += self.c_n[i] * k * scale
+            for i in self.e_rows[e].values():
+                self._read_row(i, steps * scale)
             self.e_steps[e] = 0.0
 
     def _rates(self):
@@ -443,75 +542,61 @@ class _StorageMixin:
                     elif be not in seen:
                         seen.add(be)
                         rate[be] = 1.0
-        n = self.c_count
-        ce = self.c_e[:n]
-        weight = self.c_n[:n] * rate[ce]
-        weight[~self.c_v[:n]] = 0.0
-        if self.weight_entries:
-            is_w = self.e_kind[ce] == WEIGHT
-            kv_w = np.where(is_w, 0.0, weight)
-            wt_w = np.where(is_w, weight, 0.0)
-            return (np.bincount(self.c_s[:n], kv_w, self.S) * self.read_scale
-                    + np.bincount(self.c_s[:n], wt_w, self.S) * self.weight_read_scale)
-        return np.bincount(self.c_s[:n], weight, self.S) * self.read_scale
+        return self._read_load(rate)
+
+    def _m5_reader_banks(self, on):
+        """Physical banks supplying the private, shared and weight pages for each reader."""
+        readers = []
+        for slot in on.tolist():
+            entries = [int(self.sl_entry[slot]), *self.sl_prefix_blocks[slot], *self.weight_entries]
+            if self.sl_prefix[slot] >= 0:
+                entries.append(int(self.sl_prefix[slot]))
+            banks = np.zeros(self.n_stacks * self.dev.banks, dtype=bool)
+            for e in entries:
+                for s, i in self.e_rows[e].items():
+                    start = int(self.part_of[s]) * self.row
+                    span = banks[start:start + self.row]
+                    if span.all():
+                        continue
+                    for lo, hi in self.c_runs[i]:
+                        if hi - lo >= self.row - EPS:
+                            span[:] = True
+                            break
+                        first, stop = int(lo) % self.row, math.ceil(hi) - (int(lo) // self.row) * self.row
+                        span[first:stop] = True
+                        span[:max(0, stop - self.row)] = True
+            readers.append(banks)
+        return np.array(readers)
 
     # ---- admission and completion ------------------------------------------------------------
     def _partition(self, req):
         opts = self.opt
         routed = self.multi_stack and not self.striped_stacks
         key = request_stack_key(req, opts.stack_hash_key) if routed and opts.stack_assign == "hash" else None
+        live = self.part_live
+        if self.prefill_queue.pending:
+            live = live.copy()
+            for job in self.prefill_queue.pending:
+                live[self.sl_part[job.slot]] += sum(write.pages for write in job.writes)
         return choose_partition(
-            self.part_live, stacks=self.n_stacks, stack_policy=opts.stack_policy, hash_key=key,
+            live, stacks=self.n_stacks, stack_policy=opts.stack_policy, hash_key=key,
             wear=self.part_pec if opts.wear != "none" else None,
             running_parts=self.sl_part[self.sl_on] if routed and key is None else (), tolerance=EPS,
         )
 
     def _outstanding(self, part):
-        """Pages that running requests of ``part`` will still write (remaining decode plus staged)."""
+        """Remaining decode appends paired with their owner."""
         if not self.writes_decode:
-            return 0.0
-        if self.striped_stacks:
-            lp = part % self.intra_parts
-            on = np.flatnonzero(self.sl_on & ((self.sl_part % self.intra_parts) == lp))
-            scale = 1.0 / self.n_stacks
+            return []
+        on = np.flatnonzero(self.sl_on & ((self.sl_part % self.intra_parts == part % self.intra_parts)
+                                         if self.striped_stacks else (self.sl_part == part)))
+        ctx, end = self.sl_ctx[on], self.sl_end[on]
+        if hasattr(self.geo, "written_pages"):
+            remain = self.geo.written_pages(ctx, end)
         else:
-            on = np.flatnonzero(self.sl_on & (self.sl_part == part))
-            scale = 1.0
-        if not len(on):
-            return 0.0
-        geo = self.geo
-        if hasattr(geo, "written_pages"):
-            rem = geo.written_pages(self.sl_ctx[on], self.sl_end[on]).sum()
-        else:
-            rem = (geo.stored_pages(self.sl_end[on]) - geo.stored_pages(self.sl_ctx[on])).sum()
-        return float(rem + self.sl_staged[on].sum()) * scale
-
-    def _outstanding_by_bucket(self, part):
-        """Outstanding decode + staged pages in ``part`` broken down per lifetime bucket."""
-        out = [0.0] * self.n_buckets
-        if not self.writes_decode:
-            return out
-        if self.striped_stacks:
-            lp = part % self.intra_parts
-            on = np.flatnonzero(self.sl_on & ((self.sl_part % self.intra_parts) == lp))
-            scale = 1.0 / self.n_stacks
-        else:
-            on = np.flatnonzero(self.sl_on & (self.sl_part == part))
-            scale = 1.0
-        if not len(on):
-            return out
-        geo = self.geo
-        if hasattr(geo, "written_pages"):
-            rem = geo.written_pages(self.sl_ctx[on], self.sl_end[on])
-        else:
-            rem = geo.stored_pages(self.sl_end[on]) - geo.stored_pages(self.sl_ctx[on])
-        tot = (rem + self.sl_staged[on]) * scale
-        buckets = self.e_bucket[self.sl_entry[on]]
-        for b in range(self.n_buckets):
-            m = buckets == b
-            if m.any():
-                out[b] = float(tot[m].sum())
-        return out
+            remain = self.geo.stored_pages(end) - self.geo.stored_pages(ctx)
+        remain = remain + self.sl_staged[on]
+        return list(zip(self.sl_entry[on].tolist(), remain.tolist()))
 
     def _frontier_rem(self, part, prefix=False, bucket=0):
         if self.opt.policy == "dedicated":
@@ -523,90 +608,103 @@ class _StorageMixin:
     def _room(self, part, prefix=False, bucket=0):
         return float(self.free_count[part] * self.P) + self._frontier_rem(part, prefix, bucket)
 
-    def _segs_needed(self, part, main_pages, prefix_pages=0.0, bucket=0, *, outstanding_by_bucket=None,
-                     req_epoch=-1, pre_bucket=0):
-        """Free segments of ``part`` needed to write ``main_pages`` and ``prefix_pages``."""
-        if self.opt.policy == "dedicated":
-            s_main = math.ceil(main_pages / self.P - 1e-9) if main_pages > EPS else 0
-            s_pre = math.ceil(prefix_pages / self.P - 1e-9) if prefix_pages > EPS else 0
-            return s_main + s_pre
-        if self.n_buckets > 1 and outstanding_by_bucket is not None:
-            segs = 0
-            for b in range(self.n_buckets):
-                add = main_pages + (self.row if (self.opt.align == "row" and main_pages > EPS) else 0.0) if b == bucket else 0.0
-                want_b = outstanding_by_bucket[b] + add
-                if not self.opt.separate_prefix and b == pre_bucket:
-                    want_b += prefix_pages + (self.row if (self.opt.align == "row" and prefix_pages > EPS) else 0.0)
-                if want_b <= EPS:
-                    continue
-                rem_b = self._frontier_rem(part, prefix=False, bucket=b)
-                if (b == bucket and self.opt.lifetime_bucket == "start_time"
-                        and req_epoch >= 0 and self.bucket_epoch[b][part] >= 0
-                        and req_epoch > self.bucket_epoch[b][part]):
-                    # Rollover closes current frontier for new epoch; old epoch's outstanding still uses a new segment too.
-                    rem_b = 0.0
-                segs += max(0, math.ceil((want_b - rem_b) / self.P - 1e-9))
-            if self.opt.separate_prefix and prefix_pages > EPS:
-                rem_pre = self._frontier_rem(part, prefix=True)
-                segs += max(0, math.ceil((prefix_pages - rem_pre) / self.P - 1e-9))
-            return segs
-        if self.opt.separate_prefix:
-            rem_main = self._frontier_rem(part, prefix=False, bucket=bucket)
-            rem_pre = self._frontier_rem(part, prefix=True)
-            s_main = max(0, math.ceil((main_pages - rem_main) / self.P - 1e-9)) if main_pages > EPS else 0
-            s_pre = max(0, math.ceil((prefix_pages - rem_pre) / self.P - 1e-9)) if prefix_pages > EPS else 0
-            return s_main + s_pre
-        total = main_pages + prefix_pages
-        rem = self._frontier_rem(part, prefix=False, bucket=bucket)
-        return max(0, math.ceil((total - rem) / self.P - 1e-9)) if total > EPS else 0
+    def _close_empty_frontiers(self, part, fits):
+        frontiers = [self.prefix_frontier[part], *(f[part] for f in self.bucket_frontiers)]
+        for s in frontiers:
+            if s >= 0 and self.live[s] <= EPS:
+                self._close(s)
+                if fits():
+                    break
 
-    def _space(self, part, need, prefix_need=0.0, bucket=0, *, req_epoch=-1, pre_bucket=0):
-        """Room for ``need`` (and ``prefix_need``) pages plus outstanding writes and reserve, reclaiming when short."""
-        if self.striped_stacks:
-            lp = part % self.intra_parts
-            need_s, pre_s = need / self.n_stacks, prefix_need / self.n_stacks
-            return all(self._space_part(st * self.intra_parts + lp, need_s, pre_s,
-                                        bucket=bucket, req_epoch=req_epoch, pre_bucket=pre_bucket)
-                       for st in range(self.n_stacks))
-        return self._space_part(part, need, prefix_need, bucket=bucket, req_epoch=req_epoch, pre_bucket=pre_bucket)
+    def _space(self, part, writes, decode):
+        """Reserve the pending prefill sequence and future decode against their actual frontiers."""
+        scale = self.n_stacks if self.striped_stacks else 1
+        targets = range(part % self.intra_parts, self.parts, self.intra_parts) if self.striped_stacks else (part,)
+        return all(self._space_part(target, writes, decode, scale) for target in targets)
 
-    def _space_part(self, part, need, prefix_need=0.0, bucket=0, *, req_epoch=-1, pre_bucket=0):
+    def _space_part(self, part, writes, decode, scale):
+        pending = [write for job in self.prefill_queue.pending
+                   if self.sl_part[job.slot] == (part % self.intra_parts if self.striped_stacks else part)
+                   for write in job.writes]
+        outstanding = self._outstanding(part)
+        added = (sum(w.pages for w in (*pending, *writes)) + decode + sum(n for _, n in outstanding)) / scale
         reserve = self.low_wm - 1
-        if self.n_buckets > 1 and self.opt.policy != "dedicated":
-            out_b = self._outstanding_by_bucket(part)
-            out_total = sum(out_b)
-            need_fn = lambda: self._segs_needed(
-                part, need, prefix_need, bucket=bucket,
-                outstanding_by_bucket=out_b, req_epoch=req_epoch, pre_bucket=pre_bucket,
-            )
-        else:
-            out_total = self._outstanding(part)
-            want = need + out_total
-            need_fn = lambda: self._segs_needed(part, want, prefix_need, bucket=bucket)
+
+        def segments_needed():
+            dedicated = self.opt.policy == "dedicated"
+            fills, epochs = {}, {}
+            segments = 0
+
+            def append(owner, prefix, bucket, epoch, pages, align, prefill):
+                nonlocal segments
+                if pages <= EPS:
+                    return
+                if dedicated:
+                    key = ("owner", owner)
+                    if owner < 0:
+                        segment = -1
+                    elif self.striped_stacks:
+                        segment = self.e_dsegs.get(owner, [-1] * self.n_stacks)[part // self.intra_parts]
+                    else:
+                        segment = self.e_dseg[owner]
+                elif prefix and self.opt.separate_prefix:
+                    key, segment = ("prefix", 0), self.prefix_frontier[part]
+                else:
+                    key, segment = ("bucket", bucket), self.bucket_frontiers[bucket][part]
+                if key not in fills:
+                    fills[key] = self.fill[segment] if segment >= 0 else 0.0
+                    epochs[key] = self.bucket_epoch[bucket][part]
+                fill = fills[key]
+                if (not dedicated and key[0] == "bucket" and prefill and 0 <= epochs[key] < epoch):
+                    fill = 0.0
+                if not dedicated and align and self.opt.align == "row":
+                    fill = math.ceil(fill / self.row - 1e-9) * self.row
+                total = fill + pages / scale
+                segments += max(0, math.ceil(total / self.P - 1e-9) - int(fill > EPS))
+                fills[key] = total % self.P
+                if fills[key] >= self.P - EPS:
+                    fills[key] = 0.0
+                if prefill:
+                    epochs[key] = max(epochs[key], epoch)
+
+            # Timed prefills may be interleaved with decode writes. Account for the extra
+            # alignment a decode flush can introduce before a future aligned append.
+            deferred = self.opt.prefill == "disaggregated" and self.opt.prefill_write_model == "arrival"
+            decode_buckets = {int(self.e_bucket[e]) for e, n in outstanding if n > EPS}
+            extra_padding = dict.fromkeys(decode_buckets, 0.0)
+            for k, write in enumerate((*pending, *writes)):
+                owner = write.entry if write.entry >= 0 else -k - 1
+                append(owner, write.prefix, write.bucket, write.epoch, write.pages, write.align, True)
+                if (deferred and not dedicated and write.align and write.pages > EPS and self.opt.align == "row"
+                        and not (write.prefix and self.opt.separate_prefix) and write.bucket in extra_padding):
+                    extra_padding[write.bucket] += self.row * scale - (0 if self.striped_stacks else 1)
+            for owner, n in outstanding:
+                append(owner, False, int(self.e_bucket[owner]), -1, n, False, False)
+            for bucket, pages in extra_padding.items():
+                append(-1, False, bucket, -1, pages, False, False)
+            last = writes[-1]
+            owner = last.entry if last.entry >= 0 else -len(pending) - len(writes)
+            append(owner, False, last.bucket, -1, decode, False, False)
+            return segments
+
         if self.opt.admission_cap:
-            usable_pages = max(0, self.part_segs - self.low_wm) * self.P
-            add_pages = need + prefix_need + out_total
-            if self.part_live[part] + add_pages > usable_pages + EPS:
-                self._evict_idle(part, target_live=max(0.0, usable_pages - add_pages))
-                if self.part_live[part] + add_pages > usable_pages + EPS:
+            usable = max(0, self.part_segs - self.low_wm) * self.P
+            if self.part_live[part] + added > usable + EPS:
+                self._evict_idle(part, target_live=max(0.0, usable - added))
+                if self.part_live[part] + added > usable + EPS:
                     return False
-            if self.free_count[part] >= need_fn() + reserve:
-                return True
-            if self.evict_free_wm is not None:
-                self._evict_idle(part, target_free=need_fn() + reserve)
-                if self.free_count[part] >= need_fn() + reserve:
-                    return True
-            self._reclaim(part, force=True, target=lambda: self.free_count[part] >= need_fn() + reserve)
-            return (self.free_count[part] >= need_fn() + reserve
-                    and self.part_live[part] + add_pages <= usable_pages + EPS)
-        if self.free_count[part] >= need_fn() + reserve:
+        fits = lambda: self.free_count[part] >= segments_needed() + reserve
+        if fits():
             return True
         if self.evict_free_wm is not None:
-            self._evict_idle(part, target_free=need_fn() + reserve)
-            if self.free_count[part] >= need_fn() + reserve:
-                return True
-        self._reclaim(part, force=True, target=lambda: self.free_count[part] >= need_fn() + reserve)
-        return self.free_count[part] >= need_fn()
+            self._evict_idle(part, target_free=segments_needed() + reserve)
+        if not fits():
+            self._close_empty_frontiers(part, fits)
+        if not fits():
+            self._reclaim(part, force=True, target=fits)
+        if self.opt.admission_cap:
+            return fits() and self.part_live[part] + added <= usable + EPS
+        return self.free_count[part] >= segments_needed()
 
     def _vllm_tokens(self, tokens):
         return max(0, int(tokens) - self._vllm_residual)
@@ -621,7 +719,9 @@ class _StorageMixin:
         bt, res = self.block_tokens, self._vllm_residual
         end_ids = np.maximum(0, self.sl_end[on] - res) // bt
         ctx_ids = np.maximum(0, self.sl_ctx[on] - res) // bt
-        return int((end_ids - ctx_ids).sum())
+        pending_ids = sum(self._vllm_tokens(w.hi) // bt - self._vllm_tokens(w.lo) // bt
+                          for job in self.prefill_queue.pending for w in job.writes)
+        return int((end_ids - ctx_ids).sum()) + pending_ids
 
     def _vllm_ensure(self, need_ids):
         """Evict oldest idle entries when the vLLM free queue lacks ``need_ids`` ids."""
