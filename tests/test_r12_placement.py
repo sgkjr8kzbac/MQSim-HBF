@@ -148,6 +148,24 @@ def test_r12_2_snapshot_lifetime_frontiers_separate_segments():
         assert segs_short.isdisjoint(segs_long)
 
 
+@pytest.mark.parametrize("partition", ("none", "channel", "die"))
+def test_row_interleaved_request_placement_with_partial_stack_row(partition):
+    from hbf.device.address import split_stacks
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, check_write_order
+    from hbf.frontend.kv.tensors import Shape
+
+    cfg = load("ocp", stacks=2, stack_interleave="row")
+    assert cfg.stack_capacity_pages % cfg.units
+    spec = BatchSpec((BatchRequest(32, 0),) * 2, allocation="packed", partition=partition,
+                     stack_policy="per_request")
+    layout = PageTableLayout(cfg, Shape(1, 1, 128, 32), spec)
+    for request, pages in enumerate(layout.snapshot.table):
+        stack, local = split_stacks(cfg, pages[pages >= 0])
+        assert stack.tolist() == [request] * 4
+        assert np.all(local < cfg.stack_capacity_pages)
+    assert check_write_order(cfg, layout.snapshot)["legal"]
+
+
 # ---- R12.3: admission cap and split evict / compact watermarks -------------------------------
 
 def test_r12_3_admission_cap_preserves_reserve_under_tight_capacity():
@@ -601,9 +619,10 @@ def test_global_prefix_reads_use_source_stack_and_shared_link(prefix_mode, prefi
     assert placement.stack_pages()[0] == pytest.approx(expected_loads)
     assert placement.remote_pages[0] == pytest.approx(3 * prefix)
     remote_slot = slots[sim.sl_part[slots] == 1]
-    read_stacks = set()
-    sim._collect_m5_read_stacks(remote_slot, read_stacks)
-    assert read_stacks == {0, 1}  # A remote prefix can contend on a stack with no local decoder.
+    readers = sim._m5_reader_banks(remote_slot).reshape(4, device.banks)
+    assert readers.any(axis=1).tolist() == [True, True, False, False]
+    assert readers[0].all()  # The remote prefix spans a full row on its source stack.
+    assert np.count_nonzero(readers[1]) == min(device.banks, private * geo.layers)
     rounds = math.ceil(expected_loads[0] / device.banks)
     assert sim._clock_step().rounds == rounds
 
@@ -645,11 +664,11 @@ def test_lifetime_arrival_prefill_only_charges_pages_in_decode_windows(mode, rat
     assert result["prefill_decode_pages"] < prefill[0] + 2 * prefill[1]
     assert result["m5_arrival_extra_ms"] > 2 * result["m5_average_extra_ms"]
     assert result["max_step_extra_ms"] > result["max_step_extra_average_ms"]
-    assert sim.prefill_arrivals.ready_s[0] == pytest.approx(32 / 409_600)
-    # Both prefill paths have the same transfer duration and therefore the same decode schedule.
-    # The clock applies its feedback to the next quantum. Arrival-based M5 estimates the current one.
-    assert result["mean_scheduled_tpot_ms"] == pytest.approx(1.007250806676609)
-    assert result["tpot_m5_ms"] == pytest.approx(1.0348454626501504)
+    for request, tokens in zip(sim.request_times.values(), (32, 4096, 4096), strict=True):
+        assert request["prefill_ready_s"] - request["admission_s"] == pytest.approx(tokens / 409_600)
+        assert request["first_token_s"] > request["prefill_ready_s"]
+    assert result["mean_scheduled_tpot_ms"] == pytest.approx(result["mean_tpot_ms"] + result["m5_arrival_extra_ms"])
+    assert result["tpot_m5_ms"] == pytest.approx(result["mean_scheduled_tpot_ms"])
     assert sim.timeseries[0]["scheduled_tpot_ms"] is None
     assert sim.timeseries[-1]["scheduled_tpot_ms"] == pytest.approx(1)
 
@@ -665,7 +684,7 @@ def test_prefill_on_a_stack_without_readers_does_not_delay_decode(write_model, a
     workload = scripted([first, {"arrival": arrival, "input": 4096, "output": 8}], max_batch=4)
     options = SimOptions(
         policy="hbm_decode", prefill_write_model=write_model, prefill_transfer_gb_s=.2097152,
-        hours=.0001, warmup_h=0, quantum_s=.05, stack_policy="per_request",
+        hours=.0001, warmup_h=0, quantum_s=.05, stack_policy="per_request", pre_open=True,
     )
     same_stack = simulate(geo, clock, workload, device, options)
     two_stack_options = replace(options, stacks=2)
@@ -673,12 +692,13 @@ def test_prefill_on_a_stack_without_readers_does_not_delay_decode(write_model, a
     control = simulate(geo, clock, scripted([first], max_batch=4), device, two_stack_options)
     assert separate_stacks.result["completed"] == 2
     assert separate_stacks.stack_programs == pytest.approx([4, 512])
+    assert separate_stacks.request_times[0]["completion_s"] == pytest.approx(control.request_times[0]["completion_s"])
     for metric in ("tpot_m5_ms", "mean_scheduled_tpot_ms"):
         assert separate_stacks.result[metric] == pytest.approx(control.result[metric])
         assert same_stack.result[metric] > separate_stacks.result[metric]
     if write_model == "arrival":
         assert separate_stacks.result["prefill_decode_pages"] == pytest.approx(512)
-        assert separate_stacks.result["m5_affected_req_frac"] == 0
+        assert separate_stacks.result["m5_affected_req_frac"] == pytest.approx(control.result["m5_affected_req_frac"])
         assert separate_stacks.result["m5_arrival_extra_ms"] == 0
         assert separate_stacks.result["max_step_extra_ms"] == 0
 

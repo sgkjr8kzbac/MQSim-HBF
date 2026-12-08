@@ -243,17 +243,6 @@ class GroupedGeometry:
 
     def __init__(self, geometry):
         self._geometry = geometry
-        self._tail_demand = []
-        for entries in geometry._layer_entries:
-            hbf = [entry for entry in entries if entry.tier == "hbf"]
-            heads = {head for entry in hbf if entry.spec.role == "data"
-                     for head in range(*entry.head_range)}
-            self._tail_demand.append({
-                "hbm_bytes": sum(e.heads * e.spec.token_bytes for e in hbf),
-                "attended_tokens": len(heads),
-                "attended_elements": sum(e.heads * e.spec.attended_dims for e in hbf),
-                "dequant_ops": sum(e.heads * e.spec.logical * e.spec.dequant_ops for e in hbf),
-            })
 
     def __getattr__(self, name):
         return getattr(object.__getattribute__(self, "_geometry"), name)
@@ -275,18 +264,10 @@ class GroupedGeometry:
                        for e in self._geometry._hbm_entries)
         return self.hbf_tail_bytes(ctx) + resident
 
-    def layer_demand(self, ctx, hbm_tokens=None):
-        layers = self._geometry.layer_demand(ctx)
-        extra = 0.0 if hbm_tokens is None else float(np.sum(hbm_tokens))
-        if extra:
-            for row, tail in zip(layers, self._tail_demand, strict=True):
-                for key, per_token in tail.items():
-                    row[key] += extra * per_token
-        return layers
-
     def demand(self, ctx, hbm_tokens=None):
         layers = self.layer_demand(ctx, hbm_tokens)
-        return {key: sum(row[key] for row in layers) / self.layers for key in layers[0]}
+        keys = dict.fromkeys(key for row in layers for key in row)
+        return {key: sum(row.get(key, 0.0) for row in layers) / self.layers for key in keys}
 
 
 def lifetime_geometry(geometry, clock):

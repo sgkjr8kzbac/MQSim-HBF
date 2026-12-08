@@ -309,10 +309,14 @@ def test_hbf_run_and_check_hbfsim_end_to_end(hbfsim_bin_or_skip, tmp_path):
     cfg_json = json.loads((out_check / "config.json").read_text(encoding="utf-8"))
     assert cfg_json["backend"] == {
         "name": "hbfsim", "hbfsim_die_blocking": True, "hbfsim_speed_grade": 2,
+        "hbf_write": False, "hbfsim_event_timing": False, "write_order": None,
         "hbfsim_submit": "refill", "hbfsim_inflight_pages": 2048, "hbfsim_refill_pages": 256,
     }
     assert chk["submit"] == "refill" and chk["reference"] == "est_ns"
     assert "按完成补发" in report
+    read_pages = chk["steps"][0]["read_pages"]
+    assert "主机读取字节" in report
+    assert f"| 0 | {read_pages} | {read_pages * load('ocp').page_bytes} |" in report
 
     # --no-hbfsim-die-blocking switch turns off die blocking.
     out_nodb = tmp_path / "run-nodb"
@@ -342,6 +346,28 @@ def test_hbf_run_and_check_hbfsim_end_to_end(hbfsim_bin_or_skip, tmp_path):
     with (out_4s / "system_steps.csv").open(newline="", encoding="utf-8") as f:
         srow = next(csv.DictReader(f))
     assert float(srow["tpot_hbf_est_ns"]) > 0
+
+
+@pytest.mark.parametrize("kv_writes", (["--prefill"], ["--mode", "write_then_read"]))
+def test_hbfsim_prefill_writes_kv_and_weights(hbfsim_bin_or_skip, tmp_path, kv_writes):
+    from hbf.models import ModelSpec
+
+    model = ModelSpec("test", 1, 128, 2, 1, 64, 256, 256)
+    out = tmp_path / "prefill-weights"
+    _main_run([
+        "--backend", "hbfsim", *kv_writes, "--weights", "hbf", "--model", json.dumps(vars(model)),
+        "--context", "32", "--count", "1", "--pages-per-block", "8", "--blocks-per-plane", "4", "--output", str(out),
+    ], force_mqsim=False)
+
+    with (out / "steps.csv").open() as stream:
+        prefill, decode = csv.DictReader(stream)
+    assert int(prefill["step"]) == -1 and int(decode["step"]) == 0
+    stats = json.loads((out / "statistics.json").read_text())
+    counts = stats["cls_counts"]
+    assert stats["static_blocks_per_plane"] == 0
+    assert counts["prefill"] > 0 and counts["weight"] > 0 and counts["kv"] > 0
+    assert int(prefill["write_pages"]) > counts["prefill"]
+    assert int(decode["read_pages"]) > counts["kv"]
 
 
 @pytest.mark.parametrize(("grade", "topology", "channels"), [(1, "8x8", 8), (2, "16x4", 16), (3, "16x4", 16)])

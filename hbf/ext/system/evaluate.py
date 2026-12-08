@@ -1848,8 +1848,8 @@ def main(argv=None):
         system["attention_dense"] = ((meta.get("generator") or {}).get("mode") == "dense"
                                      and not meta.get("kv_spec")
                                      and all(t.get("density", 1) == 1 for t in meta.get("tensors", ())))
-    if "read_unit" not in system and not event_timing and meta.get("protocol"):
-        system["read_unit"] = meta["protocol"].get("read_unit")
+    if "read_unit" not in system and not event_timing:
+        system["read_unit"] = (meta.get("protocol") or {}).get("read_unit") or "page"
     for key in ("batch", "stacks", "selection"):
         if getattr(args, key) is not None:
             system[key] = getattr(args, key)

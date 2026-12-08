@@ -307,11 +307,12 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
 
     system_ext = None
     if system:
-        from .ext.system.gpu import load_gpu
+        from .registry import REGISTRY
+        evaluator = REGISTRY.get_evaluator("system", required=True)
         heads, local_batch, model, stacks = system["heads"], system["analysis_batch"], system["model"], system["stacks"]
         batch = system["batch"]
         system_ext = _resolved_system_ext(
-            named_spec(system["gpu"], load_gpu), system["options"], selection=system["selection"],
+            named_spec(system["gpu"], evaluator.load_gpu), system["options"], selection=system["selection"],
         )
     elif emulated is not None:
         heads, local_batch = emulated[1], emulated[0]

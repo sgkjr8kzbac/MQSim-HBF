@@ -50,7 +50,7 @@ class _OpsMixin:
         end = start + req.output
         sess = self.session_entry.get(req.session, -1) if req.session >= 0 else -1
         if self.strict_hbm and not self.hbm_observer.admits(self, start, end):
-            self.hbm_blocked = True
+            self.hbm_blocked_request = (start, end)
             return False
         part = int(self.e_part[sess]) if sess >= 0 else self._partition(req)
         st = part // self.intra_parts
@@ -207,6 +207,14 @@ class _OpsMixin:
         pending = self.prefill_queue.pending
         while pending and pending[0].ready <= self.t:
             job = pending.popleft()
+            readers = None
+            if self.opt.m5 != "off" and any(write.pages > EPS for write in job.writes):
+                on = self._decode_slots()
+                if on.size:
+                    # A concurrent prefill can contend with the existing decode batch. Capture
+                    # its read path before publishing the new request and its freshly written pages.
+                    readers = self._m5_reader_banks(on).any(axis=0)
+                    self._collect_writes()
             for e in job.cached:
                 self._read_once(e)
             if job.retire > EPS:
@@ -218,6 +226,8 @@ class _OpsMixin:
                     self.n["prefix_write_pages"] += write.pages
             if job.read_weights:
                 self._read_weights_once()
+            if readers is not None:
+                self._collect_writes(readers)
             self.sl_ready[job.slot] = True
             if self.request_times is not None:
                 self.request_times[self.sl_req[job.slot].id]["prefill_ready_s"] = self.t
@@ -336,10 +346,10 @@ class _OpsMixin:
         if self.blocked == self.drops:
             return
         while self.queue and self.free_slots:
-            self.hbm_blocked = False
+            self.hbm_blocked_request = None
             if not self._admit(self.queue[0]):
                 self.n["stalls"] += 1
-                self.n["hbm_stalls"] += self.hbm_blocked
+                self.n["hbm_stalls"] += self.hbm_blocked_request is not None
                 self.blocked = self.drops
                 return
             self.queue.popleft()

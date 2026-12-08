@@ -185,7 +185,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             self._place_resident_weights(part_segs)
         sys_opts = getattr(self.clock, "options", None)
         self.strict_hbm = getattr(sys_opts, "strict_hbm_fit", False)
-        self.hbm_blocked = False
+        self.hbm_blocked_request = None
         self.report_hbm_fit = self.model is not None and self.gpu is not None and (
             o.weights != "hbm" or getattr(sys_opts, "attach", "cascade") != "cascade"
             or getattr(sys_opts, "hbm_stacks", None) is not None
@@ -594,13 +594,17 @@ class Simulator(_StorageMixin, _OpsMixin):
                     if self._reclaim(part, state=state, target_free=self.compact_free_wm):
                         state = None
 
-    def _collect_writes(self):
+    def _collect_writes(self, readers=None):
         """Convert append spans to per-bank and per-die operation counts."""
+        if not self.m5_pending:
+            return
         bpd = self.dev.effective_banks_per_die
+        bank_ops = self.m5_banks if readers is None else np.zeros_like(self.m5_banks)
+        die_ops = self.m5_dies if readers is None else np.zeros_like(self.m5_dies)
         for s, lo, hi, erase, _ in self.m5_pending:
             start = int(self.part_of[s]) * self.row
             kind = int(erase)
-            banks = self.m5_banks[start:start + self.row, kind]
+            banks = bank_ops[start:start + self.row, kind]
             banks += int(hi // self.row) - int(lo // self.row)
             edges = row_edges(lo, hi, self.row)
             if edges is not None:
@@ -609,22 +613,25 @@ class Simulator(_StorageMixin, _OpsMixin):
                 for die in range(start // bpd, (start + self.row - 1) // bpd + 1):
                     first = max(0, die * bpd - start)
                     stop = min(self.row, (die + 1) * bpd - start)
-                    self.m5_dies[die, kind] += max(
+                    die_ops[die, kind] += max(
                         0, math.ceil((hi - first) / self.row) - math.floor((lo - stop) / self.row) - 1)
             else:
                 width = self.row // bpd
-                dies = self.m5_dies[start // bpd:start // bpd + width, kind]
+                dies = die_ops[start // bpd:start // bpd + width, kind]
                 first, stop = int(lo // bpd), math.ceil(hi / bpd)
                 dies += stop // width - first // width
                 edges = row_edges(first, stop, width)
                 if edges is not None:
                     add_edges(dies, edges, 1.0)
         self.m5_pending.clear()
+        if readers is not None:
+            self.m5_banks += bank_ops * readers[:, None]
+            self.m5_dies += die_ops * readers.reshape(-1, bpd).any(axis=1)[:, None]
 
     def _m5(self, step, on, spread):
         self._collect_writes()
         self.m5_extra = self.m5_extra_die = self.m5_extra_bank = self.m5_affected_frac = 0.0
-        self.m5_any_write = bool(self.m5_banks.any())
+        self.m5_any_write = bool(self.m5_banks.any() or self.m5_dies.any())
         if not self.m5_any_write:
             return spread, 0.0
         o = self.opt
@@ -780,7 +787,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             on = self._decode_slots()
             gpu_busy = o.prefill == "colocated" and self.prefill_queue.busy_until > self.t
             if not len(on) or gpu_busy:
-                if (not self.n_running and self.queue and self.blocked == self.drops and not self.hbm_blocked
+                if (not self.n_running and self.queue and self.blocked == self.drops and self.hbm_blocked_request is None
                         and self._next_ttl() == math.inf):
                     raise CapacityError(f"The next request does not fit even after reclaim (t = {self.t:.1f} s, "
                                         f"{self.S} segments of {self.P} pages); raise --capacity-gib")

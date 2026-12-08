@@ -307,9 +307,13 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         return meta, chunks
 
     trace_meta, chunk_stream = make_trace()
-    prefill_weights = bool(has_weights and is_mqsim and (prefill_layout or emit_placement_writes or cfg.planes > 1))
+    access_writes = any(access.op == "W" for access in accesses)
+    prefill_weights = bool(has_weights and (
+        (is_mqsim and (prefill_layout or emit_placement_writes or cfg.planes > 1))
+        or (is_hbfsim and (prefill_layout or access_writes))
+    ))
     needs_schedule = (is_mqsim or (not is_hbfsim and (
-        prefill_layout or emit_placement_writes or prefill_weights or any(access.op == "W" for access in accesses)
+        prefill_layout or emit_placement_writes or prefill_weights or access_writes
     )))
 
     if has_weights and not hbfsim_event_timing:
@@ -486,7 +490,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             est_r = est_by_step.get(row["step"], {})
             est_ns = est_r.get(reference)
             bound_ns = est_r.get("bound_ns")
-            transfer = est_r.get("page_bytes" if read_unit == "page" else "burst_bytes")
+            transfer = row["read_pages"] * cfg.page_bytes if read_unit == "page" else est_r.get("burst_bytes")
             report.append(
                 f"| {row['step']} | {row['read_pages']} | {fixed(transfer, 0)} | {row['hbfsim_ns']:.1f} | "
                 f"{'—' if est_ns is None else f'{est_ns:.0f}'} | "

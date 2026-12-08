@@ -439,6 +439,12 @@ class GroupedLayout(Layout):
     def decode(self, lpa):
         return decode_region(self, lpa)
 
+    @property
+    def copy_owners(self):
+        """Peak number of live HBM copies of each tensor, including its last consumer layer."""
+        return {name: int(_peak_copy_bytes([(spans, 1)], self.shape.layers))
+                for name, spans in self.copy_spans.items()}
+
     def request_bytes(self, cfg):
         """Stored KV per request: owner HBF pages plus permanent HBM-tier tensors (all-HBM baseline),
         and HBM footprint under HBF (permanent HBM-tier tensors plus peak live staging copies for
@@ -999,16 +1005,14 @@ class KVGeometry:
         """Per-layer demand list of one dense step over requests with ``ctx`` tokens (phase A columns)."""
         np = __import__("numpy")
         ctx = np.asarray(ctx, dtype=np.int64)
-        extra = np.zeros_like(ctx) if hbm_tokens is None else np.asarray(hbm_tokens, dtype=np.int64)
-        extra_sum = float(np.sum(extra))
-        # Cache bounds per (spec_window, group_window) so repeated layers don't recompute arrays.
+        extended = None if hbm_tokens is None else ctx + np.asarray(hbm_tokens, dtype=np.int64)
         bounds_cache = {}
 
-        def bounds_of(e):
-            key = (e.spec.window, e.group_window)
+        def bounds_of(e, with_tail=False):
+            key = (e.spec.window, e.group_window, with_tail)
             hit = bounds_cache.get(key)
             if hit is None:
-                hit = bounds_cache[key] = _combined_bounds(e.spec.window, e.group_window, ctx)
+                hit = bounds_cache[key] = _combined_bounds(e.spec.window, e.group_window, extended if with_tail else ctx)
             return hit
 
         out = []
@@ -1019,6 +1023,12 @@ class KVGeometry:
                 lo, hi = bounds_of(e)
                 tokens = hi - lo
                 tok_sum = float(np.sum(tokens))
+                attention_lo, attention_hi = lo, hi
+                tail = 0.0
+                if extended is not None and e.tier == "hbf":
+                    attention_lo, attention_hi = bounds_of(e, with_tail=True)
+                    tail = float(np.sum(attention_hi - attention_lo - tokens))
+                    hbm += e.heads * tail * e.spec.token_bytes
                 on_hbf = e.tier == "hbf" and not (l in e.consumer_layers and e.reuse == "hbm")
                 if on_hbf:
                     burst += e.heads * float(np.sum(row_burst_bytes(tokens, e.tpp, e.spec.token_bytes)))
@@ -1026,16 +1036,14 @@ class KVGeometry:
                         copy_writes += e.heads * tok_sum * e.spec.useful_token_bytes
                     if e.spec.role == "data":
                         hbf_elements += e.heads * tok_sum * e.spec.logical
-                    if extra_sum:
-                        hbm += e.heads * extra_sum * e.spec.token_bytes
                 else:
                     hbm += e.heads * tok_sum * e.spec.token_bytes
                 if e.spec.attended_dims:
-                    elements += e.heads * tok_sum * e.spec.attended_dims
+                    elements += e.heads * (tok_sum + tail) * e.spec.attended_dims
                 if e.spec.dequant_ops:
-                    dequant += e.heads * tok_sum * e.spec.logical * e.spec.dequant_ops
+                    dequant += e.heads * (tok_sum + tail) * e.spec.logical * e.spec.dequant_ops
                 if e.spec.role == "data":
-                    by_heads.setdefault(e.head_range, []).append((lo, hi))
+                    by_heads.setdefault(e.head_range, []).append((attention_lo, attention_hi))
             attended = 0.0
             for (lo_h, hi_h), intervals in by_heads.items():
                 union = _union_interval_lengths(intervals)

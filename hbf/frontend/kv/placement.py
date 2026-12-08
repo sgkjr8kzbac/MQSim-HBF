@@ -863,12 +863,13 @@ class Segments(Placer):
         ) else self.parts
         self.partition_capacity = None
         if self.spec.stack_policy == "per_request":
-            rows = self.cfg.stack_capacity_pages // self.cfg.units
-            full = rows * self.banks
+            capacity = self.cfg.stack_capacity_pages
+            full = (capacity // self.cfg.units) * self.banks
             tail = full + np.arange(self.banks)
-            self.partition_capacity = [
-                full + int(self._in_partition(p, self.to_lpa(p, tail)).sum()) for p in range(self.parts)
-            ]
+            _, _, local_lpa = partition_geometry(replace(self.cfg, stacks=1), self.spec.partition)
+            local_capacity = [full + int(np.count_nonzero(local_lpa(p, tail) < capacity))
+                              for p in range(self.intra_parts)]
+            self.partition_capacity = local_capacity * (self.parts // self.intra_parts)
         self.intra_cfg = (self.cfg if self.cfg.stacks == 1 and self.banks == self.cfg.units
                           else _PartitionCfg(self.cfg, self.banks))
         self.segment = self.banks * self.cfg.pages_per_block

@@ -43,6 +43,34 @@ def test_hbm_tail_participates_in_attention(grouped):
     assert tail["hbf_elements"] == base["hbf_elements"]
 
 
+@pytest.mark.parametrize("window_on", ("group", "tensor"))
+def test_grouped_hbm_tail_stops_at_the_attention_window(window_on):
+    from hbf.ext.kv_terms.kvspec import KVGroup, KVSpec
+
+    model = ModelSpec("test", 1, 256, 4, 2, 64, 512, 1024)
+    spec = "pyramid:first=16,last=16"
+    if window_on == "tensor":
+        tensors = tuple(replace(tensor, window=(0, 16)) for tensor in parse_format("fp8", 64).tensors)
+        spec = KVSpec("windowed", {}, (KVGroup("kv", (0,), tensors=tensors),))
+    geo, _ = geometry_for(model, "fp8", kv_spec=spec)
+
+    assert geo.layer_demand([16], [4]) == geo.layer_demand([16])
+    (prompt,) = geo.layer_demand([14])
+    (tail,) = geo.layer_demand([14], [4])
+    (at_limit,) = geo.layer_demand([16])
+    for key in ("attended_tokens", "attended_elements", "dequant_ops"):
+        assert tail[key] == at_limit[key] > prompt[key]
+    assert tail["hbm_bytes"] == 2 * geo.hbf_token_bytes
+    assert tail["burst_bytes"] == prompt["burst_bytes"]
+
+
+def test_grouped_demand_averages_hbm_copy_writes_over_all_layers():
+    model = ModelSpec("test", 2, 256, 4, 2, 64, 512, 1024)
+    geo, _ = geometry_for(model, "bf16", kv_spec="cla:share=2,reuse=hbm")
+    demand = geo.demand([16], [4])
+    assert demand["hbm_reuse_write_bytes"] == 16 * 2 * 2 * 64 * 2 / 2
+
+
 def test_half_open_window_counts_only_completed_steps_and_in_window_writes():
     sim = replay([dict(arrival=0, input=1, output=10), dict(arrival=1, input=4, output=1)], 1,
                  clock=ConstantClock(600e6), policy="hbm_decode")
@@ -163,7 +191,7 @@ def test_programs_on_a_different_die_do_not_block_decode():
                  .02, dev=dev, policy="hbm_decode", clock=ConstantClock(1e6, idle_share=0),
                  pre_open=True, prefill_write_model="arrival", prefill_transfer_gb_s=100, m5="fifo")
     assert sim.sl_part.tolist()[:2] == [0, 1]
-    assert sim.request_times[0]["completion_s"] - sim.request_times[0]["prefill_ready_s"] == pytest.approx(.0102)
+    assert sim.request_times[0]["completion_s"] - sim.request_times[0]["prefill_ready_s"] == pytest.approx(.0101)
     assert sim.result["m5_affected_req_frac"] < 2 / sim.result["decode_steps"]
 
 
@@ -183,6 +211,28 @@ def test_strict_hbm_queues_while_observer_reports_actual_peak():
     assert sim.result["hbm_fits"] is True
     assert sim.result["hbm_over_capacity_decode_share"] == 0
     assert sim.request_times[1]["admission_s"] == pytest.approx(.002)
+
+
+@pytest.mark.parametrize("with_decoder", (False, True))
+def test_strict_hbm_reports_request_that_cannot_be_admitted(with_decoder):
+    ensure_loaded()
+    evaluator = REGISTRY.get_evaluator("system", required=True)
+    model = ModelSpec("test", 1, 256, 4, 2, 64, 512, 1024)
+    geo = Geometry(1, 2, (TensorSpec("K", 16, 64), TensorSpec("V", 16, 64, tier="hbm")))
+    clock = ConstantClock(1e6)
+    clock.options = evaluator.SystemOptions(strict_hbm_fit=True)
+    capacity = 45_000 if with_decoder else 2_000
+    gpu = replace(evaluator.load_gpu("b200"), hbm_capacity=model.weights_bytes + capacity)
+    requests = ([dict(arrival=0, input=16, output=32), dict(arrival=.001, input=512, output=2)]
+                if with_decoder else [dict(arrival=0, input=16, output=2)])
+    workload = scripted(requests, max_batch=2)
+    result = simulate(geo, clock, workload, device(16), options(.01, observe_hbm=True), model=model, gpu=gpu).result
+    assert result["completed"] == 0
+    assert (result["decode_steps"] > 0) == with_decoder
+    assert result["hbm_admission_stalls"] == 1
+    assert (result["hbm_required_peak_gb"] is not None) == with_decoder
+    assert result["hbm_fits"] is False
+    assert "cannot be admitted under strict HBM capacity" in result["hbm_fit_message"]
 
 
 def test_analytic_prefix_misses_and_session_writeback():

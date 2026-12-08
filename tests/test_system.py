@@ -29,6 +29,22 @@ def rows(layers=32, steps=(0,), **fields):
     return [{"step": step, "layer": layer} | base | fields for step in steps for layer in range(layers)]
 
 
+@pytest.mark.parametrize(("read_flags", "expected_bytes"), [([], 8192), (["--read-unit", "wanted"], 128)])
+def test_standalone_evaluate_uses_the_snapshot_read_unit(tmp_path, read_flags, expected_bytes):
+    from hbf.cli import main as run
+
+    out = tmp_path / "snapshot"
+    run(["run", "--analysis-only", "--layers", "1", "--heads", "1", "--head-dim", "32", "--context", "1",
+         "--output", str(out), *read_flags])
+    meta = json.loads((out / "meta.json").read_text())
+    assert meta["system"] is None
+    assert bool(meta["protocol"]) == bool(read_flags)
+
+    model = ModelSpec("test", 1, 64, 2, 1, 32, 128, 256)
+    result = main([str(out), "--model", json.dumps(vars(model)), "--gpu", "b200", "--batch", "1"])
+    assert result.steps[0]["hbf_kv_transfer_bytes"] == expected_bytes
+
+
 def test_presets_parse_with_sources():
     for name in presets(MODELS):
         model = load_model(name)

@@ -54,12 +54,13 @@ class HbmObserver:
             self.reservations[key] = (resident, read, write)
         return self.reservations[key]
 
-    def admits(self, sim, start, end):
+    def admits(self, sim, start, end, *, include_admitted=True):
         """Reserve future KV growth and space for the minimum decode write flush."""
-        admitted = sim.sl_on
-        prompts = sim.sl_ctx[admitted] - sim.sl_gen[admitted]
-        bounds = [self._request_bound(sim, int(lo), int(hi)) for lo, hi in zip(prompts, sim.sl_end[admitted])]
-        bounds.append(self._request_bound(sim, start, end))
+        bounds = [self._request_bound(sim, start, end)]
+        if include_admitted:
+            admitted = sim.sl_on
+            prompts = sim.sl_ctx[admitted] - sim.sl_gen[admitted]
+            bounds.extend(self._request_bound(sim, int(lo), int(hi)) for lo, hi in zip(prompts, sim.sl_end[admitted]))
         resident = sum(row[0] for row in bounds) * self.stack_scale
         batch = len(bounds) * self.stack_scale
         workspace = self.workspace_per_request * batch
@@ -193,8 +194,14 @@ class HbmObserver:
                 sim.model, sim.gpu, batch=batch, options=self.options, hbf_stacks=sim.opt.stacks,
                 weights_on_hbm_frac=self.weights_fraction, staging_bytes=staging, strict=False,
             ))
-        return {"hbm_fits": all(cap.fits for cap in reports),
-                "hbm_fit_message": " ".join(cap.message for cap in reports if cap.message)}
+        blocked = sim.hbm_blocked_request
+        stalled = blocked is not None and not self.admits(sim, *blocked, include_admitted=False)
+        messages = [cap.message for cap in reports if cap.message]
+        if stalled:
+            messages.append("The head-of-line request cannot be admitted under strict HBM capacity "
+                            "even with no other requests running.")
+        return {"hbm_fits": not stalled and all(cap.fits for cap in reports),
+                "hbm_fit_message": " ".join(messages)}
 
     def summary(self):
         if self.peak is None:

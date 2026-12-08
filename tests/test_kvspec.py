@@ -49,7 +49,9 @@ def test_cross_layer_sharing():
     assert steps[0]["pages"] == 8192 and [row["hbm_bytes"] for row in rows] == [0, 16_777_216, 0, 16_777_216]
     # 2 owner layers stored (33,554,432 B); only 1 owner layer live in HBM staging at a time (16,777,216 B).
     assert layout.request_bytes(cfg) == {"kv_bytes_per_request": 33_554_432,
-                                         "hbm_tier_bytes_per_request": 16_777_216}
+                                         "hbm_tier_bytes_per_request": 16_777_216,
+                                         "hbm_resident_bytes": 16_777_216,
+                                         "hbm_reuse_write_bytes_by_layer": [16_777_216, 0, 16_777_216, 0]}
 
 
 def test_duo_heads():
@@ -141,12 +143,16 @@ def test_overlapping_alias_peak_live_owners_and_yoco_hbm_reuse():
     assert layout.copy_owners == {"kv_K_copy": 2, "kv_V_copy": 2}
     layer_bytes = 8 * 2 * 4096 * 256
     assert layout.request_bytes(cfg) == {"kv_bytes_per_request": 2 * layer_bytes,
-                                         "hbm_tier_bytes_per_request": 2 * layer_bytes}
+                                         "hbm_tier_bytes_per_request": 2 * layer_bytes,
+                                         "hbm_resident_bytes": 2 * layer_bytes,
+                                         "hbm_reuse_write_bytes_by_layer": [layer_bytes, layer_bytes, 0, 0]}
     yoco, _, _ = grouped("yoco:window=1024,local_tier=hbm,reuse=hbm", shape)
     local_bytes = 2 * 8 * 2 * 1024 * 256
     assert yoco.copy_owners == {"global_K_copy": 1, "global_V_copy": 1}
     assert yoco.request_bytes(cfg) == {"kv_bytes_per_request": layer_bytes + local_bytes,
-                                       "hbm_tier_bytes_per_request": local_bytes + layer_bytes}
+                                       "hbm_tier_bytes_per_request": local_bytes + layer_bytes,
+                                       "hbm_resident_bytes": local_bytes + layer_bytes,
+                                       "hbm_reuse_write_bytes_by_layer": [0, 0, layer_bytes, 0]}
 
 
 def test_striped_grouped_layout_avoids_bank_collisions():
