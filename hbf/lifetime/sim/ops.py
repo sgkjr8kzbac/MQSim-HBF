@@ -1,12 +1,14 @@
 """Request admission/completion, waves, refresh, relocation, and reclaim for Simulator."""
 import hashlib
 import math
+from dataclasses import replace
 
 import numpy as np
 
 from ...frontend.kv.policy import prefix_key
 from ..geometry import resolve_prefill_tok_s
 from .options import ACTIVE, EPS, FULL, IDLE, OPEN, PREFIX, PRIVATE, SESSION
+from .prefill import PrefillWrite
 
 
 class _OpsMixin:
@@ -43,11 +45,13 @@ class _OpsMixin:
     def _admit(self, req):
         """Start a request: prefix and session entries, prefill writes. False when space is short."""
         w = self.workload
-        written_before = self.prefill_arrivals.written.copy() if self.prefill_arrivals is not None else None
         pre_tokens = (req.prefix_tokens or w.prefix_tokens) if req.prefix >= 0 else 0
         start = pre_tokens + req.history + req.input
         end = start + req.output
         sess = self.session_entry.get(req.session, -1) if req.session >= 0 else -1
+        if self.strict_hbm and not self.hbm_observer.admits(self, start, end):
+            self.hbm_blocked = True
+            return False
         part = int(self.e_part[sess]) if sess >= 0 else self._partition(req)
         st = part // self.intra_parts
         cross_global = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
@@ -69,55 +73,36 @@ class _OpsMixin:
             miss_chain = chain[hit_n:]
             hit_tokens = hit_n * self.opt.prefix_block_tokens
             chain_tokens = len(chain) * self.opt.prefix_block_tokens
-            miss_pages = [self._written(lo, hi) for _, lo, hi in miss_chain]
-            pre_need = float(sum(miss_pages))
-            have = chain_tokens
-            own = min(self._written(have, start), self.pages(start)) if have > 0 else self._written(0, start)
-            need = own + (self._written(start, end) if self.writes_decode else 0.0)
-            if not self.opt.separate_prefix:
-                need += pre_need
-                pre_need = 0.0
-            vllm_need = 0
-            if self.vllm is not None:
-                bt = self.block_tokens
-                v_hi = self._vllm_tokens(end if self.writes_decode else start)
-                vllm_need += max(0, v_hi // bt - self._vllm_tokens(hit_tokens) // bt)
-                vllm_need += self._vllm_outstanding()
-            if not self._reserve(part, need, pre_need, list(hit_entries), vllm_need,
-                                 bucket=req_bucket, req_epoch=req_epoch, pre_bucket=pre_bucket):
+            own = min(self._written(chain_tokens, start), self.pages(start)) if chain_tokens else self._written(0, start)
+            prefixes = [PrefillWrite(-1, self._written(lo, hi), lo, hi, k == 0 and hit_n == 0,
+                                     True, pre_bucket, pre_epoch)
+                        for k, (_, lo, hi) in enumerate(miss_chain)]
+            private = PrefillWrite(-1, own, chain_tokens, start, True, False, req_bucket, req_epoch)
+            decode = self._written(start, end) if self.writes_decode else 0.0
+            if not self._reserve(part, prefixes + [private], decode, end, hit_entries):
                 return False
             for be in hit_entries:
-                self._read_once(be)
                 self.e_state[be], self.e_ttl[be], self.e_last_used[be] = ACTIVE, math.inf, self.t
                 self.e_readers[be] += 1
                 self.n["prefix_blocks_hit"] += 1
                 if cross_global and (int(self.e_part[be]) // self.intra_parts) != st:
                     self.n["cross_stack_read_pages"] += float(self.e_pages[be])
             new_entries = []
-            for offset_k, ((chash, lo, hi), bp) in enumerate(zip(miss_chain, miss_pages)):
+            for k, ((chash, lo, hi), write) in enumerate(zip(miss_chain, prefixes, strict=True)):
                 be = self._new_entry(PREFIX, part, hi - lo, bucket=pre_bucket, epoch=pre_epoch)
-                self.e_depth[be] = hit_n + offset_k
+                self.e_depth[be] = hit_n + k
                 bkey = prefix_key(chash, st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
                 self.block_prefix_entry[bkey] = be
                 self.e_key[be] = ("block_prefix", bkey)
-                if bp > EPS:
-                    self._write(be, bp, "prefill", align=(offset_k == 0 and hit_n == 0))
-                    self.n["prefix_write_pages"] += bp
-                self._vllm_write(be, lo, hi)
-                self.e_state[be], self.e_ttl[be], self.e_last_used[be] = ACTIVE, math.inf, self.t
+                prefixes[k] = replace(write, entry=be)
                 self.e_readers[be] = 1.0
                 self.n["prefix_blocks_miss"] += 1
                 new_entries.append(be)
-            e = self._new_entry(PRIVATE, part, 0, bucket=req_bucket, epoch=req_epoch)
-            self.e_state[e], self.e_readers[e], self.e_ttl[e] = ACTIVE, 1.0, math.inf
-            self.e_tokens[e], self.e_stored[e] = start - chain_tokens, start
-            if own > EPS:
-                self._write(e, own, "prefill", align=True)
-            self._vllm_write(e, have, start)
-            if self.weight_entries and (start - hit_tokens) > 0:
-                self._read_weights_once()
+            e = self._new_entry(PRIVATE, part, start - chain_tokens, bucket=req_bucket, epoch=req_epoch)
+            self.e_readers[e], self.e_stored[e] = 1.0, start
+            writes = (*prefixes, replace(private, entry=e))
             return self._occupy_slot(req, e, -1, part, hit_entries + new_entries, own, start, end,
-                                     start - hit_tokens, hit_tokens + start, written_before)
+                                     start - hit_tokens, hit_tokens + start, writes, hit_entries)
 
         pre_key = prefix_key((req.prefix, pre_tokens), st, self.n_stacks, self.opt.stack_policy, self.opt.prefix_scope)
         pre = self.prefix_entry.get(pre_key, -1) if req.prefix >= 0 else -1
@@ -126,112 +111,122 @@ class _OpsMixin:
         # it is written with this call's prompt); an evicted history is recomputed and rewritten.
         have = int(self.e_stored[sess]) if sess >= 0 else pre_tokens
         own = min(self._written(have, start), self.pages(start)) if have > 0 else self._written(0, start)
-        pre_need = self.pages(pre_tokens) if new_prefix else 0.0
-        need = own + (self._written(start, end) if self.writes_decode else 0.0)
-        if not self.opt.separate_prefix:
-            need += pre_need
-            pre_need = 0.0
-        vllm_need = 0
-        if self.vllm is not None:
-            bt = self.block_tokens
-            if new_prefix:
-                vllm_need += self._vllm_tokens(pre_tokens) // bt
-            v_hi = self._vllm_tokens(end if self.writes_decode else start)
-            vllm_need += max(0, v_hi // bt - self._vllm_tokens(have) // bt)
-            vllm_need += self._vllm_outstanding()
-        if not self._reserve(part, need, pre_need, [e for e in (sess, pre) if e >= 0], vllm_need,
-                             bucket=req_bucket, req_epoch=req_epoch, pre_bucket=pre_bucket):
+        prefixes = ([PrefillWrite(-1, self.pages(pre_tokens), 0, pre_tokens, True,
+                                  True, pre_bucket, pre_epoch)] if new_prefix else [])
+        private = PrefillWrite(sess, own, have, start, sess < 0, False,
+                               int(self.e_bucket[sess]) if sess >= 0 else req_bucket,
+                               int(self.e_epoch[sess]) if sess >= 0 else req_epoch)
+        decode = self._written(start, end) if self.writes_decode else 0.0
+        cached = tuple(entry for entry in (pre, sess) if entry >= 0)
+        if not self._reserve(part, prefixes + [private], decode, end, cached):
             return False
         if req.prefix >= 0:
             if pre >= 0:
-                self._read_once(pre)
                 if cross_global and (int(self.e_part[pre]) // self.intra_parts) != st:
                     self.n["cross_stack_read_pages"] += float(self.e_pages[pre])
             else:
                 pre = self._new_entry(PREFIX, part, pre_tokens, bucket=pre_bucket, epoch=pre_epoch)
                 self.prefix_entry[pre_key], self.e_key[pre] = pre, ("prefix", pre_key)
-                pre_pages = self.pages(pre_tokens)
-                self._write(pre, pre_pages, "prefill", align=True)
-                self.n["prefix_write_pages"] += pre_pages
-                self._vllm_write(pre, 0, pre_tokens)
+                prefixes[0] = replace(prefixes[0], entry=pre)
             self.e_state[pre], self.e_ttl[pre], self.e_last_used[pre] = ACTIVE, math.inf, self.t
             self.e_readers[pre] += 1
-        if sess >= 0:
-            e = sess
-            self._read_once(e)
-            if have > 0:
-                dead_sess = self._dead(have, start)
-                if dead_sess > EPS:
-                    self._retire_dead(e, dead_sess)
-        else:
+        e = sess
+        if e < 0:
             e = self._new_entry(SESSION if req.session >= 0 else PRIVATE, part, 0,
                                 bucket=req_bucket, epoch=req_epoch)
             if req.session >= 0:
                 self.session_entry[req.session], self.e_key[e] = e, ("session", req.session)
-                self.n["recompute_tokens"] += req.history  # an evicted history is recomputed
+                self.n["recompute_tokens"] += req.history
         self.e_state[e], self.e_readers[e], self.e_ttl[e] = ACTIVE, 1.0, math.inf
         self.e_tokens[e], self.e_stored[e] = start - pre_tokens, start
-        self._write(e, own, "prefill", align=sess < 0)
-        self._vllm_write(e, have, start)
         uncached = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
-        if self.weight_entries and uncached > 0:
-            self._read_weights_once()
+        writes = (*prefixes, replace(private, entry=e))
+        retire = self._dead(have, start) if sess >= 0 and have > 0 else 0.0
         return self._occupy_slot(req, e, pre, part, [], own, start, end, uncached, 2 * start - uncached,
-                                 written_before)
+                                 writes, cached, retire)
 
-    def _reserve(self, part, need, pre_need, keep, vllm_need, *, bucket, req_epoch, pre_bucket):
-        """Make room for a request's pages (and vLLM block ids); False when space is short.
-
-        A forced reclaim must not evict the entries in ``keep``, which this request reuses.
-        """
+    def _reserve(self, part, writes, decode, end, keep):
+        """Check the append plan and protect reused entries during reclaim."""
         self.protected.update(keep)
         try:
-            return (self._space(part, need, pre_need, bucket=bucket, req_epoch=req_epoch, pre_bucket=pre_bucket)
-                    and self._vllm_ensure(vllm_need))
+            if not self._space(part, writes, decode):
+                return False
+            if self.vllm is None:
+                return True
+            bt = self.block_tokens
+            need = sum(self._vllm_tokens(w.hi) // bt - self._vllm_tokens(w.lo) // bt for w in writes)
+            if self.writes_decode:
+                need += self._vllm_tokens(end) // bt - self._vllm_tokens(writes[-1].hi) // bt
+            return self._vllm_ensure(need + self._vllm_outstanding())
         finally:
             self.protected.difference_update(keep)
 
-    def _occupy_slot(self, req, e, pre, part, prefix_blocks, own, start, end, uncached, context, written_before):
-        """Put an admitted request into a free slot (entry ``e``, prefix ``pre``) and time its prefill."""
+    def _occupy_slot(self, req, e, pre, part, prefix_blocks, own, start, end, uncached, context,
+                     writes, cached, retire=0.0):
+        """Reserve entry lifetimes at admission and queue prefill work."""
         slot = self.free_slots.pop()
-        self._time_prefill(slot, uncached, context, written_before)
-        self.sl_on[slot], self.sl_req[slot] = True, req
+        self.sl_on[slot], self.sl_req[slot], self.sl_ready[slot] = True, req, False
         self.sl_entry[slot], self.sl_prefix[slot], self.sl_part[slot] = e, pre, part
         self.sl_prefix_blocks[slot] = prefix_blocks
         self.sl_prompt_pages[slot] = own
         self.sl_ctx[slot], self.sl_end[slot], self.sl_gen[slot], self.sl_staged[slot] = start, end, 0, 0.0
         self.sl_dead[slot] = 0.0
+        self._time_prefill(slot, uncached, context, writes, cached, retire)
         self.n_running += 1
         self.n["admitted"] += 1
+        if self.request_times is not None:
+            self.request_times[req.id]["admission_s"] = self.t
         return True
 
-    def _time_prefill(self, slot, uncached, context, written_before):
+    def _time_prefill(self, slot, uncached, context, writes, cached, retire):
         opts = self.opt
         duration = 0.0
-        if opts.prefill == "colocated" and uncached > 0:
-            scale = 1 if opts.stack_policy is not None else opts.stacks
-            clock_opts = getattr(self.clock, "options", None)
-            timing = getattr(clock_opts, "timing", "roofline")
-            duration = scale * uncached / resolve_prefill_tok_s(
-                self.model, self.gpu, context,
-                prefill_rate=opts.prefill_rate,
-                timing=timing,
-                aic_framework=getattr(clock_opts, "aic_framework", None),
-                aic_version=getattr(clock_opts, "aic_version", None),
-                aic_tables_dir=getattr(clock_opts, "aic_tables_dir", None),
-                kv_format=getattr(self.clock, "kv_format", "bf16"),
-            )
-            self.acc["prefill_s"] += duration
-        if self.prefill_arrivals is None:
-            self.prefill_dt += duration
-            return
-        pages = self.prefill_arrivals.written - written_before
-        if opts.prefill == "disaggregated":
-            duration = float(pages.sum()) * (self.dev.page_bytes / 1e9) / opts.prefill_transfer_gb_s
-        self.prefill_arrivals.schedule(slot, self.t, duration, pages)
+        if opts.prefill == "colocated":
+            if uncached > 0:
+                scale = 1 if opts.stack_policy is not None else opts.stacks
+                clock_opts = getattr(self.clock, "options", None)
+                duration = scale * uncached / resolve_prefill_tok_s(
+                    self.model, self.gpu, context,
+                    prefill_rate=opts.prefill_rate,
+                    timing=getattr(clock_opts, "timing", "roofline"),
+                    aic_framework=getattr(clock_opts, "aic_framework", None),
+                    aic_version=getattr(clock_opts, "aic_version", None),
+                    aic_tables_dir=getattr(clock_opts, "aic_tables_dir", None),
+                    kv_format=getattr(self.clock, "kv_format", "bf16"),
+                )
+                self.acc["prefill_s"] += duration
+        elif opts.prefill_write_model == "arrival":
+            prompt = int(self.sl_ctx[slot])
+            wire_bytes = sum(write.pages for write in writes) * self.dev.page_bytes
+            wire_bytes += self.geo.prefill_hbm_bytes(prompt)
+            duration = wire_bytes / (opts.prefill_transfer_gb_s * 1e9)
+        self.prefill_queue.schedule(slot, self.t, duration, writes, cached, retire,
+                                    bool(self.weight_entries and uncached > 0))
+
+    def _commit_prefill(self):
+        pending = self.prefill_queue.pending
+        while pending and pending[0].ready <= self.t:
+            job = pending.popleft()
+            for e in job.cached:
+                self._read_once(e)
+            if job.retire > EPS:
+                self._retire_dead(int(self.sl_entry[job.slot]), job.retire)
+            for write in job.writes:
+                self._write(write.entry, write.pages, "prefill", align=write.align)
+                self._vllm_write(write.entry, write.lo, write.hi)
+                if write.prefix:
+                    self.n["prefix_write_pages"] += write.pages
+            if job.read_weights:
+                self._read_weights_once()
+            self.sl_ready[job.slot] = True
+            if self.request_times is not None:
+                self.request_times[self.sl_req[job.slot].id]["prefill_ready_s"] = self.t
+            self.blocked = None
 
     def _complete(self, slot):
         req, e, pre = self.sl_req[slot], int(self.sl_entry[slot]), int(self.sl_prefix[slot])
+        if self.request_times is not None:
+            self.request_times[req.id]["completion_s"] = self.t
         pre_blks = self.sl_prefix_blocks[slot]
         prompt_pages = float(self.sl_prompt_pages[slot])
         self._entry_reads(e)
@@ -248,7 +243,12 @@ class _OpsMixin:
         self.sl_prompt_pages[slot] = 0.0
         self.free_slots.append(slot)
         self.n_running -= 1
+        self.blocked = None
         self.n["completed"] += 1
+        if self.striped_stacks:
+            self.stack_completed += 1 / self.n_stacks
+        else:
+            self.stack_completed[self.sl_part[slot] // self.intra_parts] += 1
         w = self.workload
         if pre >= 0:
             self.e_readers[pre] -= 1
@@ -319,20 +319,31 @@ class _OpsMixin:
         self.e_ttl[e], self.e_steps[e] = math.inf, 0.0
         self.free_entries.append(e)
 
+    def _enqueue_arrivals(self):
+        arrivals = self.stream.arrived(self.t)
+        self.queue.extend(req for req in arrivals if req.arrival < self.horizon)
+        if self.request_times is not None:
+            for req in arrivals:
+                if req.arrival < self.horizon:
+                    self.request_times[req.id] = dict(request_id=req.id, arrival_s=req.arrival, admission_s=None,
+                                                      prefill_ready_s=None, first_token_s=None, completion_s=None)
     def _admit_pending(self):
-        self.queue.extend(self.stream.arrived(self.t))
+        self._enqueue_arrivals()
         w = self.workload
         if w.arrival == "closed" and not w.sessions:
             while self.n_running + len(self.queue) < self.cap:
                 self.queue.append(self.stream.closed_new(self.t))
-        if self.blocked == self.drops:  # nothing died or moved since the last failed admission
+        if self.blocked == self.drops:
             return
         while self.queue and self.free_slots:
+            self.hbm_blocked = False
             if not self._admit(self.queue[0]):
                 self.n["stalls"] += 1
+                self.n["hbm_stalls"] += self.hbm_blocked
                 self.blocked = self.drops
                 return
-            self.queue.pop(0)
+            self.queue.popleft()
+            self._commit_prefill()
         self.blocked = None
 
     # ---- refresh and reclaim -----------------------------------------------------------------
@@ -356,8 +367,7 @@ class _OpsMixin:
         """Rewrite rows 0 .. fill - 1 of segment s in place, dead pages included (spec section 5.7)."""
         self._flush_reads()
         self._erase(s, "replay")
-        self._program("replay", self.fill[s])
-        self.stack_programs[self.stack_of[s]] += self.fill[s]
+        self._program_span(s, "replay", 0.0, self.fill[s])
         n = self.c_count
         self.c_t[:n][self.c_v[:n] & (self.c_s[:n] == s)] = self.t
 
@@ -403,7 +413,7 @@ class _OpsMixin:
         finally:
             self.protected.difference_update(moved)
         self.busy[s] = False
-        self.reads[s] = 0.0
+        self._reset_reads(s)
         self._release(s)
 
     def _victim_state(self):
@@ -555,8 +565,17 @@ class _OpsMixin:
         if not force and not self.protected and self.reclaim_blocked[part] == self.part_ver[part]:
             return False
         goal = self.low_wm if target_free is None else target_free
+        free_before = self.free_count[part]
+        if not force:
+            state = self._victim_state() if state is None else state
+            local = slice(part, self.S, self.parts)
+            weights = self.is_weight_seg[local]
+            kept = math.ceil(float(state[0][local][~weights].sum()) / self.P - 1e-9)
+            goal = min(goal, len(weights) - int(weights.sum()) - kept)
+            if self.free_count[part] < goal:
+                self._close_empty_frontiers(part, lambda: self.free_count[part] >= goal)
+        changed = self.free_count[part] > free_before
         self.guard = True
-        changed = False
         try:
             for _ in range(self.S):
                 if force:

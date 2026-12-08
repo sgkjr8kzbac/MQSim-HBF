@@ -1,5 +1,6 @@
 """KV cache geometry, HBF device parameters, and endurance helper formulas."""
 import math
+from copy import copy
 from dataclasses import dataclass
 
 import numpy as np
@@ -107,11 +108,15 @@ class Geometry:
 
     @staticmethod
     def _raw_bounds(spec, ctx):
+        return Geometry._window_bounds(spec.window, ctx)
+
+    @staticmethod
+    def _window_bounds(window, ctx):
         ctx = np.asarray(ctx, dtype=np.int64)
         upper = np.maximum(ctx, 0)
-        if spec.window is None:
+        if window is None:
             return np.zeros_like(upper), upper
-        lo_s, hi_s = spec.window
+        lo_s, hi_s = window
         lo = np.zeros_like(ctx) if lo_s is None else (ctx + lo_s if lo_s < 0 else np.full_like(ctx, lo_s))
         hi = ctx.copy() if hi_s is None else (ctx + hi_s if hi_s < 0 else np.full_like(ctx, hi_s))
         lo = np.clip(lo, 0, upper)
@@ -196,10 +201,20 @@ class Geometry:
         """Pages of HBM staging per running request: one partial page per (layer, head, HBF tensor)."""
         return self.layers * self.heads * len(self.hbf)
 
+    def hbf_tail_bytes(self, ctx):
+        """Unprogrammed KV at the end of each HBF tensor."""
+        return self.layers * self.heads * sum(
+            int(self._tokens(spec, ctx)) % tpp * spec.token_bytes
+            for spec, tpp in zip(self.hbf, self.tpp)
+        )
+
+    def prefill_hbm_bytes(self, ctx):
+        return self.hbf_tail_bytes(ctx) + int(self.hbm_bytes(ctx))
+
     def demand(self, ctx, hbm_tokens=None):
         """Per-layer demand of one dense step over requests with ``ctx`` tokens (phase A columns)."""
         ctx = np.asarray(ctx, dtype=np.int64)
-        extra = np.zeros_like(ctx) if hbm_tokens is None else np.asarray(hbm_tokens, dtype=np.int64)
+        extra = 0.0 if hbm_tokens is None else float(np.sum(hbm_tokens))
         burst = hbm = elements = hbf_elements = dequant = 0.0
         for spec in self.tensors:
             tokens = self._tokens(spec, ctx)
@@ -207,20 +222,84 @@ class Geometry:
             if spec.tier == "hbf":
                 tpp = self.page_bytes // spec.token_bytes
                 burst += float(np.sum(row_burst_bytes(tokens, tpp, spec.token_bytes)))
+                hbm += extra * spec.token_bytes
             else:
                 hbm += tok_sum * spec.token_bytes
             if spec.attended_dims:
-                elements += tok_sum * spec.attended_dims
+                elements += (tok_sum + (extra if spec.tier == "hbf" else 0)) * spec.attended_dims
             if spec.role == "data" and spec.tier == "hbf":
                 hbf_elements += tok_sum * spec.logical
             if spec.dequant_ops:
-                dequant += tok_sum * spec.logical * spec.dequant_ops
-        hbm += float(np.sum(extra)) * sum(spec.token_bytes for spec in self.hbf)
+                dequant += (tok_sum + (extra if spec.tier == "hbf" else 0)) * spec.logical * spec.dequant_ops
         los, his = zip(*(self.window(spec, ctx) for spec in self.data)) if self.data else ((ctx * 0,), (ctx,))
-        attended = float(np.sum(np.max(his, axis=0) - np.min(los, axis=0)))
+        attended = float(np.sum(np.max(his, axis=0) - np.min(los, axis=0))) + extra
         h = self.heads
         return {"burst_bytes": h * burst, "hbm_bytes": h * hbm, "attended_tokens": h * attended,
                 "attended_elements": h * elements, "hbf_elements": h * hbf_elements, "dequant_ops": h * dequant}
+
+
+class GroupedGeometry:
+    """Lifetime demand for grouped KV with generated HBF-format rows resident in HBM."""
+
+    def __init__(self, geometry):
+        self._geometry = geometry
+        self._tail_demand = []
+        for entries in geometry._layer_entries:
+            hbf = [entry for entry in entries if entry.tier == "hbf"]
+            heads = {head for entry in hbf if entry.spec.role == "data"
+                     for head in range(*entry.head_range)}
+            self._tail_demand.append({
+                "hbm_bytes": sum(e.heads * e.spec.token_bytes for e in hbf),
+                "attended_tokens": len(heads),
+                "attended_elements": sum(e.heads * e.spec.attended_dims for e in hbf),
+                "dequant_ops": sum(e.heads * e.spec.logical * e.spec.dequant_ops for e in hbf),
+            })
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_geometry"), name)
+
+    @staticmethod
+    def _entry_tokens(entry, ctx):
+        lo, hi = Geometry._window_bounds(entry.spec.window, ctx)
+        if entry.group_window is not None:
+            group_lo, group_hi = Geometry._window_bounds(entry.group_window, ctx)
+            lo, hi = max(lo, group_lo), min(hi, group_hi)
+        return max(0, hi - lo)
+
+    def hbf_tail_bytes(self, ctx):
+        return sum(len(e.stored_layers) * e.heads * (self._entry_tokens(e, ctx) % e.tpp) * e.spec.token_bytes
+                   for e in self._geometry._hbf_entries)
+
+    def prefill_hbm_bytes(self, ctx):
+        resident = sum(len(e.stored_layers) * e.heads * self._entry_tokens(e, ctx) * e.spec.token_bytes
+                       for e in self._geometry._hbm_entries)
+        return self.hbf_tail_bytes(ctx) + resident
+
+    def layer_demand(self, ctx, hbm_tokens=None):
+        layers = self._geometry.layer_demand(ctx)
+        extra = 0.0 if hbm_tokens is None else float(np.sum(hbm_tokens))
+        if extra:
+            for row, tail in zip(layers, self._tail_demand, strict=True):
+                for key, per_token in tail.items():
+                    row[key] += extra * per_token
+        return layers
+
+    def demand(self, ctx, hbm_tokens=None):
+        layers = self.layer_demand(ctx, hbm_tokens)
+        return {key: sum(row[key] for row in layers) / self.layers for key in layers[0]}
+
+
+def lifetime_geometry(geometry, clock):
+    """Adapt grouped geometries supplied directly to lifetime entry points."""
+    if not isinstance(geometry, GroupedGeometry) and hasattr(geometry, "_hbf_entries"):
+        grouped = GroupedGeometry(geometry)
+        if getattr(clock, "geometry", None) is geometry:
+            clock = copy(clock)
+            clock.geometry = grouped
+            if hasattr(clock, "cache"):
+                clock.cache = {}
+        return grouped, clock
+    return geometry, clock
 
 
 def geometry_for(model, kv_format=None, page_bytes=4096, *, kv_spec=None, context=32768, local_tier="hbm"):
@@ -230,7 +309,9 @@ def geometry_for(model, kv_format=None, page_bytes=4096, *, kv_spec=None, contex
         return Geometry(model.layers, model.kv_heads, fmt.tensors, page_bytes), fmt
     from ..registry import REGISTRY
     hook = REGISTRY.get_hook("kvspec", required=True)
-    return hook.geometry_for(model, kv_format, page_bytes, kv_spec=kv_spec, context=context, local_tier=local_tier)
+    grouped, fmt = hook.geometry_for(model, kv_format, page_bytes, kv_spec=kv_spec, context=context,
+                                     local_tier=local_tier)
+    return lifetime_geometry(grouped, None)[0], fmt
 
 
 

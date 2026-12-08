@@ -16,24 +16,70 @@ class HbmObserver:
             sim.model, sim.gpu, batch=1, options=options, hbf_stacks=sim.opt.stacks,
             weights_on_hbm_frac=1.0 if split is None else split.hbm_frac, strict=False,
         )
+        self.evaluator, self.options = evaluator, options
         self.capacity = budget.effective_hbm_bytes
+        self.sram_capacity = budget.base_die_sram_bytes
+        self.weights_fraction = 1.0 if split is None else split.hbm_frac
         self.weights = budget.weights_bytes
         self.workspace_per_request = budget.activation_workspace_bytes
         self.hbm_workspace = budget.attach != "hbf_only"
         self.staging_layers = options.staging_layers
         self.staged_weight_bytes = max(split.layer_hbf_bytes, default=0.0) if split is not None else 0.0
+        self.head_staging_bytes = split.lm_head_hbf_bytes if split is not None else 0.0
         self.read_burst_scale = getattr(sim.clock, "ratios", {}).get("burst", 1.0)
         self.stack_scale = 1 if sim.multi_stack else sim.opt.stacks
         self.warmup_s = sim.opt.warmup_h * 3600
         self.horizon_s = sim.opt.hours * 3600
         self.decode_s = self.over_s = 0.0
         self.peak = None
+        self.sram_peak = None
+        self.reservations = {}
+        self.read_buffer_cache = {}
 
-    def observe(self, sim, decoding, steps, step_s):
-        """Measure each scheduled step without asking the clock to recompute it."""
-        start = sim.t
-        if start + steps * step_s <= self.warmup_s or start >= self.horizon_s:
-            return
+    def _request_bound(self, sim, start, end):
+        key = (start, end)
+        if key not in self.reservations:
+            geo = sim.geo
+            contexts = np.arange(start, end + 1)
+            if sim.hbm_out:
+                resident = float(geo.hbm_bytes(start)) + (end - start) * geo.hbf_token_bytes
+                read = geo.per_request_burst_bytes(contexts[:1])[:, 0]
+                write = 0
+            else:
+                resident = float(geo.hbm_bytes(contexts).max())
+                read = geo.per_request_burst_bytes(contexts[:-1]).max(axis=1) if end > start else 0
+                write = float(geo.written_pages(contexts[:-1], contexts[1:]).max(initial=0))
+            if len(self.reservations) >= 1024:
+                self.reservations.clear()
+            self.reservations[key] = (resident, read, write)
+        return self.reservations[key]
+
+    def admits(self, sim, start, end):
+        """Reserve future KV growth and space for the minimum decode write flush."""
+        admitted = sim.sl_on
+        prompts = sim.sl_ctx[admitted] - sim.sl_gen[admitted]
+        bounds = [self._request_bound(sim, int(lo), int(hi)) for lo, hi in zip(prompts, sim.sl_end[admitted])]
+        bounds.append(self._request_bound(sim, start, end))
+        resident = sum(row[0] for row in bounds) * self.stack_scale
+        batch = len(bounds) * self.stack_scale
+        workspace = self.workspace_per_request * batch
+        write = (len(bounds) * sim.geo.partial_pages() + sum(row[2] for row in bounds))
+        write *= self.stack_scale * sim.dev.page_bytes
+        layer_max = float(np.max(sum(row[1] for row in bounds))) * self.stack_scale * self.read_burst_scale
+        read = self._read_staging(layer_max)
+        return bool(self._fits(resident, workspace + write + read))
+
+    def _read_staging(self, kv_bytes):
+        if not self.staging_layers:
+            return 0.0
+        return np.maximum(self.staging_layers * (kv_bytes + self.staged_weight_bytes), self.head_staging_bytes)
+
+    def _fits(self, resident, working):
+        if self.hbm_workspace:
+            return self.weights + resident + working <= self.capacity
+        return (self.weights + resident <= self.capacity) & (working <= self.sram_capacity)
+
+    def _footprints(self, sim, decoding, offsets):
         geo = sim.geo
         admitted = np.flatnonzero(sim.sl_on)
         decoder_ctx = sim.sl_ctx[decoding]
@@ -45,68 +91,110 @@ class HbmObserver:
         pinned = geo.hbm_bytes(resident_ctx).sum()
         write_pages = sim.sl_staged[admitted].sum() + len(admitted) * geo.partial_pages()
         batch = len(decoding) * self.stack_scale
-        workspace = batch * self.workspace_per_request if self.hbm_workspace else 0.0
+        workspace = batch * self.workspace_per_request
         held_tokens = sim.sl_gen[admitted].sum() if sim.hbm_out else 0
 
-        # With generated KV kept in HBM, each of these steps reads the same HBF prompt.
-        fixed_read_buffer = 0.0
-        if sim.hbm_out and self.hbm_workspace and self.staging_layers:
-            max_burst = geo.per_request_burst_bytes(decoder_ctx).sum(axis=1).max()
-            layer_max = max_burst * self.stack_scale * self.read_burst_scale
-            fixed_read_buffer = self.staging_layers * (layer_max + self.staged_weight_bytes)
+        if sim.hbm_out:
+            generated_per_step = len(decoding) * geo.hbf_token_bytes
+            resident_start = pinned + held_tokens * geo.hbf_token_bytes + (offsets - 1) * generated_per_step
+            resident_end = resident_start + generated_per_step
+        else:
+            contexts = decoder_ctx + offsets[:, None]
+            read_ctx = contexts - 1
+            resident_start = pinned - decoder_kv + geo.hbm_bytes(read_ctx).sum(axis=1)
+            resident_end = pinned - decoder_kv + geo.hbm_bytes(contexts).sum(axis=1)
+        resident_start = resident_start * self.stack_scale
+        resident_end = resident_end * self.stack_scale
 
-        # Bounded vector batches preserve the simulator's existing quantum size.
+        page_bytes = sim.dev.page_bytes * self.stack_scale
+        write_start = write_end = np.full(len(offsets), write_pages * page_bytes)
+        if sim.writes_decode:
+            write_start = (write_pages + geo.written_pages(decoder_ctx, read_ctx).sum(axis=1)) * page_bytes
+            write_end = (write_pages + geo.written_pages(decoder_ctx, contexts).sum(axis=1)) * page_bytes
+        read_buffer = np.zeros(len(offsets))
+        if self.staging_layers:
+            if sim.hbm_out:
+                key = tuple(decoder_ctx.tolist())
+                if key not in self.read_buffer_cache:
+                    max_burst = geo.per_request_burst_bytes(decoder_ctx).sum(axis=1).max()
+                    if len(self.read_buffer_cache) >= 256:
+                        self.read_buffer_cache.clear()
+                    self.read_buffer_cache[key] = max_burst
+                layer_max = self.read_buffer_cache[key]
+            else:
+                bursts = geo.per_request_burst_bytes(read_ctx.ravel()).reshape(-1, *read_ctx.shape)
+                layer_max = bursts.sum(axis=2).max(axis=0)
+            read_buffer[:] = self._read_staging(layer_max * self.stack_scale * self.read_burst_scale)
+        return batch, workspace, resident_start, resident_end, write_start, write_end, read_buffer
+
+    def step_limit(self, sim, decoding, steps):
+        """Return the longest prefix of the proposed steps fitting before the next flush."""
         tile = max(1, 16384 // len(decoding))
         for first in range(1, steps + 1, tile):
             offsets = np.arange(first, min(first + tile, steps + 1))
-            end = start + offsets * step_s
-            seconds = np.maximum(0.0, np.minimum(end, self.horizon_s) - np.maximum(end - step_s, self.warmup_s))
+            _, ws, kv0, kv1, write0, write1, read = self._footprints(sim, decoding, offsets)
+            fail = np.flatnonzero(~(self._fits(kv0, ws + write0 + read) & self._fits(kv1, ws + write1 + read)))
+            if fail.size:
+                return first + int(fail[0]) - 1
+        return steps
+
+    def observe(self, sim, decoding, steps, step_s):
+        """Measure each scheduled step using the admission and stepping ledger."""
+        start = sim.t
+        end = min(start + steps * step_s, self.horizon_s)
+        if end <= self.warmup_s or start >= self.horizon_s:
+            return
+        tile = max(1, 16384 // len(decoding))
+        for first in range(1, steps + 1, tile):
+            offsets = np.arange(first, min(first + tile, steps + 1))
+            times = start + offsets * step_s
+            seconds = np.maximum(0, np.minimum(times, end) - np.maximum(times - step_s, self.warmup_s))
             keep = seconds > 0
             if not keep.any():
                 continue
-            offsets, end, seconds = offsets[keep], end[keep], seconds[keep]
-            if sim.hbm_out:
-                generated_per_step = len(decoding) * geo.hbf_token_bytes
-                resident_start = pinned + held_tokens * geo.hbf_token_bytes + (offsets - 1) * generated_per_step
-                resident_end = resident_start + generated_per_step
-            else:
-                contexts = decoder_ctx + offsets[:, None]
-                read_ctx = contexts - 1
-                resident_start = pinned - decoder_kv + geo.hbm_bytes(read_ctx).sum(axis=1)
-                resident_end = pinned - decoder_kv + geo.hbm_bytes(contexts).sum(axis=1)
-            resident_start = resident_start * self.stack_scale
-            resident_end = resident_end * self.stack_scale
-
-            write_start = write_end = read_buffer = np.zeros(len(offsets))
-            if self.hbm_workspace:
-                page_bytes = sim.dev.page_bytes * self.stack_scale
-                write_start = write_end = np.full(len(offsets), write_pages * page_bytes)
-                if sim.writes_decode:
-                    write_start = (write_pages + geo.written_pages(decoder_ctx, read_ctx).sum(axis=1)) * page_bytes
-                    write_end = (write_pages + geo.written_pages(decoder_ctx, contexts).sum(axis=1)) * page_bytes
-                if self.staging_layers:
-                    if sim.hbm_out:
-                        read_buffer.fill(fixed_read_buffer)
-                    else:
-                        bursts = geo.per_request_burst_bytes(read_ctx.ravel()).reshape(-1, *read_ctx.shape)
-                        layer_max = bursts.sum(axis=2).max(axis=0) * self.stack_scale * self.read_burst_scale
-                        read_buffer = self.staging_layers * (layer_max + self.staged_weight_bytes)
-
-            required_start = self.weights + resident_start + workspace + write_start + read_buffer
-            required_end = self.weights + resident_end + workspace + write_end + read_buffer
-            required = np.maximum(required_start, required_end)
+            times, seconds, offsets = times[keep], seconds[keep], offsets[keep]
+            batch, ws, kv0, kv1, write0, write1, read = self._footprints(sim, decoding, offsets)
+            work0, work1 = ws + write0 + read, ws + write1 + read
+            req0 = self.weights + kv0 + (work0 if self.hbm_workspace else 0)
+            req1 = self.weights + kv1 + (work1 if self.hbm_workspace else 0)
+            required = np.maximum(req0, req1)
             self.decode_s += float(seconds.sum())
-            self.over_s += float(seconds[required > self.capacity].sum())
+            fit = self._fits(kv0, work0) & self._fits(kv1, work1)
+            self.over_s += float(seconds[~fit].sum())
             i = int(required.argmax())
             if self.peak is None or required[i] > self.peak[0]:
-                if required_start[i] > required_end[i]:
-                    time_s = max(start + (int(offsets[i]) - 1) * step_s, self.warmup_s)
-                    resident, write_buffer = resident_start[i], write_start[i]
+                if req0[i] > req1[i]:
+                    time_s = max(times[i] - step_s, self.warmup_s)
+                    resident, write_buffer = kv0[i], write0[i]
                 else:
-                    time_s = min(float(end[i]), self.horizon_s)
-                    resident, write_buffer = resident_end[i], write_end[i]
+                    time_s = min(float(times[i]), self.horizon_s)
+                    resident, write_buffer = kv1[i], write1[i]
                 self.peak = (float(required[i]), time_s, batch, float(resident),
-                             workspace, float(write_buffer), float(read_buffer[i]))
+                             ws if self.hbm_workspace else 0.0, float(write_buffer) if self.hbm_workspace else 0.0,
+                             float(read[i]) if self.hbm_workspace else 0.0)
+            if not self.hbm_workspace:
+                working = np.maximum(work0, work1)
+                j = int(working.argmax())
+                if self.sram_peak is None or working[j] > self.sram_peak[0]:
+                    self.sram_peak = (float(working[j]), batch, float(max(write0[j], write1[j]) + read[j]))
+
+    def fit_summary(self, sim):
+        peak = self.peak
+        batch, resident, staging = (peak[2], peak[3], peak[5] + peak[6]) if peak else (0, 0.0, 0.0)
+        capacity = self.evaluator.check_hbm_capacity(
+            sim.model, sim.gpu, batch=max(1, batch), include_activations=bool(batch),
+            options=self.options, hbf_stacks=sim.opt.stacks, weights_on_hbm_frac=self.weights_fraction,
+            hbm_kv_bytes=resident, staging_bytes=staging, strict=False,
+        )
+        reports = [capacity]
+        if self.sram_peak is not None:
+            _, batch, staging = self.sram_peak
+            reports.append(self.evaluator.check_hbm_capacity(
+                sim.model, sim.gpu, batch=batch, options=self.options, hbf_stacks=sim.opt.stacks,
+                weights_on_hbm_frac=self.weights_fraction, staging_bytes=staging, strict=False,
+            ))
+        return {"hbm_fits": all(cap.fits for cap in reports),
+                "hbm_fit_message": " ".join(cap.message for cap in reports if cap.message)}
 
     def summary(self):
         if self.peak is None:

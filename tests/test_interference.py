@@ -275,3 +275,26 @@ def test_arrival_duty_matches_two_state_interference():
     assert burst["max_step_extra_ns"] == active["max_step_extra_ns"]
     assert interference(step | {"prefill_duty": 1}, "gaps", T_PROG, T_BERS, write_model="arrival") == (
         interference(step, "gaps", T_PROG, T_BERS))
+
+
+def test_legacy_gaps_merge_zero_read_layer_with_step_tail():
+    from hbf.lifetime.interference import hbf_gaps
+
+    gaps = hbf_gaps([100, 0], [0, 0], [0, 0], [60, 50], tail_ns=10)
+    assert gaps == [120]
+    assert interference({"gaps_ns": gaps, "programs": 1}, "gaps", 100, 0,
+                        dies=1, banks_per_die=1)["extra_step_ns"] == 0
+
+
+@pytest.mark.parametrize("mode", ["random", "correlated"])
+def test_retime_rejects_unstable_write_queue(tmp_path, mode):
+    write_run(tmp_path / "run")
+    params = dict(mode=mode, dies=1, banks_per_die=1, wave_banks=1, page_bytes=4096, t_prog=1e6)
+    over, = retime(tmp_path / "run", write_gb_s=10_000 * 4096 / 1e9, **params)
+    assert over["converged"] is False
+    assert math.isinf(over["tpot_m5_ns"])
+    saturated, = retime(tmp_path / "run", write_gb_s=1_000 * 4096 / 1e9, **params)
+    assert saturated["converged"] is False
+    stable, = retime(tmp_path / "run", write_gb_s=100 * 4096 / 1e9, **params)
+    assert stable["converged"] is True
+    assert stable["tpot_m5_ns"] > stable["tpot_ns"]

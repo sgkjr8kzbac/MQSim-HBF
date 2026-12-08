@@ -435,7 +435,7 @@ def _device_for(config, ppb):
 
 def _simulation_run(directory, config):
     """Simulate every combination; writes the timeseries and segment CSVs, returns (summary rows, calibrations)."""
-    rows, calibrations, series, segments = [], [], [], []
+    rows, calibrations, series, segments, requests = [], [], [], [], []
     for model, kv_format, workload in itertools.product(config["models"], config["formats"], config["workloads"]):
         clock, geometry, calib = make_clock(config, model, kv_format, workload, directory)
         if calib is not None:
@@ -454,7 +454,7 @@ def _simulation_run(directory, config):
                                retention_s=config["retention_s"], prefix_reads=config["prefix_reads"],
                                t_prog=config["t_prog"], t_bers=config["t_bers"], m5=config["m5"],
                                suspend_ns=config["suspend_ns"], block_unit=config["block_unit"],
-                               stacks=config["stacks"], align=config["align"])[0]
+                               stacks=config["stacks"], align=config["align"], retain_kv=options.retain_kv)[0]
             except (ValueError, ZeroDivisionError, TypeError):
                 ref = {}
             key = {"model": model.name, "format": kv_format, "mode": config["mode"], "read_share": share}
@@ -464,6 +464,9 @@ def _simulation_run(directory, config):
             tag = {"model": model.name, "format": kv_format, "workload": workload.name, "pages_per_block": ppb, "x": x}
             series += [tag | row for row in sim.timeseries]
             segments += [tag | row for row in sim.segment_rows()]
+            if sim.request_times is not None:
+                requests += [tag | row for row in sim.request_times.values()]
+    write_table(directory / "endurance_requests.csv", requests)
     write_table(directory / "endurance_timeseries.csv", series)
     write_table(directory / "endurance_segments.csv", segments)
     return rows, calibrations
@@ -484,7 +487,8 @@ def _analytic_rows(directory, config):
                                 hot=config["hot"], retention_s=config["retention_s"],
                                 prefix_reads=config["prefix_reads"], t_prog=config["t_prog"],
                                 t_bers=config["t_bers"], m5=config["m5"], suspend_ns=config["suspend_ns"],
-                                block_unit=config["block_unit"], stacks=config["stacks"], align=config["align"]):
+                                block_unit=config["block_unit"], stacks=config["stacks"], align=config["align"],
+                                retain_kv=config.get("retain_kv", "all")):
                 rows.append({"model": model.name, "format": kv_format, "mode": config["mode"],
                              "read_share": share} | row)
     return rows, calibrations
