@@ -9,8 +9,40 @@ from hbf.backends.mqsim.run import simulate
 from hbf.frontend.pages import Batch, Request
 from hbf.backends.rounds.analysis import locate
 from hbf.device.address import (block_and_page, block_ids, block_page, device_lpa, device_lpas,
-                                host_lpa, host_lpas, place)
+                                host_lpa, host_lpas, join_stacks, place, split_stacks)
 from hbf.device.config import load
+
+
+@pytest.mark.parametrize("topology", ["ocp", "ocp-8ch"])
+def test_ocp_tail_row_lbas_are_inside_device_capacity(topology):
+    cfg = load(topology)
+    cap = cfg.stack_capacity_pages
+    start = cap - cap % cfg.units
+    assert start < cap
+    lpas = np.arange(start, cap)
+    device = device_lpas(cfg, lpas)
+    np.testing.assert_array_equal(np.sort(device), lpas)
+    np.testing.assert_array_equal(host_lpas(cfg, device), lpas)
+    np.testing.assert_array_equal(place(cfg, lpas).host, [cfg.host_channel(int(lpa)) for lpa in lpas])
+    assert all(cfg.lba(int(lpa)) + cfg.spp <= cfg.capacity_sectors for lpa in lpas)
+    assert [cfg.lba(int(lpa)) // cfg.spp for lpa in lpas] == device.tolist()
+    with pytest.raises(ValueError, match="logical capacity"):
+        cfg.lba(cap)
+
+
+@pytest.mark.parametrize("topology", ["ocp", "2x2"])
+def test_row_interleave_tail_fits_each_local_stack(topology):
+    cfg = load(topology, stacks=3, stack_interleave="row")
+    cap = cfg.stack_capacity_pages
+    start = cap - cap % cfg.units
+    assert start < cap
+    lpas = np.arange((start - cfg.units) * cfg.stacks, cfg.total_capacity_pages)
+    stacks, local = split_stacks(cfg, lpas)
+    np.testing.assert_array_equal(join_stacks(cfg, stacks, local), lpas)
+    for stack in range(cfg.stacks):
+        np.testing.assert_array_equal(local[stacks == stack], np.arange(start - cfg.units, cap))
+    assert [cfg.stack_and_local(int(lpa)) for lpa in lpas] == list(zip(stacks, local))
+    assert all(cfg.lba(int(lpa)) + cfg.spp <= cfg.capacity_sectors for lpa in lpas)
 
 
 @pytest.mark.parametrize("topology,extra", [

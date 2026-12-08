@@ -39,7 +39,7 @@ from hbf.backends.hbfsim import (
     write_config,
 )
 from hbf.backends.hbfsim.convert import batches_to_converted
-from hbf.backends.hbfsim.run import HbfSimError, _phase_key, _write_block_counts_csv
+from hbf.backends.hbfsim.run import HbfSimError, _phase_key, _write_block_counts_csv, simulate_batches
 from hbf.device.address import place
 from hbf.device.config import ROOT, load
 from hbf.frontend.addrtrace import AddressTrace, LayerChunk, iter_trace, make_meta, page_chunk, read_trace, write_trace
@@ -125,6 +125,7 @@ def test_hbfsim_ocp_cfg_parses_with_describe_system(hbfsim_bin):
     vals = info["values"]
     assert info["schema"]["name"] == "hbfsim.resolved_system"
     assert vals["hbf-mapping-mode"] == "raw-physical"
+    assert info["frontend"]["hbf-read-buffer-coalescing"] is True
     assert int(vals["hbf-stacks"]) == 1
     assert int(vals["hbf-channels"]) == 16
     assert int(vals["hbf-dies-per-channel"]) == 4
@@ -139,6 +140,67 @@ def test_hbfsim_ocp_cfg_parses_with_describe_system(hbfsim_bin):
     assert int(vals["hbf-blocks-per-plane"]) == 512
     assert int(vals["hbf-pages-per-block"]) == 256
     assert int(vals["hbf-page-size"]) == 4096
+
+
+@pytest.mark.parametrize("submit", ["fence", "refill"])
+def test_only_media_misses_consume_thermal_budget(hbfsim_bin, small_ocp_cfg, tmp_path, submit):
+    cfg = small_ocp_cfg
+    converted = batches_to_converted(cfg, [
+        Batch(0, 0, 0, 0, (Request(0, "R", 96, 128, 2, 0b101),)),
+        Batch(0, 1, 0, 0, (Request(0, "R", 64, 64, 1, 0b1),)),
+    ], resident=[(0, 1)])
+
+    (cold, warm), _, _, stats = simulate_batches(
+        cfg, converted, tmp_path, binary=hbfsim_bin, submit=submit,
+        overrides={"hbf-thermal-enable": True, "hbf-thermal-start-state": "throttle-ceiling",
+                   "hbf-thermal-throttle-power-w": 1.0},
+    )
+    assert [row["media_page_reads"] for row in (cold, warm)] == [1, 0]
+    assert [row["physical_read_bytes"] for row in (cold, warm)] == [4096, 0]
+    assert [row["useful_read_bytes"] for row in (cold, warm)] == [96, 64]
+    assert [row["host_read_payload_bytes"] for row in (cold, warm)] == [128, 64]
+    assert [row["thermal_throttled_media_ops"] for row in (cold, warm)] == [1, 0]
+    assert [row["thermal_pacing_busy_ns"] for row in (cold, warm)] == pytest.approx([262.144, 0])
+    assert [row["thermal_media_energy_j"] for row in (cold, warm)] == pytest.approx([262.144e-9, 0])
+    assert warm["read_buffer_hits"] == 1 and warm["thermal_throttle_wait_work_ns"] == 0
+    assert stats["thermal_pacing_busy_ns"] == pytest.approx(262.144)
+    assert stats["serving_elapsed_ns"] == pytest.approx(cold["hbfsim_ns"] + warm["hbfsim_ns"])
+    assert stats["thermal_peak_temperature_c"] >= stats["thermal_final_temperature_c"] > 0
+    assert stats["thermal_throttled_stacks"] == 1
+    assert json.loads((tmp_path / "statistics.json").read_text())["thermal_peak_temperature_c"] == (
+        stats["thermal_peak_temperature_c"]
+    )
+    assert json.loads((tmp_path / "meta.json").read_text())["hbfsim_source_sha256"]
+
+
+def test_mixed_replay_initializes_resident_blocks(hbfsim_bin, small_ocp_cfg, tmp_path):
+    cfg = small_ocp_cfg
+    writable = cfg.units * cfg.pages_per_block
+    converted = batches_to_converted(cfg, [
+        Batch(0, 0, 0, 0, (Request(0),)),
+        Batch(0, 1, 0, 0, (Request(writable, "W"),)),
+        Batch(0, 2, 0, 0, (Request(writable),)),
+    ], resident=[(0, 1)])
+
+    rows, _, _, stats = simulate_batches(cfg, converted, tmp_path, binary=hbfsim_bin)
+
+    assert stats["static_blocks_per_plane"] == 1
+    assert [row["media_page_reads"] for row in rows] == [1, 0, 1]
+    assert [row["page_programs"] for row in rows] == [0, 1, 0]
+
+
+def test_mixed_replay_rejects_unrepresentable_resident_image_before_launch(small_ocp_cfg, tmp_path):
+    cfg = small_ocp_cfg
+    converted = batches_to_converted(cfg, [
+        Batch(0, 0, 0, 0, (Request(0, "W"),)),
+    ], resident=[(0, 1)])
+    directory = tmp_path / "no-launch"
+
+    with pytest.raises(ValueError, match="writes into the static block prefix"):
+        simulate_batches(cfg, converted, directory, binary=Path("unused"))
+    with pytest.raises(ValueError, match="cover the resident image"):
+        simulate_batches(cfg, converted, directory, binary=Path("unused"), static_blocks=0)
+    assert not directory.exists()
 
 
 def test_initial_image_read_and_unwritten_page_error(hbfsim_bin, small_ocp_cfg, tmp_path):

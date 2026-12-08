@@ -4,6 +4,7 @@ from dataclasses import fields, replace
 import numpy as np
 import pytest
 
+from hbf.backends.hbfsim import convert_trace
 from hbf.device.address import join_stack
 from hbf.device.config import load
 from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk, trace_for_stack, validate
@@ -155,7 +156,10 @@ def test_replay_keeps_redundant_releases_from_deleting_other_live_data():
     cfg = _config()
     meta = make_meta(cfg, resident=[(0, 4)])
     second = _chunk(cfg, 1, "DDR", [1, 4, 2])
-    second = replace(second, subbatch=np.array([1, 2, 3]), request=np.array([10, 20, 30]), hbm_bytes=2048)
+    second = replace(second, subbatch=np.array([1, 2, 3]), request=np.array([10, 20, 30]), hbm_bytes=2048,
+                     useful_bytes=np.array([4096, 4096, 128]),
+                     burst_bytes=np.array([4096, 4096, 128]), burst_runs=np.array([1, 1, 2]),
+                     burst_mask=np.array([0, 0, 0b101], dtype=np.uint64))
     source = AddressTrace(meta, [_chunk(cfg, 0, "DR", [1, 3]), second])
 
     out, _ = insert_refreshes(cfg, source, rd_threshold=1)
@@ -167,6 +171,25 @@ def test_replay_keeps_redundant_releases_from_deleting_other_live_data():
     assert row.subbatch[:2].tolist() == [2, 3]
     assert row.request[:2].tolist() == [20, 30]
     assert row.hbm_bytes == 2048
+    assert row.burst_mask.tolist() == [0, 0b101] + [0] * (len(row) - 2)
+    converted = convert_trace(cfg, out)
+    fragments = next(batch for batch in converted.batches if batch.step == 1 and batch.subbatch == 3)
+    assert fragments.bytes.tolist() == [64, 64]
+
+
+@pytest.mark.parametrize(("fields", "error"), [
+    ({"request": np.array([], dtype=np.int64)}, "request must contain one value per record"),
+    ({"burst_mask": np.array([], dtype=np.uint64)}, "one unsigned 64-bit value per record"),
+    ({"burst_mask": np.array([5], dtype=np.int64)}, "one unsigned 64-bit value per record"),
+    ({"burst_mask": np.array([5], dtype=np.uint64)}, "burst byte and run counts"),
+    ({"burst_mask": np.array([5], dtype=np.uint64), "op": np.array(["D"])}, "non-read record"),
+])
+def test_refresh_rejects_inconsistent_record_arrays(fields, error):
+    cfg = _config()
+    trace = AddressTrace(make_meta(cfg, resident=[(0, 1)]), [replace(_chunk(cfg, 0, "R", [0]), **fields)])
+
+    with pytest.raises(ValueError, match=error):
+        insert_refreshes(cfg, trace, rd_threshold=1)
 
 
 def test_refresh_tracks_resident_frontier_even_from_nonzero_pages():

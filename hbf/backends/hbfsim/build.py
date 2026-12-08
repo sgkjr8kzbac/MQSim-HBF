@@ -62,6 +62,9 @@ def _build_variant(cache_root, work_dir, build_dir, patches, lock_fd):
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
         if not have_pin:
             run(["git", "-C", str(mirror), "fetch", "origin", PIN])
+        source_tree = subprocess.check_output(
+            ["git", "-C", str(mirror), "rev-parse", "--verify", PIN + "^{tree}"], text=True
+        ).strip()
 
         if work_dir.exists():
             shutil.rmtree(work_dir)
@@ -81,7 +84,9 @@ def _build_variant(cache_root, work_dir, build_dir, patches, lock_fd):
         generator = ["-G", "Ninja"] if shutil.which("ninja") else []
         run(
             ["cmake", "-S", str(work_dir), "-B", str(build_dir), *generator,
-             "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=OFF"],
+             "-DCMAKE_BUILD_TYPE=Release", "-DBUILD_TESTING=OFF",
+             f"-DHBFSIM_PINNED_SOURCE_COMMIT={PIN}", f"-DHBFSIM_PINNED_SOURCE_TREE={source_tree}",
+             f"-DHBFSIM_PINNED_SOURCE_DIRTY={int(bool(patches))}"],
         )
         run(
             ["cmake", "--build", str(build_dir), "--target", "hbfsim", "hbfsim_reference",

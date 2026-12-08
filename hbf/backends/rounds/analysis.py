@@ -2,7 +2,8 @@
 
 A decode step reads its layers one after another, so every (step, layer) group of reads is
 treated as an independent burst. In one *read round* each plane senses one page. The number of
-rounds a group needs depends on how its pages land on the planes and on the plane organization:
+rounds a group needs depends on how its pages land on the planes and on the plane organization.
+The timing estimates assume cold read buffers at the start of each burst.
 
 * ``group = 1`` - independent planes. Every plane senses any block and page in a round, as the
   OCP HBF spec (per-bank sense ordering) and SPLASH assume. A plane holding ``L`` wanted pages
@@ -17,7 +18,7 @@ a page inside its plane has two models:
 
 * ``static`` (default) - the OCP HBF spec: the address alone decides bank, die, block and page
   (section 4.6, Figure 4; consecutive writes without skipping, section 5.4.1; no page-level FTL,
-  section 11.4), so the offset is ``lpa // units``. The data is assumed to be resident.
+  section 11.4), so the offset is ``local_lpa // units``. The data is assumed to be resident.
 * ``mqsim`` - MQSim's allocation (``placement``): each plane fills its pages in trace order, at
   every write and at the first read of an LPA that was never written. With ``--prefill`` (whole
   span in address order) it equals ``static``; without it, sparse reads get compact first-touch
@@ -49,11 +50,11 @@ def locate(cfg, lpa, offsets=None):
     """(die, plane in die, offset in plane) of an LPA.
 
     ``offsets`` maps LPAs to their offset in the plane (see ``placement``). Without it the offset
-    is ``lpa // units``, the rank of the LPA among its plane's LPAs when a layout that starts at
+    is ``local_lpa // units``, the rank of the LPA among its plane's LPAs when a layout that starts at
     LPA 0 is written in LPA order.
     """
     channel, chip, die, plane = cfg.physical(lpa)
-    offset = lpa // cfg.units if offsets is None else offsets[lpa]
+    offset = cfg.stack_and_local(lpa)[1] // cfg.units if offsets is None else offsets[lpa]
     if cfg.dies == cfg.planes == 1:
         return channel, chip, offset
     return (channel * cfg.chips + chip) * cfg.dies + die, plane, offset
@@ -311,7 +312,7 @@ def _protocol_part(cfg, pages, placed, group, protocol, part):
     from ...frontend.pages import Request
     useful, burst, runs = pages.useful[part], pages.burst[part], pages.runs[part]
     if not len(useful):
-        return 0, 0, 0, 0
+        return 0, 0, 0, 0, 0
     if protocol.read_unit == "page":
         commands = np.full(len(useful), 1 if protocol.read_burst else cfg.page_bytes // BURST_BYTES, dtype=np.int64)
         data = np.full(len(useful), cfg.page_bytes, dtype=np.int64)
@@ -322,12 +323,12 @@ def _protocol_part(cfg, pages, placed, group, protocol, part):
     host = placed.host[part]
     if cfg.stacks > 1 and placed.stack is not None:
         host = placed.stack[part] * cfg.host_channels + host
-    link = 0
-    if protocol.ucie_grade is not None and len(host):
-        per_round = UCIE_GRADES[protocol.ucie_grade] * cfg.read_ns
-        link = -(-int(np.bincount(host, data).max()) // per_round)
-    if protocol.shared_link_gb_s is not None and len(data):
-        link = max(link, ceil(int(data.sum()) / (protocol.shared_link_gb_s * cfg.read_ns)))
+    link_ns = 0
+    if protocol.ucie_grade is not None:
+        link_ns = int(np.bincount(host, data).max()) / UCIE_GRADES[protocol.ucie_grade]
+    if protocol.shared_link_gb_s is not None:
+        link_ns = max(link_ns, int(data.sum()) / protocol.shared_link_gb_s)
+    link = ceil(link_ns / cfg.read_ns)
     total = int(commands.sum())
     order = np.argsort(host, kind="stable")
     _, starts = np.unique(host[order], return_index=True)
@@ -337,7 +338,7 @@ def _protocol_part(cfg, pages, placed, group, protocol, part):
         reads = [Request(int(lpa), "R", int(u), int(b), int(r))
                  for lpa, u, b, r in zip(pages.lpa[part], useful, burst, runs)]
         rounds, credit, _, _ = protocol_rounds(cfg, reads, group, None, protocol)
-        return rounds, credit, total, link
+        return rounds, credit, total, link, link_ns
     dies, per_die = plane_geometry(cfg)
     die = placed.die[part]
     if cfg.stacks > 1 and placed.stack is not None:
@@ -350,7 +351,7 @@ def _protocol_part(cfg, pages, placed, group, protocol, part):
         per_round = size if protocol.mocs is None else min(size, -(-protocol.mocs // cost))
         needed = -(-size // per_round)
         rounds, credit = max(rounds, longest, needed), max(credit, needed)
-    return rounds, credit, total, link
+    return rounds, credit, total, link, link_ns
 
 
 def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
@@ -440,51 +441,42 @@ def analyze_pages(cfg, pages, groups=(1,), protocol=None, timing=True):
 def _timing_columns(cfg, layer, placed, group, protocol, parts, protocol_parts, row, channel_max):
     """Read-time columns of one layer row (see ``hbf.backends.rounds.timing``)."""
     from .timing import command_ns, estimate_ns
-    np = _numpy()
     rounds = row["rounds"]
-    effective, bottleneck, link_ns = rounds, "bank", 0
+    sensed, bottleneck, link_ns = rounds, "bank", 0
     if protocol is not None:
-        sensed, _, _, link = _protocol_part(cfg, layer, placed, group, protocol, slice(None))
-        effective = max(sensed, link)
-        if effective > rounds:
-            bottleneck = "link" if link >= sensed else "credit"
-        if (protocol.ucie_grade is not None or protocol.shared_link_gb_s is not None) and len(layer):
-            data = (np.full(len(layer), cfg.page_bytes, dtype=np.int64) if protocol.read_unit == "page"
-                    else layer.burst)
-            if protocol.ucie_grade is not None:
-                host_idx = (placed.stack * cfg.host_channels + placed.host
-                            if cfg.stacks > 1 and placed.stack is not None else placed.host)
-                link_ns = -(-int(np.bincount(host_idx, data).max()) // UCIE_GRADES[protocol.ucie_grade])
-            if protocol.shared_link_gb_s is not None:
-                shared_ns = ceil(int(data.sum()) / protocol.shared_link_gb_s)
-                link_ns = max(link_ns, shared_ns)
+        sensed, _, _, _, link_ns = _protocol_part(cfg, layer, placed, group, protocol, slice(None))
+    bank_ns = rounds * cfg.read_ns
+    sense_ns = sensed * cfg.read_ns
+    protocol_ns = max(sense_ns, link_ns)
+    if protocol_ns > bank_ns:
+        bottleneck = "link" if link_ns >= sense_ns else "credit"
     channel_ns = channel_max * cfg.transfer_ns
-    if channel_ns > effective * cfg.read_ns:
+    if channel_ns > protocol_ns:
         bottleneck = "channel"
     if not len(layer):
         bottleneck = "none"
-    bound = max(effective * cfg.read_ns, channel_ns, link_ns)
+    bound = max(sense_ns, channel_ns, link_ns)
     single = int(command_ns(cfg, 1)) + cfg.read_ns + cfg.rb_ns
     floor = (cfg.coalesce_ns or 0) + cfg.host_ns + cfg.transfer_ns
 
-    def limited(estimate, protocol_rounds):
-        # Credit or link limits stretch the rounds; not MQSim-validated (MQSim has no MOCS).
-        return estimate if protocol is None or estimate is None else max(estimate, floor + protocol_rounds * single)
+    def limited(estimate, sense_rounds, transfer_ns):
+        return (estimate if protocol is None or estimate is None else
+                max(estimate, floor + max(sense_rounds * single, transfer_ns)))
 
-    estimate = limited(estimate_ns(cfg, placed, group), effective) if len(layer) else 0
+    estimate = limited(estimate_ns(cfg, placed, group), sensed, link_ns) if len(layer) else 0
     if estimate is None:
         batches = None
     elif protocol is None:
         batches = sum(estimate_ns(cfg, placed, group, part) for part in parts)
     else:
         batches = 0
-        for part, (sensed, _, _, link) in zip(parts, protocol_parts):
-            batches += limited(estimate_ns(cfg, placed, group, part), max(sensed, link))
+        for part, (part_sensed, _, _, _, part_link_ns) in zip(parts, protocol_parts):
+            batches += limited(estimate_ns(cfg, placed, group, part), part_sensed, part_link_ns)
     return {
         "est_ns": estimate, "est_batches_ns": batches, "bound_ns": bound,
         "t_balanced_ns": row["min_rounds"] * cfg.read_ns, "t_imbalance_ns": (rounds - row["min_rounds"]) * cfg.read_ns,
-        "t_protocol_ns": (effective - rounds) * cfg.read_ns,
-        "t_channel_ns": max(0, channel_ns - effective * cfg.read_ns),
+        "t_protocol_ns": protocol_ns - bank_ns,
+        "t_channel_ns": max(0, channel_ns - protocol_ns),
         "t_overhead_ns": None if estimate is None else estimate - bound, "bottleneck": bottleneck,
         "attended_tokens": layer.attended_tokens, "attended_elements": layer.attended_elements,
         "hbf_elements": layer.hbf_elements,

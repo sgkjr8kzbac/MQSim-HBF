@@ -7,6 +7,37 @@ from collections import defaultdict
 from pathlib import Path
 
 
+HBF_ACCOUNTING_FIELDS = {
+    "physical_read_bytes": int,
+    "physical_write_bytes": int,
+    "thermal_throttled_media_ops": int,
+    "thermal_throttle_engagements": int,
+    "thermal_throttle_wait_work_ns": float,
+    "thermal_pacing_busy_ns": float,
+    "thermal_throttled_span_ns": float,
+    "thermal_media_energy_j": float,
+    "thermal_severe_engagements": int,
+    "thermal_severe_halted_media_ops": int,
+    "thermal_severe_wait_work_ns": float,
+    "thermal_severe_span_ns": float,
+}
+_THERMAL_STATE_FIELDS = (
+    "thermal_enabled", "thermal_boundary_temperature_c", "thermal_effective_boundary_c",
+    "thermal_boot_temperature_c", "thermal_peak_temperature_c", "thermal_final_temperature_c",
+    "thermal_throttled_stacks", "thermal_severe_stacks", "thermal_cattrip_stacks",
+)
+
+
+def extract_hbf_stop(receipt: dict) -> dict:
+    """Extract session-wide accounting and final thermal state from QUIT."""
+    hbf = receipt.get("device_workload_totals", {}).get("hbf", {})
+    state = hbf.get("state", {})
+    return {
+        **{key: convert(hbf[key]) for key, convert in HBF_ACCOUNTING_FIELDS.items() if key in hbf},
+        **{key: state[key] for key in _THERMAL_STATE_FIELDS if key in state},
+    }
+
+
 def parse_block_counts(path: Path) -> dict[tuple[int, int, int, int, int], tuple[int, int, int]]:
     """Read HBFSim ``block_counts.csv`` into ``{(stack, channel, die, plane, block): (reads, programs, erases)}``."""
     counts: dict[tuple[int, int, int, int, int], tuple[int, int, int]] = {}
@@ -78,8 +109,7 @@ def extract_hbf_delta(batch_receipt: dict) -> dict:
         "block_erases": int(hbf.get("block_erases", 0)),
         "read_buffer_hits": int(hbf.get("read_buffer_hits", 0)),
         "read_buffer_misses": int(hbf.get("read_buffer_misses", 0)),
-        "physical_read_bytes": int(hbf.get("physical_read_bytes", 0)),
-        "physical_write_bytes": int(hbf.get("physical_write_bytes", 0)),
+        **{key: convert(hbf.get(key, 0)) for key, convert in HBF_ACCOUNTING_FIELDS.items()},
         "hb_io_transfer_work_ns": float(hbf.get("stage_work", {}).get("hb_io_transfer_work_ns", 0)),
         "hbf_delta": hbf,
     }

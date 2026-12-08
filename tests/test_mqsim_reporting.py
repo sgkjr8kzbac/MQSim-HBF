@@ -68,3 +68,15 @@ def test_replay_reports_accept_a_non_indexable_batch_collection():
     batches = {0: Batch(0, 0, 0, 100, (Request(0),)),
                1: Batch(0, 0, 1, 200, (Request(1),))}
     assert replay_rows(cfg, batches.values(), [150, 250]) == replay_rows(cfg, list(batches.values()), [150, 250])
+
+
+def test_replay_reports_merge_overlapping_batch_intervals():
+    cfg = load("2x2")
+    batches = [Batch(0, layer, i, start, (Request(i),))
+               for i, (layer, start) in enumerate([(0, 0), (0, 20), (1, 70), (1, 200)])]
+    _, layers, (step,) = replay_rows(cfg, batches, [100, 120, 140, 210])
+
+    assert [(row["mqsim_ns"], row["mqsim_work_ns"], row["mqsim_wall_ns"]) for row in layers] == [
+        (120, 200, 120), (80, 80, 140),
+    ]
+    assert (step["mqsim_ns"], step["mqsim_work_ns"], step["mqsim_wall_ns"]) == (150, 280, 210)

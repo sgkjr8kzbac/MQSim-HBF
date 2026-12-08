@@ -10,7 +10,7 @@ Policy semantics intentionally mirror ``hbf.lifetime.sim`` (segment-level event 
 - Prefill writes (``cls='prefill'``), decode flushes (``cls='flush'``), completions/expiries
   (``op='D', cls='kv'``), read-disturb & retention refreshes (``R`` ``cls='refresh'``,
   ``W`` ``cls='relocate'``, ``D`` ``cls='refresh'``), and greedy segment reclaim all follow
-  OCP HBF v0.7.0 §5.4.1 sequential in-block write order and pass ``addrtrace.validate()``.
+  OCP HBF v0.7.0 §5.4.1 sequential in-block write order.
 """
 import heapq
 import math
@@ -20,9 +20,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..device.address import block_page
-from ..frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk, validate
+from ..frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk
 from ..frontend.kv.policy import LIFETIME_BUCKETS, PREFIX_SCOPES, frontier_bucket
 from ..frontend.trace.requests import Stream
+from .trace import validate
 
 
 @dataclass

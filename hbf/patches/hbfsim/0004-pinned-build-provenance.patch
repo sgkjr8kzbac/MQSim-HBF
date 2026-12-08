@@ -1,0 +1,29 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -33,6 +33,9 @@
+     "-DSOURCE_ROOT=${CMAKE_SOURCE_DIR}"
+     "-DOUTPUT_DIR=${CMAKE_BINARY_DIR}/generated"
+     "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
++    "-DPINNED_SOURCE_COMMIT=${HBFSIM_PINNED_SOURCE_COMMIT}"
++    "-DPINNED_SOURCE_TREE=${HBFSIM_PINNED_SOURCE_TREE}"
++    "-DPINNED_SOURCE_DIRTY=${HBFSIM_PINNED_SOURCE_DIRTY}"
+     -P "${CMAKE_SOURCE_DIR}/cmake/BuildProvenance.cmake"
+   BYPRODUCTS
+     "${CMAKE_BINARY_DIR}/generated/hbfsim_build_provenance.hpp"
+diff --git a/cmake/BuildProvenance.cmake b/cmake/BuildProvenance.cmake
+--- a/cmake/BuildProvenance.cmake
++++ b/cmake/BuildProvenance.cmake
+@@ -1,7 +1,11 @@
+ set(SOURCE_COMMIT "unknown")
+ set(SOURCE_TREE "unknown")
+ set(SOURCE_DIRTY 0)
+-if(GIT_EXECUTABLE)
++if(PINNED_SOURCE_COMMIT)
++  set(SOURCE_COMMIT "${PINNED_SOURCE_COMMIT}")
++  set(SOURCE_TREE "${PINNED_SOURCE_TREE}")
++  set(SOURCE_DIRTY "${PINNED_SOURCE_DIRTY}")
++elseif(GIT_EXECUTABLE)
+   execute_process(
+     COMMAND "${GIT_EXECUTABLE}" -C "${SOURCE_ROOT}" rev-parse --verify HEAD
+     OUTPUT_VARIABLE COMMIT_OUTPUT OUTPUT_STRIP_TRAILING_WHITESPACE
