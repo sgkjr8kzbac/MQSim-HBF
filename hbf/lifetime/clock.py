@@ -20,11 +20,17 @@ class StepTime:
     gpu_ns: float
     hbm_tpot_ns: float
     h_ns: float  # HBF read time of one layer (mean across layers for heterogeneous specs)
-    gaps_ns: tuple  # HBF-idle time before each layer's read (sums to tpot - layers x h)
+    gaps_ns: tuple  # Continuous HBF-idle windows ending at a read or the next step
     read_pages: float  # pages one layer senses (mean across layers for heterogeneous specs)
     rounds: int
     batch: int
     layer_rounds: tuple = ()
+    gap_layers: tuple | None = None
+    gap_layer_count: int | None = None
+
+    @property
+    def interference_gaps(self):
+        return {"gaps_ns": self.gaps_ns, "gap_layers": self.gap_layers, "gap_layer_count": self.gap_layer_count}
 
 
 @dataclass(frozen=True)

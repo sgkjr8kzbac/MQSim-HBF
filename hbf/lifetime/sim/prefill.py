@@ -64,7 +64,7 @@ class PrefillArrivals:
                 if read_stacks is not None and stack not in read_stacks:
                     continue
                 load = {"erases": erases[stack] / steps, "wave_banks": sim.row,
-                        "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns}
+                        **step.interference_gaps, "step_ns": step.tpot_ns}
                 profile, average = interference_step_series(
                     programs[stack], load, options.m5, options.t_prog, options.t_bers, options.suspend_ns,
                     device.effective_dies, device.effective_banks_per_die, options.block_unit,

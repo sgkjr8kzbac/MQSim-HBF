@@ -492,14 +492,68 @@ def _timing_columns(cfg, layer, placed, group, protocol, parts, protocol_parts, 
     }
 
 
+def _read_phase_timing(cfg, pages, groups, protocol):
+    from ...device.address import place
+    from ...frontend.pages import group_subbatches
+    np = _numpy()
+    if not len(pages):
+        return {group: (0, 0) for group in groups}
+    placed = place(cfg, pages.lpa)
+    channels = placed.stack * cfg.channels + placed.channel
+    channel_max = int(np.bincount(channels).max())
+    parts = (group_subbatches(pages.subbatch)[1] if pages.subbatch is not None else
+             [slice(i, i + cfg.batch_pages) for i in range(0, len(pages), cfg.batch_pages)])
+    by_group = {}
+    for group in groups:
+        rounds = _group_rounds(cfg, placed, group)[0]
+        minimum = -(-len(pages) // cfg.total_units)
+        protocol_parts = (None if protocol is None else
+                          [_protocol_part(cfg, pages, placed, group, protocol, part) for part in parts])
+        times = _timing_columns(cfg, pages, placed, group, protocol, parts, protocol_parts,
+                                {"rounds": rounds, "min_rounds": minimum}, channel_max)
+        by_group[group] = times["est_ns"], times["bound_ns"]
+    return by_group
+
+
 def analyze_trace(cfg, chunks, groups=(1,), protocol=None, timing=True):
     """Mechanism analysis directly from address-trace ``LayerChunk``s (step >= 0).
 
     Every ``(step, layer)`` chunk with ``step >= 0`` produces a row, including layers with zero
     HBF pages (carried by ``layers.npz``), so callers do not need post-hoc zero-row padding.
     """
-    pages = (chunk.read_pages() for chunk in chunks if chunk.step >= 0)
-    return analyze_pages(cfg, pages, groups, protocol, timing)
+    groups = tuple(groups)
+    weight_bytes, phase_times = {}, {}
+
+    def pages():
+        for chunk in chunks:
+            if chunk.step < 0:
+                continue
+            weights = (chunk.cls == "weight") & (chunk.op == "R")
+            if weights.any():
+                key = (chunk.step, chunk.layer)
+                weight_bytes[key] = int(chunk.burst_bytes[weights].sum())
+                if timing:
+                    phase_times[key] = (
+                        _read_phase_timing(cfg, chunk.read_pages(weights), groups, protocol),
+                        _read_phase_timing(cfg, chunk.read_pages(~weights), groups, protocol),
+                    )
+            yield chunk.read_pages()
+
+    layers, steps = analyze_pages(cfg, pages(), groups, protocol, timing)
+    if weight_bytes:
+        for row in layers:
+            key = (row["step"], row["layer"])
+            row["weight_burst_bytes"] = weight_bytes.get(key, 0)
+            if timing:
+                if key in phase_times:
+                    weight, kv = phase_times[key]
+                    w_est, w_bound = weight[row["group"]]
+                    kv_est, kv_bound = kv[row["group"]]
+                else:
+                    w_est = w_bound = 0
+                    kv_est, kv_bound = row["est_ns"], row["bound_ns"]
+                row.update(weight_est_ns=w_est, weight_bound_ns=w_bound, kv_est_ns=kv_est, kv_bound_ns=kv_bound)
+    return layers, steps
 
 
 def analyze_accesses(cfg, layout, accesses, groups=(1,), protocol=None, timing=True):

@@ -18,6 +18,7 @@ from hbf.frontend.weights import (
     resolve_weight_split,
     validate_weight_options,
     weight_chunks,
+    weight_pages_and_rounds,
 )
 from hbf.models import load_model
 
@@ -305,6 +306,11 @@ class TestWeightSystemTimingAndCapacity:
         assert s_pf.tpot_ns <= s_staged.tpot_ns
         assert s_stream.rounds > s_hbm.rounds
         assert s_stream.h_ns > s_hbm.h_ns
+        head_bytes = c_hbf_stream.weight_split.lm_head_hbf_bytes
+        _, head_rounds = weight_pages_and_rounds(head_bytes, stacks=4, banks=c_hbf_stream.banks)
+        head_ns = c_hbf_stream.layer_ns + head_rounds * c_hbf_stream.round_ns
+        for step in (s_stream, s_staged, s_pf, s_ideal):
+            assert sum(step.gaps_ns) == pytest.approx(step.tpot_ns - m8.layers * step.h_ns - head_ns)
 
         # Weights-in-HBF, KV-in-HBM (hbm_tokens == contexts): HBF time equals analytical weight read time!
         s_wonly = c_hbf_stream.step([4096], hbm_tokens=[4096], stack_policy="striped")
@@ -335,9 +341,60 @@ class TestWeightSystemTimingAndCapacity:
         }
         r_analytic = evaluate(kv_rows, m, g, SystemOptions(weights="hbf"), sys_meta_kv)
         r_traced = evaluate(comb_rows, m, g, SystemOptions(weights="hbf"), sys_meta_kv | {"weights_in_trace": True})
+        assert [r["weight_burst_bytes"] for r in comb_rows] == [
+            r["burst_bytes"] - kv["burst_bytes"] for r, kv in zip(comb_rows[:-1], kv_rows, strict=True)
+        ] + [comb_rows[-1]["burst_bytes"]]
+        assert [r["kv_bound_ns"] for r in comb_rows] == [r["bound_ns"] for r in kv_rows] + [0]
+        assert all(r["weight_bound_ns"] > 0 for r in comb_rows)
         # Bound times (exact rounds * tR) should match closely between analytical weight model and rounds trace!
         rel = abs(r_analytic.steps[0]["hbf_read_bound_ns"] - r_traced.steps[0]["hbf_read_bound_ns"]) / r_traced.steps[0]["hbf_read_bound_ns"]
         assert rel < 0.05
+
+    @pytest.mark.parametrize("intermediate", [16, 43_680, 65_536])
+    def test_weight_read_readiness_in_single_stack_proxy(self, intermediate):
+        from hbf.ext.system.evaluate import SystemOptions, evaluate
+        from hbf.ext.system.gpu import load_gpu
+        from hbf.frontend.addrtrace import LayerChunk, make_meta
+
+        local = load_cfg("ocp-8ch", blocks_per_plane=16)
+        full = replace(local, stacks=2)
+        model = _small_dense_model(layers=2, hidden=16, q_heads=2, kv_heads=1, head_dim=8,
+                                   intermediate=intermediate, vocab=16)
+        placement = {"weights": "split", "weight_hbf_layers": 2}
+        options = SystemOptions(**placement, kv_consume="staged")
+        meta = {"batch": 2, "stacks": 2, "analysis_batch": 1, "selection": "dynamic",
+                "hbf_banks": local.units, "hbf_read_ns": local.read_ns, "hbf_round_ns": local.read_ns,
+                "weights_in_trace": True}
+        gpu = load_gpu("b200")
+
+        def analyze(cfg):
+            trace = AddressTrace(make_meta(cfg), [LayerChunk(step=0, layer=i) for i in range(model.layers)])
+            weighted, layout = attach_weights(cfg, trace, model, stacks=2, **placement)
+            rows, _ = analyze_trace(cfg, weighted.chunks)
+            return rows, layout
+
+        proxy_rows, layout = analyze(local)
+        full_rows, _ = analyze(full)
+        proxy_result = evaluate(proxy_rows, model, gpu, options, meta)
+        full_result = evaluate(full_rows, model, gpu, options, meta | {"all_stacks": True, "analysis_batch": 2})
+        actual, expected = proxy_result.layers[1], full_result.layers[1]
+        assert actual["hbf_pre_read_bound_ns"] == expected["hbf_pre_read_bound_ns"]
+        if intermediate == 16:
+            assert layout.split.layer_hbf_bytes == (3072, 3072)
+            assert place(full, layout.layer_lpas(1)).stack.tolist() == [1]
+            assert proxy_rows[1]["weight_burst_bytes"] == 0
+            assert actual["hbm_staging_write_weight_bytes"] == 4096
+            assert actual["hbf_pre_read_est_ns"] == actual["hbf_pre_read_bound_ns"] == 4096
+        elif intermediate == 43_680:
+            # 1,025 pages split [512, 513] across 2 stacks of 512 planes: stack 1 crosses into round 2.
+            assert layout.layer_page_counts[1] == 1025
+            assert proxy_rows[1]["weight_burst_bytes"] == 512 * local.page_bytes
+            assert actual["hbf_pre_read_bound_ns"] == 2 * local.read_ns
+            assert actual["hbf_pre_read_est_ns"] >= actual["hbf_pre_read_bound_ns"]
+        else:
+            assert proxy_rows[1]["weight_burst_bytes"] == layout.layer_page_counts[1] // 2 * local.page_bytes
+            assert actual["hbf_pre_read_est_ns"] == proxy_rows[1]["weight_est_ns"]
+            assert actual["hbf_pre_read_bound_ns"] == 2 * local.read_ns
 
     def test_system_cli_weights_flags(self, tmp_path):
         import json
@@ -759,6 +816,103 @@ class TestMainCommandOptionWiring:
 
 
 
+
+
+def test_serial_stream_waits_for_both_analytical_weight_phases():
+    from hbf.ext.system.evaluate import SystemOptions, evaluate
+    from hbf.ext.system.gpu import load_gpu
+
+    model = _small_dense_model(layers=2, hidden=256, q_heads=4, kv_heads=2, head_dim=64, intermediate=512, vocab=1024)
+    gpu = load_gpu("b200")
+    data = [{"step": 0, "layer": layer, "est_ns": 4000, "bound_ns": 3000, "burst_bytes": 4096,
+             "attended_tokens": 0, "attended_elements": 10**10} for layer in range(model.layers)]
+    result = evaluate(data, model, gpu, SystemOptions(weights="split", weight_hbf_layers=1),
+                      {"batch": 1, "selection": "static"})
+    layer = result.layers[0]
+    assert layer["attn_ns"] > layer["hbf_kv_read_est_ns"] == 4000
+    assert layer["hbf_pre_read_est_ns"] > 0 and layer["hbf_post_read_est_ns"] > 0
+    assert layer["wait_est_ns"] == pytest.approx(layer["hbf_pre_read_est_ns"] + layer["hbf_post_read_est_ns"])
+    assert result.layers[1]["wait_est_ns"] == 0
+    assert result.steps[0]["tpot_hbf_est_ns"] == pytest.approx(result.steps[0]["gpu_ns"] + layer["wait_est_ns"])
+
+
+def test_subpage_weight_phases_each_need_a_full_round():
+    from hbf.ext.system.clock import Clock
+    from hbf.ext.system.evaluate import SystemOptions, evaluate
+    from hbf.ext.system.gpu import load_gpu
+    from hbf.lifetime.geometry import geometry_for
+
+    m = _small_dense_model(layers=1, hidden=16, q_heads=2, kv_heads=1, head_dim=8, intermediate=16, vocab=32)
+    gpu = load_gpu("b200")
+    options = SystemOptions(weights="split", weight_hbf_layers=1)
+    split = resolve_weight_split(m, "split", weight_hbf_layers=1)
+    assert split.layer_hbf_pre_bytes == (1024,) and split.layer_hbf_post_bytes == (2048,)
+    data = [{"step": 0, "layer": 0, "est_ns": 0, "bound_ns": 0, "burst_bytes": 0, "attended_tokens": 0}]
+    setup = {"batch": 1, "selection": "static", "hbf_read_ns": 4096, "hbf_layer_ns": 0, "hbf_round_ns": 4096}
+    layer, = evaluate(data, m, gpu, options, setup).layers
+    for phase in ("pre", "post"):
+        assert layer[f"hbf_{phase}_read_bound_ns"] == layer[f"hbf_{phase}_read_est_ns"] == 4096
+    geo, _ = geometry_for(m, "bf16")
+    step = Clock(m, gpu, geo, options, read_ns=4096, layer_ns=0, round_ns=4096).step([16], hbm_tokens=[16])
+    assert (step.rounds, step.read_pages, step.h_ns) == (2, 2, 8192)
+
+
+def test_legacy_weight_page_padding_does_not_create_kv_traffic(tmp_path):
+    import json
+    from dataclasses import asdict
+    from hbf.ext.system.evaluate import SystemOptions, evaluate, main
+    from hbf.ext.system.gpu import load_gpu
+    from hbf.frontend.addrtrace import make_meta, page_chunk, write_trace
+    from hbf.util import write_table
+
+    m = _small_dense_model(layers=1, hidden=16, q_heads=2, kv_heads=1, head_dim=8, intermediate=16, vocab=32)
+    gpu = load_gpu("b200")
+    options = SystemOptions(weights="split", weight_hbf_layers=1, kv_consume="staged")
+    meta = {"batch": 5, "analysis_batch": 3, "stacks": 2, "selection": "static", "weights_in_trace": True}
+    row = {"group": 1, "step": 0, "layer": 0, "est_ns": 5000, "bound_ns": 4096,
+           "burst_bytes": 4096, "attended_tokens": 0}
+    approx = evaluate([row], m, gpu, options, meta)
+    assert approx.context["weight_traffic_approximate"]
+    assert approx.steps[0]["hbm_staging_write_bytes"] == 4096
+    assert approx.layers[0]["hbm_staging_write_kv_bytes"] == 0
+    cfg = load_cfg("ocp", stacks=2)
+    write_trace(tmp_path, make_meta(cfg), [page_chunk(cfg, 0, 0, np.array([0]), "R", "weight")])
+    write_table(tmp_path / "analysis_layers.csv", [row])
+    (tmp_path / "meta.json").write_text(json.dumps({"system": meta | asdict(options) | {
+        "model_spec": asdict(m), "gpu_spec": asdict(gpu),
+    }}))
+    recovered = main([str(tmp_path)])
+    assert not recovered.context["weight_traffic_approximate"]
+    assert recovered.steps[0]["hbm_staging_write_bytes"] == 4096
+
+
+def test_shared_prefix_is_staged_once_and_consumed_per_request():
+    from hbf.ext.system.clock import Clock
+    from hbf.ext.system.evaluate import SystemOptions, evaluate
+    from hbf.ext.system.gpu import load_gpu
+    from hbf.lifetime.clock import ReadPlacement
+    from hbf.lifetime.geometry import geometry_for
+
+    m = _small_dense_model(layers=1)
+    gpu = load_gpu("b200")
+    geo, _ = geometry_for(m, "bf16")
+    options = SystemOptions(kv_consume="staged")
+    clock = Clock(m, gpu, geo, options, stacks=2)
+    ctx = np.array([16, 16])
+    logical = geo.demand(ctx)["burst_bytes"]
+    physical = logical / 2
+    placement = ReadPlacement(np.array([[2, 0]]), np.array([2]), 2,
+                              np.array([[physical, 0]]), np.array([physical]))
+    placed = clock.step(ctx, stack_policy="per_request", req_stacks=[0, 1], read_placement=placement)
+    plain = clock.step(ctx, stack_policy="per_request", req_stacks=[0, 1])
+    assert placed.rounds == plain.rounds
+    assert plain.tpot_ns - placed.tpot_ns == pytest.approx(physical / gpu.bandwidth * 1e9)
+    demand = geo.demand(ctx)
+    row, = evaluate([demand | {"step": 0, "layer": 0, "est_ns": 4096, "bound_ns": 4096,
+                               "kv_link_bytes": logical, "kv_staging_bytes": physical}],
+                    m, gpu, options, {"batch": 2, "stacks": 2, "analysis_batch": 2, "all_stacks": True}).layers
+    assert row["hbm_staging_read_bytes"] == logical
+    assert row["hbm_staging_write_kv_bytes"] == physical
 
 
 def test_shared_link_floor_with_weights_in_trace_scales_kv_by_batch_share():

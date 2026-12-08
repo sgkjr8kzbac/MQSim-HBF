@@ -53,29 +53,34 @@ class LayerChunk:
     hbf_elements: int = 0
     dequant_ops: float = 0.0
     tensor_tokens: dict = field(default_factory=dict)
+    burst_mask: np.ndarray | None = None  # optional uint64 bitmap per 4 KiB page
 
     def __len__(self):
         return len(self.lpa)
 
-    def read_pages(self):
+    def read_pages(self, select=None):
         """Return a ``LayerPages`` view of the read (op == 'R') records in this chunk."""
         subbatch = self.subbatch if len(self.subbatch) else None
-        if len(self.lpa) and (self.op == "R").all():
+        burst_mask = self.burst_mask
+        if select is None and len(self.lpa) and (self.op == "R").all():
             lpa, useful, burst, runs = self.lpa, self.useful_bytes, self.burst_bytes, self.burst_runs
         else:
-            mask = self.op == "R"
+            mask = self.op == "R" if select is None else (self.op == "R") & select
             lpa = self.lpa[mask]
             useful = self.useful_bytes[mask]
             burst = self.burst_bytes[mask]
             runs = self.burst_runs[mask]
             if subbatch is not None:
                 subbatch = subbatch[mask]
+            if burst_mask is not None:
+                burst_mask = burst_mask[mask]
         return LayerPages(
             self.step, self.layer, lpa, np.zeros(len(lpa), dtype=np.int64),
             useful, burst, runs,
             hbm_bytes=self.hbm_bytes, attended_tokens=self.attended_tokens,
             tensor_tokens=self.tensor_tokens, dequant_ops=self.dequant_ops,
             attended_elements=self.attended_elements, hbf_elements=self.hbf_elements, subbatch=subbatch,
+            burst_mask=burst_mask,
         )
 
 
@@ -315,6 +320,7 @@ def trace_for_stack(cfg, trace: AddressTrace, stack_id: int) -> AddressTrace:
                 op=ch.op[mask], lpa=local[mask],
                 useful_bytes=ch.useful_bytes[mask], burst_bytes=ch.burst_bytes[mask],
                 burst_runs=ch.burst_runs[mask], cls=ch.cls[mask],
+                burst_mask=None if ch.burst_mask is None else ch.burst_mask[mask],
                 hbm_bytes=ch.hbm_bytes, attended_tokens=ch.attended_tokens,
                 attended_elements=ch.attended_elements, hbf_elements=ch.hbf_elements,
                 dequant_ops=ch.dequant_ops, tensor_tokens=ch.tensor_tokens,
@@ -454,9 +460,13 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
                 sb = req_ids = lpa = u = b = r = EMPTY_I64
                 op = EMPTY_OP
                 cls = EMPTY_CLS
+            burst_mask = lp.burst_mask if lp is not None else None
+            if burst_mask is not None and w_batches:
+                burst_mask = np.concatenate((np.zeros(len(lpa) - len(lp), dtype=np.uint64), burst_mask))
             return LayerChunk(
                 step=step, layer=layer, subbatch=sb, request=req_ids, op=op, lpa=lpa,
                 useful_bytes=u, burst_bytes=b, burst_runs=r, cls=cls,
+                burst_mask=burst_mask,
                 hbm_bytes=lp.hbm_bytes if lp is not None else 0,
                 attended_tokens=lp.attended_tokens if lp is not None else 0,
                 attended_elements=lp.attended_elements if lp is not None else 0,
@@ -493,6 +503,7 @@ def _iter_read_chunks(cfg, layout, accesses, expected_steps):
                 step, layer, subbatch=np.arange(n, dtype=np.int64) // cfg.batch_pages,
                 request=np.zeros(n, dtype=np.int64), op=np.full(n, "R", dtype="U1"), lpa=current.lpa,
                 useful_bytes=current.useful, burst_bytes=current.burst, burst_runs=current.runs,
+                burst_mask=current.burst_mask,
                 cls=np.full(n, "kv", dtype="U8"), hbm_bytes=current.hbm_bytes,
                 attended_tokens=current.attended_tokens, attended_elements=current.attended_elements,
                 hbf_elements=current.hbf_elements, dequant_ops=current.dequant_ops, tensor_tokens=current.tensor_tokens,
@@ -525,6 +536,10 @@ def write_trace(directory: Path, meta: dict, chunks):
                       if page_chunks else empty_columns.get(name, EMPTY_I64))
             _write_trace_column(archive, name, values)
             del values
+        if any(c.burst_mask is not None for c in page_chunks):
+            masks = [c.burst_mask if c.burst_mask is not None else np.zeros(len(c), dtype=np.uint64)
+                     for c in page_chunks]
+            _write_trace_column(archive, "burst_mask", np.concatenate(masks))
 
     layer_chunks = [c for c in chunks if c.step >= 0]
     np.savez(
@@ -540,14 +555,14 @@ def write_trace(directory: Path, meta: dict, chunks):
     )
 
 
-def _read_trace_columns(path, names):
+def _read_trace_columns(path, names, optional=()):
     """Load each NPZ column once and check that it has one value per row."""
     with np.load(path) as archive:
         steps = archive["step"]
         if steps.ndim != 1:
             raise ValueError(f"{path.name} column 'step' has shape {steps.shape}, expected a one-dimensional column")
         columns = {}
-        for name in names:
+        for name in (*names, *(name for name in optional if name in archive.files)):
             # Older empty archives may omit unused columns. Check any columns that are present.
             if not len(steps) and name not in archive.files:
                 continue
@@ -558,6 +573,19 @@ def _read_trace_columns(path, names):
     return steps, columns
 
 
+def read_weight_burst_bytes(path: Path) -> dict[tuple[int, int], int]:
+    """Physical weight-read bytes by step and layer in a saved address trace."""
+    steps, columns = _read_trace_columns(path, ("layer", "op", "cls", "burst_bytes"))
+    if not len(steps):
+        return {}
+    weight = (steps >= 0) & (columns["op"] == "R") & (columns["cls"] == "weight")
+    keys = np.column_stack((steps[weight], columns["layer"][weight]))
+    unique, inverse = np.unique(keys, axis=0, return_inverse=True)
+    totals = np.zeros(len(unique), dtype=np.int64)
+    np.add.at(totals, inverse, columns["burst_bytes"][weight])
+    return {tuple(key): nbytes for key, nbytes in zip(unique.tolist(), totals.tolist())}
+
+
 def read_trace(directory: Path) -> AddressTrace:
     """Read ``addr.json``, ``addr.npz`` and ``layers.npz`` from ``directory`` into an ``AddressTrace``."""
     directory = Path(directory)
@@ -565,7 +593,8 @@ def read_trace(directory: Path) -> AddressTrace:
 
     # Group page records by (step, layer).
     by_sl = {}
-    p_step, page_columns = _read_trace_columns(directory / "addr.npz", ("layer", *_PAGE_COLUMNS))
+    p_step, page_columns = _read_trace_columns(directory / "addr.npz", ("layer", *_PAGE_COLUMNS),
+                                               optional=("burst_mask",))
     if len(p_step):
         p_layer = page_columns.pop("layer")
         change = np.empty(len(p_step), dtype=bool)

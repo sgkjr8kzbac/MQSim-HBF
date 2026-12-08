@@ -24,6 +24,7 @@ from .convert import (
     ConvertedTrace,
     HbfSimGeometry,
     _TraceConversion,
+    _check_page_geometry,
     hbfsim_geometry,
     write_replay_trace,
 )
@@ -74,6 +75,7 @@ def write_config(
     overrides: dict[str, object] | None = None,
 ) -> HbfSimGeometry:
     """Generate a matching raw-physical config with optional device timing overrides."""
+    _check_page_geometry(cfg, geom)
     geom = hbfsim_geometry(cfg, speed_grade=speed_grade) if geom is None else geom
     settings = {}
     for raw_key, raw_value in (overrides or {}).items():
@@ -104,6 +106,9 @@ def write_config(
         "hbf-oob-bytes": oob,
         "hbf-media-lanes-per-plane": 1,
         "hbf-page-buffer-banks-per-plane": 2,
+        # Disjoint bursts from one source page share its pending decoded fill.
+        # Raw-physical reads do not use the logical read MSHR.
+        "hbf-read-buffer-coalescing": "true",
         "hbf-read-ns": cfg.read_ns,
         "hbf-program-ns": cfg.program_ns,
         "hbf-erase-ns": cfg.erase_ns,
@@ -549,7 +554,8 @@ def reorder_read_first(ops: np.ndarray, addrs: np.ndarray) -> tuple[np.ndarray |
 
 
 SUBMIT_MODES = ("fence", "refill")
-_DELTA_KEYS = ("page_reads", "read_buffer_hits", "read_buffer_misses", "page_programs", "block_erases")
+_DELTA_KEYS = ("page_reads", "read_buffer_hits", "read_buffer_misses", "page_programs", "block_erases",
+               "hb_io_transfer_work_ns")
 
 
 def resolve_submit(geom: HbfSimGeometry, submit: str, inflight_pages: int | None, refill_pages: int | None):
@@ -626,16 +632,19 @@ class _RefillWindow:
 
     def read_phase(self, batches) -> list[tuple[float, dict]]:
         """Issue one read phase; return ``(attributed ns, device deltas)`` for each sub-batch."""
-        remaining = sum(map(len, batches))
+        # A window slot belongs to a source page until all its bursts finish.
+        page_starts = [None if b.page_first is None else np.flatnonzero(b.page_first) for b in batches]
+        remaining = sum(len(b) if starts is None else len(starts) for b, starts in zip(batches, page_starts))
         start = self.finish
         latest = np.full(len(batches), start)
         deltas = [dict.fromkeys(_DELTA_KEYS, 0) for _ in batches]
         pending: list[float] = []
         ready = start
         credit = min(self.inflight, remaining)
-        for owner, batch in enumerate(batches):
+        for owner, (batch, starts) in enumerate(zip(batches, page_starts)):
+            pages = len(batch) if starts is None else len(starts)
             pos = 0
-            while pos < len(batch):
+            while pos < pages:
                 if not credit:
                     for _ in range(min(self.refill, remaining, len(pending))):
                         ready = heapq.heappop(pending)
@@ -644,13 +653,17 @@ class _RefillWindow:
                     credit = min(self.inflight - len(pending), remaining)
                 # Carry free slots across sub-batches, preserving attribution
                 # without copying all addresses and byte counts of the phase.
-                n = min(credit, len(batch) - pos)
+                n = min(credit, pages - pos)
                 end = pos + n
-                finish, delta = self._submit(batch.op[pos:end], batch.addr[pos:end], batch.bytes[pos:end], ready)
+                first_tx = pos if starts is None else starts[pos]
+                end_tx = end if starts is None else starts[end] if end < pages else len(batch)
+                tx = slice(first_tx, end_tx)
+                finish, delta = self._submit(batch.op[tx], batch.addr[tx], batch.bytes[tx], ready)
                 latest[owner] = max(latest[owner], max(finish))
                 for key in _DELTA_KEYS:
                     deltas[owner][key] += delta[key]
-                for t in finish:
+                page_finish = finish if starts is None else np.maximum.reduceat(finish, starts[pos:end] - first_tx)
+                for t in page_finish:
                     heapq.heappush(pending, t)
                 pos = end
                 credit -= n
@@ -673,12 +686,12 @@ class _RefillWindow:
         self.origin = finish_ns
         self.finish = max(self.finish, finish_ns)
 
-    def drain(self, ops, addrs, nbytes) -> tuple[float, dict]:
+    def drain(self, ops, addrs, nbytes, pages) -> tuple[float, dict]:
         """Issue one sub-batch whole after all earlier work; return its elapsed ns and deltas."""
         start = self.finish
         finish, delta = self._submit(ops, addrs, nbytes, start)
         self.finish = max(start, max(finish))
-        self.peak = max(self.peak, len(addrs))
+        self.peak = max(self.peak, pages)
         return self.finish - start, delta
 
 
@@ -692,15 +705,23 @@ def _phase_key(batch) -> tuple:
 
 def _batch_row(batch, hbfsim_ns: float, read_pages: int, write_pages: int, delta: dict) -> dict:
     """One ``batches.csv`` row."""
+    weight_ns = None
+    if not write_pages:
+        if np.all(batch.cls == "weight"):
+            weight_ns = hbfsim_ns
+        elif np.all(batch.cls == "kv"):
+            weight_ns = 0.0
     return {
         "step": batch.step,
         "layer": batch.layer,
         "subbatch": batch.subbatch,
         "arrival_ns": batch.arrival_ns,
         "hbfsim_ns": hbfsim_ns,
+        "hbfsim_weight_ns": weight_ns,
         "read_pages": read_pages,
         "write_pages": write_pages,
         "media_page_reads": delta["page_reads"],
+        "hb_io_transfer_work_ns": delta["hb_io_transfer_work_ns"],
         "read_buffer_hits": delta["read_buffer_hits"],
         "read_buffer_misses": delta["read_buffer_misses"],
         "page_programs": delta["page_programs"],
@@ -802,21 +823,25 @@ def simulate_batches(
 
         def flush_phase():
             for item, (ns, item_delta) in zip(phase, window.read_phase(phase)):
-                batch_rows.append(_batch_row(item, ns, len(item), 0, item_delta))
+                pages = len(item) if item.page_first is None else int(item.page_first.sum())
+                batch_rows.append(_batch_row(item, ns, pages, 0, item_delta))
             phase.clear()
 
         for b_idx, batch in enumerate(converted.batches):
             is_write = batch.op == "W"
             write_pages = int(is_write.sum())
-            read_pages = len(batch) - write_pages
+            pages = len(batch) if batch.page_first is None else int(batch.page_first.sum())
+            read_pages = pages - write_pages
 
             block_idx = batch.addr // block_stride_bytes
             # Count repeated block indices without allocating a histogram up to the
             # highest physical block on every sub-batch.
             if not write_pages:
-                np.add.at(reads_by_block, block_idx, 1)
+                read_blocks = block_idx if batch.page_first is None else block_idx[batch.page_first]
+                np.add.at(reads_by_block, read_blocks, 1)
             else:
-                np.add.at(reads_by_block, block_idx[~is_write], 1)
+                read_mask = ~is_write if batch.page_first is None else ~is_write & batch.page_first
+                np.add.at(reads_by_block, block_idx[read_mask], 1)
                 np.add.at(progs_by_block, block_idx[is_write], 1)
 
             if window is not None:
@@ -865,7 +890,7 @@ def simulate_batches(
 
             send_op, send_addr, send_bytes = batch.op, batch.addr, batch.bytes
             if write_order == "read_first" and write_pages and read_pages:
-                order, fell_back = reorder_read_first(batch.op, batch.addr)
+                order, fell_back = reorder_read_first(batch.op, batch.addr // geom.page_bytes)
                 if fell_back:
                     read_first_fallback_batches += 1
                 elif order is not None:
@@ -885,7 +910,7 @@ def simulate_batches(
                 delta = extract_hbf_delta(receipt)
                 elapsed = delta["elapsed_ns"]
             else:
-                elapsed, delta = window.drain(send_op, send_addr, send_bytes)
+                elapsed, delta = window.drain(send_op, send_addr, send_bytes, pages)
             if touched_zones:
                 written_zones.update(touched_zones)
             batch_rows.append(_batch_row(batch, elapsed, read_pages, write_pages, delta))

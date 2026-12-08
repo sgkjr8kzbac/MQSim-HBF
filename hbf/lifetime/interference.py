@@ -11,7 +11,8 @@ Inputs are per decode step (averages, so counts may be fractional):
 * ``programs`` - pages programmed; ``erases`` - blocks erased;
 * ``wave_banks`` - banks one write wave covers (s): 1,024 for row-striped writes, 64 or 16 under
   channel or die partitions, 1 for a single-bank replay;
-* ``gaps_ns`` - HBF-idle time before each layer's read (g_l), or ``gap_ns`` and ``layers``;
+* ``gaps_ns`` - continuous HBF-idle windows, or ``gap_ns`` and ``layers``;
+  ``gap_layers`` maps each window to the layer of its following read when a layer has multiple reads;
 * ``step_ns`` - the step time (TPOT), needed by the ``random`` and ``correlated`` modes;
 * ``burst_programs`` - pages that land in one step without being spread (an unspread refresh),
   used only for ``max_step_extra_ns``.
@@ -78,7 +79,7 @@ def _gaps(step):
         if type(layers) is not int or layers < 1 or step.get("gap_ns") is None:
             raise ValueError("Give gaps_ns (one per layer) or gap_ns and layers")
         gaps = np.full(layers, float(step["gap_ns"]))
-    if not len(gaps) or (gaps < 0).any() or not np.isfinite(gaps).all():
+    if gaps.ndim != 1 or not len(gaps) or (gaps < 0).any() or not np.isfinite(gaps).all():
         raise ValueError("Gaps must be finite and non-negative, one per layer")
     return gaps
 
@@ -191,6 +192,12 @@ def _eval_unit(mode, gaps, programs, erases, burst, wave, t_prog, t_bers, suspen
     return total, extra, max(worst, total), k, m, overflow
 
 
+def _layer_delays(extra, owners, count):
+    if owners is not None:
+        return np.bincount(owners, weights=extra, minlength=count).tolist()
+    return extra.tolist()
+
+
 def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, banks_per_die=16, block_unit="die",
                  *, write_model="average"):
     """Extra read time per decode step caused by programs and erases (see the module docstring).
@@ -219,6 +226,15 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
     step = dict(step_inputs)
     blocking_units(dies, banks_per_die, block_unit)
     gaps = _gaps(step)
+    owners = step.get("gap_layers")
+    layer_count = step.get("gap_layer_count")
+    if owners is not None:
+        owners = np.asarray(owners)
+        if owners.shape != gaps.shape or owners.dtype.kind not in "iu" or (owners < 0).any():
+            raise ValueError("gap_layers must give one nonnegative layer index per idle window")
+        layer_count = int(owners.max()) + 1 if layer_count is None else layer_count
+        if owners.max() >= layer_count:
+            raise ValueError("gap_layers contains an out-of-range layer index")
     wave = step.get("wave_banks", dies * banks_per_die)
     programs, erases = float(step.get("programs", 0) or 0), float(step.get("erases", 0) or 0)
     burst = float(step.get("burst_programs", 0) or 0)
@@ -257,7 +273,7 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
             die_res = _eval_arrival("die")
             bank_res = _eval_arrival("bank")
             total, extra, max_extra, k, m, overflow = die_res if block_unit == "die" else bank_res
-            return {"extra_step_ns": total, "extra_layer_ns": [float(value) for value in extra],
+            return {"extra_step_ns": total, "extra_layer_ns": _layer_delays(extra, owners, layer_count),
                     "max_step_extra_ns": max_extra,
                     "extra_step_die_ns": die_res[0], "max_step_extra_die_ns": die_res[2],
                     "extra_step_bank_ns": bank_res[0], "max_step_extra_bank_ns": bank_res[2],
@@ -270,7 +286,7 @@ def interference(step_inputs, mode, t_prog, t_bers, suspend_ns=None, dies=64, ba
     bank_res = _eval_unit(mode, gaps, programs, erases, burst, wave, t_prog, t_bers, suspend_ns, step_ns,
                           dies, banks_per_die, "bank")
     total, extra, max_extra, k, m, overflow = die_res if block_unit == "die" else bank_res
-    return {"extra_step_ns": total, "extra_layer_ns": [float(value) for value in extra],
+    return {"extra_step_ns": total, "extra_layer_ns": _layer_delays(extra, owners, layer_count),
             "max_step_extra_ns": max_extra,
             "extra_step_die_ns": die_res[0], "max_step_extra_die_ns": die_res[2],
             "extra_step_bank_ns": bank_res[0], "max_step_extra_bank_ns": bank_res[2],
@@ -443,13 +459,13 @@ def _infer_geometry(run_dir, topology=None, dies=None, banks_per_die=None, wave_
     return d_val, bpd_val, wb_val, pb_val
 
 
-def _fixed_point(tpot, gaps, *, mode, write_gb_s, erases_per_s, programs_per_step, erases_per_step,
+def _fixed_point(tpot, idle, *, mode, write_gb_s, erases_per_s, programs_per_step, erases_per_step,
                  t_prog, t_bers, suspend_ns, wave_banks, page_bytes, dies, banks_per_die, block_unit, iterations):
     current, result, converged = tpot, None, False
     for _ in range(iterations):
         load = {"programs": programs_per_step + write_gb_s * 1e9 / page_bytes * current / 1e9,
                 "erases": erases_per_step + erases_per_s * current / 1e9,
-                "wave_banks": wave_banks, "gaps_ns": gaps, "step_ns": current}
+                "wave_banks": wave_banks, "step_ns": current, **idle}
         result = interference(load, mode, t_prog, t_bers, suspend_ns, dies, banks_per_die, block_unit)
         following = tpot + result["extra_step_ns"]
         if abs(following - current) <= 1e-6 * tpot:
@@ -493,15 +509,24 @@ def retime(run_dir, *, mode="gaps", write_gb_s=0.0, erases_per_s=0.0, programs_p
         rows = sorted(layers_by_step[step], key=lambda row: int(row["layer"]))
         kind = "est" if step_row.get("tpot_hbf_est_ns") not in (None, "") else "bound"
         tpot = float(step_row[f"tpot_hbf_{kind}_ns"])
-        h = [_float(row[f"hbf_{kind}_ns"]) for row in rows]
-        pre, post = [float(row["pre_ns"]) for row in rows], [float(row["post_ns"]) for row in rows]
-        attn = [float(row["attn_staged_ns" if staged else "attn_ns"]) for row in rows]
-        gaps = hbf_gaps(h, pre, attn, post, overlap, staged)
-        gaps[0] += max(0.0, tpot - sum(h) - sum(gaps))  # lm_head and layer overheads
+        windows = step_row.get(f"hbf_idle_windows_{kind}")
+        if windows:
+            phases, gaps = zip(*json.loads(windows))
+            idle = {"gaps_ns": gaps, "gap_layers": [min(p // 3, len(rows) - 1) for p in phases],
+                    "gap_layer_count": len(rows)}
+        else:
+            gaps = [_float(row.get(f"hbf_gap_{kind}_ns")) for row in rows]
+            if None in gaps:  # Legacy system reports have no scheduled gaps.
+                h = [_float(row[f"hbf_{kind}_ns"]) for row in rows]
+                pre, post = [float(row["pre_ns"]) for row in rows], [float(row["post_ns"]) for row in rows]
+                attn = [float(row["attn_staged_ns" if staged else "attn_ns"]) for row in rows]
+                gaps = hbf_gaps(h, pre, attn, post, overlap, staged)
+                gaps[0] += max(0.0, tpot - sum(h) - sum(gaps))
+            idle = {"gaps_ns": gaps}
         by_unit = {}
         for unit in BLOCK_UNITS:
             by_unit[unit] = _fixed_point(
-                tpot, gaps, mode=mode, write_gb_s=write_gb_s, erases_per_s=erases_per_s,
+                tpot, idle, mode=mode, write_gb_s=write_gb_s, erases_per_s=erases_per_s,
                 programs_per_step=programs_per_step, erases_per_step=erases_per_step,
                 t_prog=t_prog, t_bers=t_bers, suspend_ns=suspend_ns, wave_banks=wave_banks,
                 page_bytes=page_bytes, dies=dies, banks_per_die=banks_per_die,

@@ -80,6 +80,7 @@ def extract_hbf_delta(batch_receipt: dict) -> dict:
         "read_buffer_misses": int(hbf.get("read_buffer_misses", 0)),
         "physical_read_bytes": int(hbf.get("physical_read_bytes", 0)),
         "physical_write_bytes": int(hbf.get("physical_write_bytes", 0)),
+        "hb_io_transfer_work_ns": float(hbf.get("stage_work", {}).get("hb_io_transfer_work_ns", 0)),
         "hbf_delta": hbf,
     }
 
@@ -91,6 +92,7 @@ def aggregate_layer_rows(batch_rows: list[dict]) -> list[dict]:
         grouped[(row["step"], row["layer"])].append(row)
     out = []
     for (step, layer), items in grouped.items():
+        weight_times = [r.get("hbfsim_weight_ns") for r in items]
         out.append({
             "step": step,
             "layer": layer,
@@ -98,6 +100,7 @@ def aggregate_layer_rows(batch_rows: list[dict]) -> list[dict]:
             "read_pages": sum(r["read_pages"] for r in items),
             "write_pages": sum(r["write_pages"] for r in items),
             "hbfsim_ns": sum(r["hbfsim_ns"] for r in items),
+            "hbfsim_weight_ns": None if None in weight_times else sum(weight_times),
             "media_page_reads": sum(r["media_page_reads"] for r in items),
             "read_buffer_hits": sum(r["read_buffer_hits"] for r in items),
             "read_buffer_misses": sum(r["read_buffer_misses"] for r in items),

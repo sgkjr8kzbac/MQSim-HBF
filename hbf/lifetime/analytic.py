@@ -187,7 +187,7 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
                   "extra_step_bank_ns": 0.0, "max_step_extra_bank_ns": 0.0}
         if m5 != "off":
             m5_row = interference({"programs": programs * tpot, "erases": programs * amp / ppb * tpot,
-                                   "wave_banks": seg_banks, "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns},
+                                   "wave_banks": seg_banks, **step.interference_gaps, "step_ns": step.tpot_ns},
                                   m5, t_prog, t_bers, suspend_ns,
                                   dies=device.effective_dies, banks_per_die=device.effective_banks_per_die,
                                   block_unit=block_unit)

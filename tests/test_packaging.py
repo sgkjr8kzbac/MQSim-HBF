@@ -19,7 +19,7 @@ from hbf.ext.system import (
     resolve_packaging,
 )
 from hbf.lifetime.geometry import geometry_for
-from hbf.models import load_model, presets
+from hbf.models import ModelSpec, load_model, presets
 from tests.test_aic import _build_synthetic_tables
 
 LLAMA8 = load_model("llama-3.1-8b")
@@ -195,6 +195,32 @@ def test_replace_mode_scaling_and_validation(tmp_path):
         resolve_packaging(B200, SystemOptions(attach="replace"), hbf_stacks=9)
     with pytest.raises(ValueError, match="hbm_stacks >= 1"):
         SystemOptions(attach="replace", hbm_stacks=0)
+
+
+@pytest.mark.parametrize("stacks,overlap", [(7, "serial"), (4, "prefetch:1")])
+def test_replace_staging_conserves_hbm_traffic(stacks, overlap):
+    batch, context = 5, 128 * 1024
+    model = ModelSpec("traffic", 32, 4096, 32, 8, 128, 11008, 32000)
+    analysis_batch = -(-batch // stacks)
+    kv_per_request = 2 * 8 * 128 * 2 * context
+    data = _rows(burst_bytes=kv_per_request * analysis_batch, attended_tokens=context * 8 * analysis_batch,
+                 est_ns=4096, bound_ns=4096)
+    options = SystemOptions(attach="replace", overlap=overlap, kv_consume="staged")
+    result = evaluate(data, model, B200, options, {"stacks": stacks, "batch": batch, "selection": "static"})
+    step = result.steps[0]
+    staged_kv = batch * kv_per_request * len(data)
+    weights = sum(layer["pre_ns"] + layer["post_ns"] for layer in result.layers) + result.context["lm_head_ns"]
+    gpu = result.context["gpu"]
+    assert step["hbm_staging_write_bytes"] == step["hbm_staging_read_bytes"] == staged_kv
+    assert sum(layer["hbm_staging_write_kv_bytes"] for layer in result.layers) == staged_kv
+    assert step["hbm_read_bytes"] == pytest.approx(staged_kv + weights * gpu.bandwidth / 1e9)
+    nominal_floor = (step["hbm_read_bytes"] + staged_kv) / gpu.hbm_bytes_s * 1e9
+    assert step["hbm_bandwidth_floor_ns"] == pytest.approx(nominal_floor / gpu.memory_eff)
+    assert step["tpot_hbf_est_ns"] >= step["hbm_bandwidth_floor_ns"]
+    assert step["tpot_hbf_bound_ns"] >= step["hbm_bandwidth_floor_ns"]
+    if overlap == "serial":
+        assert step["tpot_hbf_est_ns"] == pytest.approx(
+            step["gpu_ns"] + step["hbf_read_est_ns"] + staged_kv / gpu.bandwidth * 1e9)
 
 
 def test_hbm_capacity_check_llama8_and_llama70():

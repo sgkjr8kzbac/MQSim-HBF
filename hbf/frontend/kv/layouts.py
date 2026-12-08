@@ -1,5 +1,7 @@
 """KV cache layouts: map (layer, head, tensor, block) to host LPAs."""
 from bisect import bisect_right
+from itertools import accumulate
+from math import gcd
 
 from ...device.config import Config
 from ..trace.tokens import Access
@@ -150,27 +152,94 @@ class VllmInterleaved(Layout):
         return layer, head, t, block
 
 
+def _plane_stripe_offsets(cfg, blocks):
+    """Place one layer on evenly spaced phases of the global plane cycle."""
+    regions, period = len(blocks), cfg.total_units
+    stacks = cfg.stacks
+    phases = [i * cfg.units // regions * stacks for i in range(regions)]
+    # If equal regions end exactly on another slot, shift both ends by the
+    # same number of pages. This keeps dense coverage unchanged at that seam.
+    phase_cycle = None
+    if cfg.units % regions == 0 and len(set(blocks)) == 1:
+        slots, remainder = divmod(blocks[0], period // regions)
+        if not remainder:
+            phase_cycle = gcd(slots, regions)
+
+    offsets, used = [], set()
+    cursor = slot = 0
+    for i, pages in enumerate(blocks):
+        slot = max(slot, cursor // period * regions)
+        while True:
+            row, phase = divmod(slot, regions)
+            stack = (i if phase_cycle is None else phase % phase_cycle) % stacks
+            start = row * period + phases[phase] + stack
+            if start >= cursor and phase not in used:
+                break
+            slot += 1
+        offsets.append(start)
+        used.add(phase)
+        cursor = start + pages
+    return offsets
+
+
+def _page_stripes(cfg, blocks, layers, base):
+    """Return the first layer offset, layer stride and region offsets."""
+    period = cfg.total_units
+    available = cfg.total_capacity_pages - base
+    if len(blocks) <= cfg.units and max(blocks) * len(blocks) >= period:
+        offsets = _plane_stripe_offsets(cfg, blocks)
+        span = offsets[-1] + blocks[-1]
+        first = -base % period
+        stride = span + (-span % period)
+        if first + (layers - 1) * stride + span <= available:
+            return first, stride, offsets
+        # Translating a whole layer rotates its stack and plane phases together.
+        if layers * span <= available:
+            return 0, span, offsets
+
+    # Short regions can share a plane cycle. Advance by the shortest stride
+    # that visits every stack phase for successive regions of the same size.
+    strides = []
+    for pages in blocks:
+        stride = pages
+        while gcd(stride, cfg.stacks) != 1:
+            stride += 1
+        strides.append(stride)
+    stride = sum(strides)
+    span = (layers - 1) * stride + stride - strides[-1] + blocks[-1]
+    if span > available:
+        strides = blocks
+        stride = sum(strides)
+    return 0, stride, list(accumulate(strides[:-1], initial=0))
+
+
 class StripedContiguous(Layout):
-    """``layer_contiguous`` regions separated by fixed gaps of padding (SPLASH-style striping)."""
+    """Contiguous tensor regions with padded starts distributed across planes."""
     stagger = False
 
     def __init__(self, cfg, shape, base=0, tensors=None):
         Layout.__init__(self, cfg, shape, base, tensors)
-        units, count, heads = cfg.units, len(self.tensors), shape.kv_heads
-        gap = max(units // (count * heads), 1)
-        if self.stagger:
-            gap |= 1
-        self.gap = gap
-        self.starts, self.regions, cursor = {}, [], 0
+        units = cfg.total_units if getattr(cfg, "stack_interleave", None) == "page" else cfg.units
+        count, heads = len(self.tensors), shape.kv_heads
+        blocks = [pages for pages in self.block_counts for _ in range(heads)]
+        if units != cfg.units and not self.stagger:
+            first, stride, offsets = _page_stripes(cfg, blocks, shape.layers, base)
+            self.gap = 0
+        else:
+            # Single-stack, row and request interleaving, and partition views.
+            gap = max(units // len(blocks), 1)
+            self.gap = gap | 1 if self.stagger else gap
+            offsets = list(accumulate((pages + self.gap for pages in blocks[:-1]), initial=0))
+            span = offsets[-1] + blocks[-1]
+            first, stride = -base % units, span + (-span % units)
+        self.starts, self.regions = {}, []
         for layer in range(shape.layers):
-            cursor += -(base + cursor) % units  # each layer starts on phase 0
             for t in range(count):
                 for head in range(heads):
-                    start = cursor + (gap if (t, head) != (0, 0) else 0)
+                    start = first + layer * stride + offsets[t * heads + head]
                     self.starts[layer, t, head] = start
                     self.regions.append((start, layer, t, head))
-                    cursor = start + self.block_counts[t]
-        self.span = cursor
+        self.span = first + (shape.layers - 1) * stride + offsets[-1] + blocks[-1]
         self._start_table = None
         cfg.lba(base + self.span - 1)
 

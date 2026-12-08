@@ -42,8 +42,11 @@ from hbf.backends.hbfsim.convert import batches_to_converted
 from hbf.backends.hbfsim.run import HbfSimError, _phase_key, _write_block_counts_csv
 from hbf.device.address import place
 from hbf.device.config import ROOT, load
-from hbf.frontend.addrtrace import AddressTrace, LayerChunk, make_meta, page_chunk
-from hbf.frontend.pages import Batch, Request
+from hbf.frontend.addrtrace import AddressTrace, LayerChunk, iter_trace, make_meta, page_chunk, read_trace, write_trace
+from hbf.frontend.kv.layouts import LayerContiguous
+from hbf.frontend.kv.tensors import Shape, TensorSpec
+from hbf.frontend.pages import Batch, Request, schedule
+from hbf.frontend.trace.tokens import Access
 
 
 @pytest.fixture(scope="module")
@@ -482,7 +485,7 @@ def test_convert_accepts_list_of_request_classes(small_ocp_cfg):
 @pytest.mark.parametrize(("topology", "planes", "interleave"), [
     ("ocp", 16, "page"), ("ocp", 1, "row"), ("4x2", 4, "request"),
 ])
-def test_converters_preserve_physical_addresses_with_explicit_strides(topology, planes, interleave):
+def test_converters_preserve_physical_addresses_with_explicit_geometry(topology, planes, interleave):
     cfg = load(topology, channels=4, chips=2, dies=1, planes=planes, stacks=2,
                stack_interleave=interleave, pages_per_block=8, blocks_per_plane=16)
     geom = hbfsim_geometry(cfg)
@@ -490,12 +493,11 @@ def test_converters_preserve_physical_addresses_with_explicit_strides(topology, 
     trace = AddressTrace(make_meta(cfg), [page_chunk(cfg, 0, 0, lpas, "R", "kv")])
     batches = [Batch(0, 0, 0, 0, tuple(Request(int(lpa), "R") for lpa in lpas))]
 
-    for geometry in (geom, replace(geom, pages_per_block=12, channels_per_stack=1)):
-        expected = physical_coords_array(cfg, lpas, geom=geometry)[-1]
-        from_trace, = convert_trace(cfg, trace, geom=geometry).batches
-        from_batches, = batches_to_converted(cfg, batches, geom=geometry).batches
-        np.testing.assert_array_equal(from_trace.addr, expected)
-        np.testing.assert_array_equal(from_batches.addr, expected)
+    expected = physical_coords_array(cfg, lpas, geom=geom)[-1]
+    from_trace, = convert_trace(cfg, trace, geom=geom).batches
+    from_batches, = batches_to_converted(cfg, batches, geom=geom).batches
+    np.testing.assert_array_equal(from_trace.addr, expected)
+    np.testing.assert_array_equal(from_batches.addr, expected)
 
 
 def test_hbfsim_backend_does_not_cross_import():
@@ -593,6 +595,27 @@ def test_partial_page_reads_preserve_burst_and_useful_bytes(hbfsim_bin, small_oc
     assert work["burst64"][0] < work["page4096"][0]
 
 
+def test_sparse_page_burst_offsets_survive_lowering_and_simulation(hbfsim_bin, small_ocp_cfg, tmp_path):
+    cfg = small_ocp_cfg
+    layout = LayerContiguous(cfg, Shape(1, 1, 32, 128), tensors=(TensorSpec("K", 16, 32),))
+    accesses = [Access(0, 0, 0, "K", "R", lo, hi) for lo, hi in [(2, 3), (3, 4), (63, 64), (71, 72)]]
+    meta, chunks = iter_trace(cfg, layout, accesses)
+    write_trace(tmp_path, meta, chunks)
+    trace = read_trace(tmp_path)
+    expected = [(0, 128, 128), (0, 4032, 64), (1, 448, 64)]
+
+    for converted in (convert_trace(cfg, trace), batches_to_converted(cfg, schedule(cfg, layout, accesses))):
+        batch, = converted.batches
+        assert [(req.lpa, req.addr % cfg.page_bytes, req.bytes) for req in batch.requests] == expected
+        assert batch.page_first.tolist() == [True, False, True]
+        assert converted.cls_counts == {"kv": 2}
+
+    _, layers, _, stats = simulate_trace(cfg, trace, tmp_path / "run", binary=hbfsim_bin, collect_completions=True)
+    assert layers[0]["read_pages"] == stats["block_counts_reads"] == 2
+    assert layers[0]["media_page_reads"] == 2
+    assert [item["logical_bytes"] for item in stats["completions"]] == [128, 64, 64]
+
+
 def test_raw_physical_with_fine_v1_coalesces_same_page_reads(hbfsim_bin, small_ocp_cfg, tmp_path):
     """R10.4: raw-physical + fine-v1 keeps distinct-page timing identical, activates read-buffer
     coalescing on concurrent same-page reads (8 -> 1 media sense), and leaves logical MSHR inactive."""
@@ -600,7 +623,8 @@ def test_raw_physical_with_fine_v1_coalesces_same_page_reads(hbfsim_bin, small_o
     results = {}
     for fine in (False, True):
         cfg_path = tmp_path / f"fine_{fine}.cfg"
-        write_config(small_ocp_cfg, cfg_path, geom=geom, fine_v1=fine)
+        overrides = None if fine else {"hbf-read-buffer-coalescing": False}
+        write_config(small_ocp_cfg, cfg_path, geom=geom, fine_v1=fine, overrides=overrides)
         with HbfSimSession(cfg_path, tmp_path / f"run-fine-{fine}", binary=hbfsim_bin,
                            enable_hbm=False, enable_hbf=True, static_blocks_per_plane=1) as session:
             txs_dist = [
@@ -624,6 +648,87 @@ def test_raw_physical_with_fine_v1_coalesces_same_page_reads(hbfsim_bin, small_o
     assert hd_on["page_reads"] == 1 and hd_on["read_buffer_coalesced_reads"] == 7
     assert hd_on["read_mshr_allocations"] == 0  # MSHR is logical-address-space only in HBFSim
     assert results[True][1]["elapsed_ns"] < results[False][1]["elapsed_ns"] / 5.0
+
+
+@pytest.mark.parametrize(("submit", "window"), [("fence", {}), ("refill", {}),
+                                                ("refill", {"inflight_pages": 1, "refill_pages": 1})])
+def test_sparse_bursts_share_one_media_read(hbfsim_bin, small_ocp_cfg, tmp_path, submit, window):
+    cfg = small_ocp_cfg
+    layout = LayerContiguous(cfg, Shape(1, 1, 32, 64), tensors=(TensorSpec("K", 16, 32),))
+    for offsets in ((2,), (2, 63)):
+        reads = [Access(0, 0, 0, "K", "R", offset, offset + 1) for offset in offsets]
+        meta, chunks = iter_trace(cfg, layout, reads)
+        trace = AddressTrace(meta, list(chunks))
+        batch, = convert_trace(cfg, trace).batches
+        assert [(r.addr % cfg.page_bytes, r.bytes) for r in batch.requests] == [(64 * x, 64) for x in offsets]
+        batches, layers, _, stats = simulate_trace(
+            cfg, trace, tmp_path / str(len(offsets)), binary=hbfsim_bin, submit=submit, **window,
+        )
+        assert layers[0]["media_page_reads"] == stats["total_media_page_reads"] == 1
+        assert layers[0]["read_pages"] == 1
+        if submit == "refill":
+            assert stats["submissions"] == stats["peak_inflight_pages"] == 1
+        if len(offsets) == 1:
+            single_burst_work = batches[0]["hb_io_transfer_work_ns"]
+            assert single_burst_work > 0
+        else:
+            assert batches[0]["hb_io_transfer_work_ns"] == pytest.approx(2 * single_burst_work)
+
+
+@pytest.mark.parametrize("mode", ["burst", "page", "useful"])
+@pytest.mark.parametrize(("mask", "burst", "runs"), [(1 << 63, 4096, 1), (5, 128, 1), (2**64 - 1, 4096, 2)])
+def test_bitmap_metadata_validated_in_all_read_modes(small_ocp_cfg, mode, mask, burst, runs):
+    cfg = small_ocp_cfg
+    chunk = replace(page_chunk(cfg, 0, 0, np.array([0]), "R", "kv"),
+                    burst_bytes=np.array([burst]), burst_runs=np.array([runs]),
+                    burst_mask=np.array([mask], dtype=np.uint64))
+    with pytest.raises(ValueError, match="burst byte and run counts"):
+        convert_trace(cfg, AddressTrace(make_meta(cfg), [chunk]), read_bytes=mode)
+    batch = Batch(0, 0, 0, 0, (Request(0, burst_bytes=burst, burst_runs=runs, burst_mask=mask),))
+    with pytest.raises(ValueError, match="burst byte and run counts"):
+        batches_to_converted(cfg, [batch], read_bytes=mode)
+
+
+def test_explicit_geometry_and_bitmap_range_validated(small_ocp_cfg):
+    cfg = small_ocp_cfg
+    geom = hbfsim_geometry(cfg)
+    large = replace(cfg, page_bytes=8192)
+    for config, geometry in ((large, geom), (cfg, replace(geom, page_bytes=8192))):
+        with pytest.raises(ValueError, match="4096"):
+            convert_trace(config, AddressTrace(make_meta(config), []), geom=geometry)
+        with pytest.raises(ValueError, match="4096"):
+            batches_to_converted(config, [], geom=geometry)
+    batch = Batch(0, 0, 0, 0, (Request(0, burst_mask=1 << 64),))
+    with pytest.raises(ValueError, match="outside the unsigned 64-bit"):
+        batches_to_converted(cfg, [batch], geom=geom)
+
+
+@pytest.mark.parametrize("field", [
+    "pages_per_block", "channels_per_stack", "dies_per_channel", "planes_per_die", "blocks_per_plane", "stacks",
+])
+def test_explicit_geometry_rejects_mismatched_address_strides(small_ocp_cfg, field):
+    cfg = replace(small_ocp_cfg, pages_per_block=8)
+    geom = hbfsim_geometry(cfg)
+    invalid = replace(geom, **{field: 4 if field == "pages_per_block" else getattr(geom, field) + 1})
+    # With four pages per block, block 0/page 4 and block 1/page 0 alias.
+    lpas = np.array([4, 8]) * cfg.total_units
+    trace = AddressTrace(make_meta(cfg), [page_chunk(cfg, 0, 0, lpas, "R", "kv")])
+    batches = [Batch(0, 0, 0, 0, tuple(Request(int(lpa)) for lpa in lpas))]
+    with pytest.raises(ValueError, match=field):
+        convert_trace(cfg, trace, geom=invalid)
+    with pytest.raises(ValueError, match=field):
+        batches_to_converted(cfg, batches, geom=invalid)
+    with pytest.raises(ValueError, match=field):
+        physical_coords(cfg, int(lpas[0]), geom=invalid)
+    with pytest.raises(ValueError, match=field):
+        physical_coords_array(cfg, lpas, geom=invalid)
+
+
+@pytest.mark.parametrize("mask", [1.5, 1.0, True, np.bool_(False), "1"])
+def test_explicit_batch_rejects_noninteger_burst_masks(small_ocp_cfg, mask):
+    batch = Batch(0, 0, 0, 0, (Request(0, useful_bytes=64, burst_bytes=64, burst_mask=mask),))
+    with pytest.raises(ValueError, match="Burst mask must be an integer"):
+        batches_to_converted(small_ocp_cfg, [batch])
 
 
 def test_columnar_converted_batch_noncontiguous_and_compat(small_ocp_cfg, tmp_path):

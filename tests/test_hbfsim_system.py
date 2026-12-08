@@ -3,8 +3,8 @@ import json
 
 import pytest
 
-from hbf.ext.system.evaluate import (SystemOptions, evaluate, event_replay_fingerprints, load_gpu, main,
-                                     reconcile_event_layer_times)
+from hbf.ext.system.evaluate import (EventLayerTime, SystemOptions, evaluate, event_replay_fingerprints, load_gpu, main,
+                                     read_event_layer_times, reconcile_event_layer_times, write_outputs)
 from hbf.frontend.weights import resolve_weight_split
 from hbf.models import ModelSpec, load_model
 from hbf.util import write_table
@@ -63,8 +63,125 @@ def test_hbfsim_weights_including_lm_head_are_counted_once():
     analytic = evaluate(rows, MODEL, GPU, options, traced)
     event = evaluate(rows, MODEL, GPU, options, traced, event_layer_times=times)
     assert event.steps[0]["hbf_read_est_ns"] == 900000
+    step = event.steps[0]
+    assert step["hbm_staging_write_lm_head_bytes"] == weights.lm_head_hbf_bytes
+    assert step["hbm_staging_write_bytes"] == weights.decode_hbf_bytes + 8192
+    assert step["hbm_read_bytes"] == weights.decode_hbf_bytes + 8192
     assert event.steps[0]["tpot_hbf_est_ns"] - analytic.steps[0]["tpot_hbf_est_ns"] == pytest.approx(600000)
     assert event.steps[0]["tpot_hbf_bound_ns"] == analytic.steps[0]["tpot_hbf_bound_ns"]
+
+
+def test_event_read_phases_reject_zero_time_and_keep_cold_kv_bound(tmp_path):
+    options = SystemOptions(weights="split", weight_hbf_layers=1)
+    weights = resolve_weight_split(MODEL, "split", weight_hbf_layers=1).layer_hbf_bytes[0]
+    mixed = row(0, 0, burst_bytes=weights + 4096) | {
+        "pages": int(weights // 4096) + 1, "weight_burst_bytes": weights,
+        "weight_est_ns": 5000, "weight_bound_ns": 4096, "kv_est_ns": 5000, "kv_bound_ns": 4096,
+    }
+    data = [mixed, row(0, 1, burst_bytes=0, est_ns=0, bound_ns=0)]
+    meta = META | {"weights_in_trace": True}
+    for weight_ns, phase in ((5000, "KV"), (0, "weight")):
+        with pytest.raises(ValueError, match=f"step 0, layer 0 {phase} phase must be positive"):
+            evaluate(data, MODEL, GPU, options, meta, event_layer_times={(0, 0): EventLayerTime(5000, weight_ns)})
+
+    measured = evaluate(data, MODEL, GPU, options, meta, event_layer_times={(0, 0): EventLayerTime(5500, 5000)})
+    first = measured.layers[0]
+    assert first["hbf_kv_read_est_ns"] == first["hbf_kv_read_bound_ns"] == 500
+    assert first["hbf_kv_read_cold_bound_ns"] == 4096
+    assert first["hbf_bound_cap_source"] == "event"
+    assert measured.context["hbf_bound_capped"]
+    analytic = evaluate([mixed | {"kv_est_ns": 500}, data[1]], MODEL, GPU, options, meta)
+    assert analytic.layers[0]["hbf_bound_cap_source"] == "estimate"
+    write_outputs(measured, tmp_path)
+    with (tmp_path / "system_layers.csv").open() as stream:
+        import csv
+        saved = next(csv.DictReader(stream))
+    assert float(saved["hbf_kv_read_cold_bound_ns"]) == 4096
+    assert saved["hbf_bound_cap_source"] == "event"
+
+    # Pure-KV and pure-weight layers (including LM head) must reject contradictory split timings.
+    pure_kv_data = [row(0, 0), row(0, 1, burst_bytes=0, est_ns=0, bound_ns=0)]
+    assert evaluate(pure_kv_data, MODEL, GPU, SystemOptions(), META,
+                    event_layer_times={(0, 0): EventLayerTime(5000, 0)}).layers[0]["hbf_kv_read_est_ns"] == 5000
+    with pytest.raises(ValueError, match="weight phase must be zero"):
+        evaluate(pure_kv_data, MODEL, GPU, SystemOptions(), META,
+                 event_layer_times={(0, 0): EventLayerTime(5000, 2000)})
+
+    pure_w_row = row(0, 0, burst_bytes=weights) | {
+        "pages": int(weights // 4096), "weight_burst_bytes": weights,
+        "weight_est_ns": 5000, "weight_bound_ns": 4096, "kv_est_ns": 0, "kv_bound_ns": 0,
+    }
+    pure_w_data = [pure_w_row, row(0, 1, burst_bytes=0, est_ns=0, bound_ns=0)]
+    assert evaluate(pure_w_data, MODEL, GPU, options, meta,
+                    event_layer_times={(0, 0): EventLayerTime(5000, 5000)}).layers[0]["hbf_pre_read_est_ns"] == 5000
+    with pytest.raises(ValueError, match="KV phase must be zero"):
+        evaluate(pure_w_data, MODEL, GPU, options, meta,
+                 event_layer_times={(0, 0): EventLayerTime(5000, 2000)})
+
+    full_weights = resolve_weight_split(MODEL, "hbf")
+    lm_data = [
+        row(0, layer, burst_bytes=nbytes) | {"weight_burst_bytes": nbytes, "kv_bound_ns": 0}
+        for layer, nbytes in enumerate(full_weights.layer_hbf_bytes)
+    ] + [row(0, MODEL.layers, burst_bytes=full_weights.lm_head_hbf_bytes)]
+    with pytest.raises(ValueError, match="KV phase must be zero"):
+        evaluate(lm_data, MODEL, GPU, SystemOptions(weights="hbf"), meta, event_layer_times={
+            (0, 0): EventLayerTime(5000, 5000),
+            (0, 1): EventLayerTime(5000, 5000),
+            (0, MODEL.layers): EventLayerTime(5000, 2000),
+        })
+
+
+@pytest.mark.parametrize("overlap", ["serial", "prefetch:1"])
+def test_traced_weight_phase_gates_projection_and_legacy_waits_for_combined_read(tmp_path, overlap):
+    options = SystemOptions(weights="split", weight_hbf_layers=1, overlap=overlap)
+    weights = resolve_weight_split(MODEL, "split", weight_hbf_layers=1)
+    w_bytes = weights.layer_hbf_bytes[0]
+    data = [
+        row(0, 0, burst_bytes=4096 + w_bytes, est_ns=170_000, bound_ns=170_000)
+        | {"attended_elements": 10**11, "weight_burst_bytes": w_bytes, "weight_est_ns": 70_000,
+           "weight_bound_ns": 70_000, "kv_est_ns": 100_000, "kv_bound_ns": 100_000},
+        row(0, 1, burst_bytes=0, est_ns=0, bound_ns=0),
+    ]
+    saved = tmp_path / "layers.csv"
+    write_table(saved, [{"step": 0, "layer": 0, "hbfsim_ns": 170_000, "hbfsim_weight_ns": 70_000}])
+    times = read_event_layer_times(saved, data)
+    assert times == {(0, 0): EventLayerTime(170_000, 70_000)}
+    meta = META | {"weights_in_trace": True}
+    measured = evaluate(data, MODEL, GPU, options, meta, event_layer_times=times)
+    legacy = evaluate(data, MODEL, GPU, options, meta, event_layer_times={(0, 0): 170_000})
+    first, merged = measured.layers[0], legacy.layers[0]
+    assert (first["hbf_pre_read_est_ns"], first["hbf_kv_read_est_ns"]) == (70_000, 100_000)
+    assert (merged["hbf_pre_read_est_ns"], merged["hbf_kv_read_est_ns"]) == (170_000, 0)
+    assert (first["hbf_pre_read_bound_ns"], first["hbf_kv_read_bound_ns"]) == (70_000, 100_000)
+    assert (merged["hbf_pre_read_bound_ns"], merged["hbf_kv_read_bound_ns"]) == (170_000, 0)
+    assert measured.steps[0]["tpot_hbf_bound_ns"] == measured.steps[0]["tpot_hbf_est_ns"]
+    assert legacy.context["hbf_timing_merged"]
+    if overlap == "serial":
+        dynamic = meta | {"selection": "dynamic"}
+        with pytest.raises(ValueError, match="must be split"):
+            evaluate(data, MODEL, GPU, options, dynamic, event_layer_times={(0, 0): 170_000})
+        direct = evaluate(data, MODEL, GPU, options, dynamic)
+        assert direct.layers == measured.layers
+        assert evaluate(data, MODEL, GPU, options, dynamic, event_layer_times=times).layers == measured.layers
+        legacy_rows = [{key: value for key, value in item.items()
+                        if key not in ("weight_est_ns", "kv_est_ns", "weight_bound_ns", "kv_bound_ns")}
+                       for item in data]
+        assert evaluate(legacy_rows, MODEL, GPU, options, dynamic, event_layer_times=times).layers[0][
+            "hbf_kv_read_est_ns"] == 100_000
+        with pytest.raises(ValueError, match="must be split"):
+            evaluate(legacy_rows, MODEL, GPU, options, dynamic)
+        ambiguous = [row(0, 0, burst_bytes=4096), data[1]]
+        with pytest.raises(ValueError, match="must be split"):
+            evaluate(ambiguous, MODEL, GPU, options, dynamic)
+    assert measured.steps[0]["hbf_read_est_ns"] == legacy.steps[0]["hbf_read_est_ns"] == 170_000
+    if overlap == "serial":
+        assert first["wait_est_ns"] == 70_000 and merged["wait_est_ns"] == 170_000
+        assert measured.steps[0]["hbm_staging_write_bytes"] == 0
+    else:
+        write_ns = (w_bytes + 4096) / GPU.bandwidth * 1e9
+        assert first["wait_est_ns"] == pytest.approx(170_000 + write_ns - first["pre_ns"])
+        assert merged["wait_est_ns"] == pytest.approx(170_000 + write_ns)
+        assert measured.steps[0]["hbm_staging_write_bytes"] == w_bytes + 4096
 
 
 @pytest.mark.parametrize("selection", ["static", "dynamic"])

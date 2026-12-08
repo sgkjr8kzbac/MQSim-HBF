@@ -599,7 +599,7 @@ class Simulator(_StorageMixin, _OpsMixin):
             if self.opt.m5 != "off":
                 o = self.opt
                 load = {"programs": dp / steps, "erases": de / steps,
-                        "wave_banks": self.row, "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns}
+                        "wave_banks": self.row, **step.interference_gaps, "step_ns": step.tpot_ns}
                 result = interference(load, o.m5, o.t_prog, o.t_bers, o.suspend_ns,
                                       dies=self.dev.effective_dies, banks_per_die=self.dev.effective_banks_per_die,
                                       block_unit=o.block_unit)
@@ -639,7 +639,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                 if not active[st]:
                     continue
                 load = {"programs": float(dp_s[st]) / steps, "erases": float(de_s[st]) / steps,
-                        "wave_banks": self.row, "gaps_ns": step.gaps_ns, "step_ns": step.tpot_ns}
+                        "wave_banks": self.row, **step.interference_gaps, "step_ns": step.tpot_ns}
                 result = interference(load, o.m5, o.t_prog, o.t_bers, o.suspend_ns,
                                       dies=self.dev.effective_dies, banks_per_die=self.dev.effective_banks_per_die,
                                       block_unit=o.block_unit)

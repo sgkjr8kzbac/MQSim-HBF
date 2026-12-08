@@ -136,6 +136,29 @@ def test_retime_fixed_point(tmp_path):
     assert math.isinf(retime(tmp_path / "run", mode="fifo", write_gb_s=50.0)[0]["tpot_m5_ns"])
 
 
+@pytest.mark.parametrize("overlap", ["serial", "prefetch:1"])
+def test_nonpreemptive_program_cannot_join_two_idle_windows(tmp_path, overlap):
+    from hbf.ext.system.evaluate import SystemOptions, _finish_idle_windows, _scheduled_layers
+    from hbf.util import write_table
+
+    options = SystemOptions(overlap=overlap, kv_consume="staged")
+    total, _, _, windows = _scheduled_layers([1, 1, 0], [6, 0, 0], [0, 0, 6], [0, 0, 0], options)
+    windows = _finish_idle_windows(windows, 0, 0)
+    assert windows == [(0, 6), (1, 6)]
+    assert total == 14
+    extra = interference({"gaps_ns": [6, 6], "gap_layers": [0, 0], "programs": ROW}, "gaps", 10, 100)
+    assert extra["extra_step_ns"] == 4
+    assert extra["extra_layer_ns"] == [4]
+
+    (tmp_path / "meta.json").write_text("{}")
+    write_table(tmp_path / "system_layers.csv", [{"step": 0, "layer": 0, "hbf_gap_est_ns": 12}])
+    write_table(tmp_path / "system_steps.csv", [{
+        "step": 0, "tpot_hbf_est_ns": total, "hbf_idle_windows_est": json.dumps(windows),
+    }])
+    timed, = retime(tmp_path, programs_per_step=ROW, t_prog=10, t_bers=100)
+    assert (timed["idle_ns"], timed["extra_step_ns"], timed["tpot_m5_ns"]) == (12, 4, 18)
+
+
 def test_cli_writes_steps(tmp_path):
     write_run(tmp_path / "run")
     rows = main([str(tmp_path / "run"), "--write-gb-s", "0.5", "--erases-per-s", "100", "--mode", "suspend",

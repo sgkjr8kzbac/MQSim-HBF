@@ -31,7 +31,8 @@ SELECTIONS = ("static", "dynamic")
 TIMINGS = ("roofline", "aic")
 ATTACHS = ("cascade", "replace", "hbf_only")
 ROW_KEYS = ("step", "layer", "est_ns", "bound_ns", "burst_bytes", "hbm_bytes", "attended_tokens", "dequant_ops",
-            "attended_elements", "kv_link_bytes")
+            "attended_elements", "kv_link_bytes", "kv_staging_bytes", "weight_burst_bytes",
+            "weight_est_ns", "weight_bound_ns", "kv_est_ns", "kv_bound_ns")
 REQUIRED_ROW_KEYS = ("step", "layer", "bound_ns", "burst_bytes", "attended_tokens")
 
 
@@ -468,12 +469,16 @@ def _steps(layer_rows, layers):
             "est_ns": _number(raw.get("est_ns"), "est_ns", optional=True),
             "bound_ns": _number(raw["bound_ns"], "bound_ns"),
             "burst_bytes": _number(raw["burst_bytes"], "burst_bytes"),
+            "weight_burst_bytes": _number(raw.get("weight_burst_bytes"), "weight_burst_bytes", optional=True),
             "kv_link_bytes": _number(raw.get("kv_link_bytes"), "kv_link_bytes", optional=True),
+            "kv_staging_bytes": _number(raw.get("kv_staging_bytes"), "kv_staging_bytes", optional=True),
             "hbm_bytes": _number(raw.get("hbm_bytes") or 0, "hbm_bytes"),
             "attended_tokens": _number(raw["attended_tokens"], "attended_tokens"),
             "dequant_ops": _number(raw.get("dequant_ops") or 0, "dequant_ops"),
             "attn_dims": _count(raw.get("attn_dims"), "attn_dims", optional=True, positive=True),
             "attended_elements": _number(raw.get("attended_elements"), "attended_elements", optional=True),
+            **{key: _number(raw.get(key), key, optional=True)
+               for key in ("weight_est_ns", "weight_bound_ns", "kv_est_ns", "kv_bound_ns")},
         }
     if not steps:
         raise ValueError("No layer rows to evaluate")
@@ -538,10 +543,13 @@ def _weight_hbf_time_ns(nbytes, *, stacks, banks, read_ns, round_ns, layer_ns, p
         return 0.0, 0.0, 0
     _, rounds = weight_pages_and_rounds(nbytes, stacks=stacks, banks=banks, page_bytes=page_bytes)
     bound = rounds * read_ns
-    est = (layer_ns if include_layer_overhead else 0.0) + round_ns * rounds
+    est = max(bound, (layer_ns if include_layer_overhead else 0.0) + round_ns * rounds)
     if ucie_grade is not None or shared_link_gb_s is not None:
+        pages, tail = divmod(nbytes, page_bytes)
+        pages_per_stack, extra_pages = divmod(int(pages), stacks)
+        max_stack_bytes = pages_per_stack * page_bytes + (page_bytes if extra_pages else tail)
         link_floor = stack_link_floor_ns(
-            nbytes / stacks, nbytes,
+            max_stack_bytes, nbytes,
             ucie_grade=ucie_grade, host_channels=host_channels,
             shared_link_gb_s=shared_link_gb_s,
         )
@@ -577,22 +585,93 @@ def timeline(h, pre, attn, post, overlap="serial", staged=False):
     return (c_end[-1] if c_end else 0), sum(waits), waits
 
 
-def _timeline_with_weights(h_kv, h_w_pre, h_w_post, pre, attn, post, overlap="serial", staged=False):
-    """Layer time T and HBF wait when HBF supplies both KV and resident layer weights."""
-    mode, _ = parse_overlap(overlap)
-    layers = range(len(h_kv))
-    if mode == "serial" and not staged:
-        waits = [
-            max(0.0, h_w_pre[l] - pre[l]) + max(0.0, h_kv[l] - attn[l]) + max(0.0, h_w_post[l] - post[l])
-            for l in layers
-        ]
-        total = sum(
-            max(pre[l], h_w_pre[l]) + max(attn[l], h_kv[l]) + max(post[l], h_w_post[l])
-            for l in layers
-        )
-        return total, sum(waits), waits
-    h_tot = [h_kv[l] + h_w_pre[l] + h_w_post[l] for l in layers]
-    return timeline(h_tot, pre, attn, post, overlap, staged)
+def _prefetch_timeline(read, write, gpu_work, gpu_hbm, depth):
+    """Schedule pre/KV/post in order on a producer and a GPU sharing HBM.
+
+    Each producer phase reads HBF, then performs its staging write. The GPU
+    reserves its average HBM rate over each active phase. Writes use the spare
+    bandwidth during that phase and the full bandwidth while the GPU waits.
+    All HBM work is expressed in nanoseconds of service at full bandwidth.
+    """
+    if any(math.isinf(ns) for ns in gpu_work):
+        return math.inf, math.inf, None, None
+    count = len(read)
+    waits = [0.0] * (count // 3)
+    windows = []
+    last_read = None
+    idle = 0.0
+    producer = consumer = 0
+    read_left, write_left, gpu_left = read[0], write[0], gpu_work[0]
+    total = 0.0
+    while consumer < count:
+        can_read = producer < count and producer // 3 <= consumer // 3 + depth
+        can_compute = consumer < producer
+        gpu_end = gpu_left if can_compute else math.inf
+        spare = 1.0
+        if can_compute and gpu_work[consumer]:
+            spare = max(0.0, 1.0 - gpu_hbm[consumer] / gpu_work[consumer])
+        if not can_read:
+            producer_event = math.inf
+        elif read_left or not write_left:
+            producer_event = read_left
+        else:
+            producer_event = write_left / spare if spare else math.inf
+        elapsed = min(gpu_end, producer_event)
+        total += elapsed
+        if can_read and read_left and elapsed > 0:
+            if producer != last_read:
+                windows.append((producer, idle))
+                last_read, idle = producer, 0.0
+        else:
+            idle += elapsed
+        if can_compute:
+            gpu_left -= elapsed
+        else:
+            waits[consumer // 3] += elapsed
+        if can_read:
+            if read_left:
+                read_left -= elapsed
+            else:
+                write_left = 0.0 if elapsed == producer_event else write_left - elapsed * spare
+            if not read_left and not write_left:
+                producer += 1
+                if producer < count:
+                    read_left, write_left = read[producer], write[producer]
+        if can_compute and not gpu_left:
+            consumer += 1
+            if consumer < count:
+                gpu_left = gpu_work[consumer]
+    return total, sum(waits), waits, windows + [(count, idle)]
+
+
+def _scheduled_layers(read, write, gpu_work, gpu_hbm, options):
+    if options.mode == "prefetch":
+        return _prefetch_timeline(read, write, gpu_work, gpu_hbm, options.depth)
+    waits = [0.0] * (len(read) // 3)
+    windows, idle = [], 0.0
+    for i, (sense, stage, compute) in enumerate(zip(read, write, gpu_work)):
+        if sense:
+            windows.append((i, idle))
+            idle = 0.0
+        covered = min(sense, compute) if i % 3 == 1 and not options.staged else 0.0
+        waits[i // 3] += sense + stage - covered
+        idle += stage + compute - covered
+    wait = sum(waits)
+    return sum(gpu_work) + wait, wait, waits, windows + [(len(read), idle)]
+
+
+def _finish_idle_windows(windows, head_read, tail_ns):
+    """Wrap the trailing idle interval to the next step's first read."""
+    reads = windows[:-1]
+    head_phase, trailing = windows[-1]
+    if head_read:
+        reads.append((head_phase, trailing))
+        trailing = 0.0
+    if not reads:
+        return [(0, trailing + tail_ns)]
+    first, idle = reads[0]
+    reads[0] = (first, idle + trailing + tail_ns)
+    return reads
 
 
 def _hbm_linear_ns(model, eff_gpu, batch, aic_tables, bw_scale, record_fallback):
@@ -692,7 +771,15 @@ def _hbf_split_linear_ns(model, eff_gpu, batch, weight_split, hbm_pre, hbm_post,
     return pre, post, head
 
 
-def _validate_event_layer_times(event_layer_times, steps, weight_split):
+@dataclass(frozen=True)
+class EventLayerTime:
+    """Device time for a layer and its fenced weight-read phase, in nanoseconds."""
+
+    total_ns: float
+    weight_ns: float
+
+
+def _validate_event_layer_times(event_layer_times, steps, weight_split, kv_burst):
     """Validate HBFSim decode durations against every layer which reads HBF."""
     if not isinstance(event_layer_times, Mapping):
         raise ValueError("HBFSim layer times must map (step, layer) to nanoseconds")
@@ -709,16 +796,59 @@ def _validate_event_layer_times(event_layer_times, steps, weight_split):
         step, layer = _count(key[0], "HBFSim step"), _count(key[1], "HBFSim layer")
         if (step, layer) not in requires_reads:
             raise ValueError(f"Unexpected HBFSim timing for step {step}, layer {layer}")
-        ns = _number(value, f"HBFSim timing for step {step}, layer {layer}")
+        name = f"HBFSim timing for step {step}, layer {layer}"
+        ns = _number(value.total_ns if isinstance(value, EventLayerTime) else value, name)
         if ns == 0 and requires_reads[step, layer]:
             raise ValueError(f"HBFSim timing for step {step}, layer {layer} must be positive for HBF reads")
-        validated[step, layer] = ns
+        if isinstance(value, EventLayerTime):
+            weight_ns = _number(value.weight_ns, f"{name} weights")
+            if weight_ns > ns:
+                raise ValueError(f"{name} weights exceed the layer total")
+            if layer < len(steps[step]):
+                row = steps[step][layer]
+                has_weights = weight_split.layer_hbf_bytes[layer] > 0 and row["weight_burst_bytes"] != 0
+                has_kv = kv_burst(row, layer) > 0 or bool(row["kv_bound_ns"])
+            else:
+                has_weights, has_kv = True, False  # HBF-resident LM head
+            if has_weights and weight_ns == 0:
+                raise ValueError(f"{name} weight phase must be positive for HBF weight reads")
+            if not has_weights and weight_ns > 0:
+                raise ValueError(f"{name} weight phase must be zero without HBF weight reads")
+            if has_kv and weight_ns == ns:
+                raise ValueError(f"{name} KV phase must be positive for HBF KV reads")
+            if not has_kv and weight_ns < ns:
+                raise ValueError(f"{name} KV phase must be zero without HBF KV reads")
+            validated[step, layer] = EventLayerTime(ns, weight_ns)
+        else:
+            validated[step, layer] = ns
     for (step, layer), required in requires_reads.items():
         if (step, layer) not in validated:
             if required:
                 raise ValueError(f"Missing HBFSim timing for step {step}, layer {layer}")
             validated[step, layer] = 0
     return validated
+
+
+def _traced_layer_phases(row, total_est, event, has_kv, weight_lower, read_ns, selection):
+    """Weight and KV (estimate, bound) pairs in readiness order."""
+    weight_bound, kv_bound = row["weight_bound_ns"], row["kv_bound_ns"]
+    split_bounds = weight_bound is not None and kv_bound is not None
+    if isinstance(event, EventLayerTime) and event.weight_ns > 0:
+        kv_est = total_est - event.weight_ns
+        if not split_bounds:
+            # Old combined bounds cannot be assigned to either timed phase.
+            weight_bound = weight_lower
+            kv_bound = read_ns if kv_est else 0.0
+        return (event.weight_ns, weight_bound), (kv_est, kv_bound), False
+    if event is None and split_bounds:
+        return (row["weight_est_ns"], weight_bound), (row["kv_est_ns"], kv_bound), False
+    if kv_bound == 0 or (has_kv is False and kv_bound is None):
+        return (total_est, weight_bound if split_bounds else row["bound_ns"]), (0.0, 0.0), False
+    if selection != "static":
+        raise ValueError("Traced weight and KV timings must be split for query-dependent selection "
+                         "(combined timings require selection=static)")
+    combined_bound = weight_bound + kv_bound if split_bounds else row["bound_ns"]
+    return (total_est, combined_bound), (0.0, 0.0), True
 
 
 def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
@@ -728,7 +858,8 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
     full batch (b = B when meta.all_stacks is true). Demand terms scale by B / b; HBF times use
     parallel stack time. ``meta`` also holds selection, kv_format, kv_bytes_per_request and
     hbm_tier_bytes_per_request.
-    If supplied, ``event_layer_times`` maps (step, layer) to HBFSim durations in nanoseconds,
+    If supplied, ``event_layer_times`` maps (step, layer) to HBFSim durations in nanoseconds
+    or ``EventLayerTime`` values with a measured layer weight phase,
     including layer=model.layers for an HBF-resident LM head. The trace must include HBF weight reads.
     These times replace the analytical estimate, while bound_ns stays analytical.
     """
@@ -760,22 +891,52 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
     eff_gpu = pkg.gpu
     batch, scale = meta["batch"], meta["batch"] / meta["analysis_batch"]
     steps_dict = _steps(layer_rows, model.layers)
-    if event_layer_times is not None:
-        event_layer_times = _validate_event_layer_times(event_layer_times, steps_dict, weight_split)
 
     # Capacity check (R13.5 + R14.5).
-    def _layer_kv_burst(row, layer_idx):
-        if weights_in_trace and has_hbf_weights:
-            w_per_row = (weight_split.layer_hbf_bytes[layer_idx]
-                         if meta["all_stacks"] else weight_split.layer_hbf_bytes[layer_idx] / pkg.hbf_stacks)
-            return max(0.0, row["burst_bytes"] - w_per_row)
-        return row["burst_bytes"]
+    page = int(raw_meta.get("hbf_page_bytes") or 4096)
+    weight_traffic_approximate = False
 
-    max_layer_w_hbf = max(weight_split.layer_hbf_bytes, default=0.0) if has_hbf_weights else 0.0
+    def _row_weight_bytes(nbytes, row):
+        nonlocal weight_traffic_approximate
+        if not weights_in_trace or row is None or not nbytes:
+            return 0.0
+        w_bytes = row.get("weight_burst_bytes")
+        if w_bytes is None:
+            weight_traffic_approximate = True
+            stacks = 1 if meta["all_stacks"] else pkg.hbf_stacks
+            w_bytes = -(-math.ceil(nbytes / page) // stacks) * page
+            return min(row["burst_bytes"], w_bytes)
+        if w_bytes > row["burst_bytes"]:
+            raise ValueError("weight_burst_bytes exceeds the combined burst_bytes")
+        return w_bytes
+
+    def _layer_kv_burst(row, layer_idx):
+        return row["burst_bytes"] - _row_weight_bytes(weight_split.layer_hbf_bytes[layer_idx], row)
+
+    if event_layer_times is not None:
+        event_layer_times = _validate_event_layer_times(event_layer_times, steps_dict, weight_split, _layer_kv_burst)
+
+    def _kv_stage_bytes(row, layer_idx):
+        physical = row["kv_staging_bytes"]
+        return (physical if physical is not None else _layer_kv_burst(row, layer_idx)) * scale
+
+    def _weight_transfer(nbytes, row):
+        if not weights_in_trace or row is None or not nbytes:
+            return nbytes
+        if meta["all_stacks"]:
+            return _row_weight_bytes(nbytes, row)
+        return math.ceil(nbytes / page) * page
+
+    weight_transfers = {
+        step: [_weight_transfer(nbytes, row) for nbytes, row in zip(weight_split.layer_hbf_bytes, rows)]
+        for step, rows in steps_dict.items()
+    }
+    head_transfers = {step: _weight_transfer(weight_split.lm_head_hbf_bytes, lm_head_rows.get(step))
+                      for step in steps_dict}
     staging_layers = options.staging_layers
     staging_by_step = {
-        step: staging_layers * (max(_layer_kv_burst(row, lyr) for lyr, row in enumerate(rows)) * scale
-                                + max_layer_w_hbf)
+        step: max(staging_layers * (max(_kv_stage_bytes(row, lyr) for lyr, row in enumerate(rows))
+                                    + max(weight_transfers[step])), head_transfers[step]) if staging_layers else 0.0
         for step, rows in steps_dict.items()
     }
     peak_staging = max(staging_by_step.values())
@@ -833,19 +994,33 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
         pre, post, head = _hbf_split_linear_ns(model, eff_gpu, batch, weight_split, hbm_pre, hbm_post, hbm_head,
                                                use_aic=use_aic, weights_mode=options.weights,
                                                record_fallback=_record_fallback)
+    # Hybrid reads include a second HBM access to each staged tensor. SRAM
+    # staging in hbf_only has no modeled service rate.
+    stage_in_hbm = options.staged and pkg.hbm_stacks > 0
+    pre_hbm = [resident + (staged if stage_in_hbm else 0.0) for resident, staged in
+               zip(weight_split.layer_hbm_pre_bytes, weight_split.layer_hbf_pre_bytes)]
+    post_hbm = [model.layer_post_touched_params(layer, batch) * model.weight_bytes
+                * (1.0 - weight_split.layer_hbf_frac[layer])
+                + (weight_split.layer_hbf_post_bytes[layer] if stage_in_hbm else 0.0)
+                for layer in range(model.layers)]
+    head_hbm = weight_split.lm_head_hbm_bytes + (weight_split.lm_head_hbf_bytes if stage_in_hbm else 0.0)
+    pre = [max(ns, _hbm_read_ns(nbytes, bandwidth)) for ns, nbytes in zip(pre, pre_hbm)]
+    post = [max(ns, _hbm_read_ns(nbytes, bandwidth)) for ns, nbytes in zip(post, post_hbm)]
+    head = max(head, _hbm_read_ns(head_hbm, bandwidth))
     timing_sources = []
     if use_aic:
         hybrid_table, hybrid_analytic = _linear_timing_by_source(pre, post, head, table_hits, weight_split)
         hbm_table, hbm_analytic = _linear_timing_by_source(hbm_pre, hbm_post, hbm_head, table_hits)
 
     # Analytical HBF read time of resident weights that are not in the trace (has_hbf_weights only).
+    read_ns = float(raw_meta.get("hbf_read_ns") or 4096)
     weight_hbf_time_ns = functools.partial(
         _weight_hbf_time_ns,
         stacks=pkg.hbf_stacks, banks=int(raw_meta.get("hbf_banks") or 1024),
-        read_ns=float(raw_meta.get("hbf_read_ns") or 4096),
+        read_ns=read_ns,
         round_ns=float(raw_meta.get("hbf_round_ns") or F1["round_ns"]),
         layer_ns=float(raw_meta.get("hbf_layer_ns") if raw_meta.get("hbf_layer_ns") is not None else F1["layer_ns"]),
-        page_bytes=int(raw_meta.get("hbf_page_bytes") or 4096),
+        page_bytes=page,
         ucie_grade=raw_meta.get("ucie_grade"), host_channels=int(raw_meta.get("host_channels") or 16),
         shared_link_gb_s=pkg.shared_link_gb_s,
     )
@@ -865,11 +1040,24 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
     )
     layer_out, step_out = [], []
     last_weight_hbf_est = 0.0
+    any_merged_timing = False
+    bound_capped = False
+    weight_stack_proxy = not meta["all_stacks"] and pkg.hbf_stacks > 1
+
+    def comparable_bound(est, bound):
+        nonlocal bound_capped
+        if est is not None and bound > est:
+            bound_capped = True
+            return est
+        return bound
+
     for step, rows in steps_dict.items():
-        terms = []  # attention per layer: a_l reads only the HBM tier, a_l_staged also the HBF bytes
+        terms = []
         h_by_kind = {"est": [], "bound": []}
         h_w_pre_by_kind = {"est": [], "bound": []}
         h_w_post_by_kind = {"est": [], "bound": []}
+        gpu_hbm_bytes, write_bytes = [], []
+        merged_weight_timing = False
         for layer, row in enumerate(rows):
             elements = row["attended_elements"]
             if elements is None:
@@ -878,79 +1066,147 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
             dequant = row["dequant_ops"] * scale / vector * NS
             compute = attn_flops / flops * NS + dequant
             kv_burst_l = _layer_kv_burst(row, layer)
+            kv_staged_read = kv_burst_l * scale if stage_in_hbm else 0.0
+            kv_staged_write = _kv_stage_bytes(row, layer) if stage_in_hbm else 0.0
+            kv_resident = row["hbm_bytes"] * scale
+            gpu_hbm_bytes.extend((pre_hbm[layer], kv_resident + kv_staged_read, post_hbm[layer]))
+            w_transfer = weight_transfers[step][layer]
+            w_total = weight_split.layer_hbf_bytes[layer]
+            w_pre = weight_split.layer_hbf_pre_bytes[layer]
+            w_post = weight_split.layer_hbf_post_bytes[layer]
+            # Traced weights form one layer-wide phase. Analytical weights have pre/post phases.
+            pre_write = (w_transfer if weights_in_trace else w_pre) if stage_in_hbm else 0.0
+            post_write = w_post if stage_in_hbm and not weights_in_trace else 0.0
+            write_bytes.extend((pre_write, kv_staged_write, post_write))
             terms.append({
                 "attn_compute_ns": compute, "dequant_ns": dequant,
-                "attn_ns": max(compute, _hbm_read_ns(row["hbm_bytes"] * scale, bandwidth)),
-                "attn_staged_ns": max(compute, _hbm_read_ns((row["hbm_bytes"] + kv_burst_l) * scale, bandwidth)),
+                "attn_ns": max(compute, _hbm_read_ns(kv_resident, bandwidth)),
+                "attn_staged_ns": max(compute, _hbm_read_ns(
+                    kv_resident + (kv_burst_l * scale if pkg.hbm_stacks else 0.0), bandwidth)),
+                "hbm_attn_ns": max(compute, _hbm_read_ns(kv_resident + kv_burst_l * scale, bandwidth)),
                 "attn_flops": attn_flops,
+                "hbm_staging_read_bytes": kv_staged_read + (w_total if stage_in_hbm else 0.0),
             })
             # Shared link: KV of the whole batch, plus the layer's resident weights when the trace holds them.
             # A lifetime clock can supply physical KV traffic per analyzed batch,
             # including reuse and forwarding, separately from logical attention demand.
             kv_link_bytes = row["kv_link_bytes"]
             link_bytes_l = (kv_burst_l if kv_link_bytes is None else kv_link_bytes) * scale
-            if weights_in_trace and has_hbf_weights:
-                link_bytes_l += weight_split.layer_hbf_bytes[layer]
-            est = row["est_ns"] if event_layer_times is None else event_layer_times[step, layer]
-            kv_est, kv_bound = _apply_shared_link_floor(
-                est, row["bound_ns"], link_bytes_l, pkg.shared_link_gb_s,
+            event = None if event_layer_times is None else event_layer_times[step, layer]
+            est = (row["est_ns"] if event_layer_times is None else
+                   event.total_ns if isinstance(event, EventLayerTime) else event)
+            kv_est, kv_bound = est, row["bound_ns"]
+            w_pre_est = w_post_est = w_pre_bound = w_post_bound = 0.0
+            if w_total and weights_in_trace:
+                weight_est, weight_lower, _ = weight_hbf_time_ns(w_total)
+                if event is None and weight_stack_proxy and row["weight_burst_bytes"] == 0:
+                    # All pages of this layer's weights are on other stacks.
+                    # The local trace supplies KV timing, and the weight round
+                    # model supplies the readiness of the remote pages.
+                    w_pre_est, w_pre_bound, merged = weight_est, weight_lower, False
+                else:
+                    has_kv = None if row["weight_burst_bytes"] is None else kv_burst_l > 0
+                    (w_pre_est, w_pre_bound), (kv_est, kv_bound), merged = _traced_layer_phases(
+                        row, est, event, has_kv, weight_lower, read_ns, meta["selection"],
+                    )
+                    if event is None and weight_stack_proxy:
+                        # A single-stack proxy only observes stack 0, which may hold one
+                        # fewer page than the busiest stack across a round boundary.
+                        w_pre_bound = max(w_pre_bound, weight_lower)
+                        if w_pre_est is not None:
+                            w_pre_est = max(w_pre_est, weight_est)
+                w_pre_est, w_pre_bound = _apply_shared_link_floor(
+                    w_pre_est, w_pre_bound, w_transfer + (link_bytes_l if merged else 0.0), pkg.shared_link_gb_s,
+                )
+                merged_weight_timing |= merged
+                if merged:
+                    link_bytes_l = 0.0
+            elif w_total:
+                w_pre_est, w_pre_bound, _ = weight_hbf_time_ns(w_pre, include_layer_overhead=True)
+                w_post_est, w_post_bound, _ = weight_hbf_time_ns(w_post, include_layer_overhead=True)
+            kv_est, kv_bound = _apply_shared_link_floor(kv_est, kv_bound, link_bytes_l, pkg.shared_link_gb_s)
+            comparable_pre = comparable_bound(w_pre_est, w_pre_bound)
+            comparable_kv = comparable_bound(kv_est, kv_bound)
+            capped = (comparable_pre, comparable_kv) != (w_pre_bound, kv_bound)
+            terms[-1].update(
+                hbf_pre_read_cold_bound_ns=w_pre_bound,
+                hbf_kv_read_cold_bound_ns=kv_bound,
+                hbf_bound_cap_source=("event" if event is not None else "estimate") if capped else None,
             )
-
-            w_est = w_bound = pre_share = 0.0
-            if has_hbf_weights and not weights_in_trace and weight_split.layer_hbf_bytes[layer] > 0.0:
-                w_bytes_l = weight_split.layer_hbf_bytes[layer]
-                has_kv = (kv_bound > 0.0) or (kv_est is not None and kv_est > 0.0)
-                w_est, w_bound, _ = weight_hbf_time_ns(w_bytes_l, include_layer_overhead=not has_kv)
-                pre_share = weight_split.layer_hbf_pre_bytes[layer] / w_bytes_l
-            h_w_pre_by_kind["est"].append(w_est * pre_share)
-            h_w_post_by_kind["est"].append(w_est * (1.0 - pre_share))
-            h_w_pre_by_kind["bound"].append(w_bound * pre_share)
-            h_w_post_by_kind["bound"].append(w_bound * (1.0 - pre_share))
+            h_w_pre_by_kind["est"].append(w_pre_est)
+            h_w_post_by_kind["est"].append(w_post_est)
+            h_w_pre_by_kind["bound"].append(comparable_pre)
+            h_w_post_by_kind["bound"].append(w_post_bound)
 
             h_by_kind["est"].append(kv_est)
-            h_by_kind["bound"].append(kv_bound)
+            h_by_kind["bound"].append(comparable_kv)
 
         # LM head HBF weight read time (0 when weights == 'hbm' or LM head is on HBM).
         w_lm_by_kind = {"est": 0.0, "bound": 0.0}
         if has_hbf_weights and weight_split.lm_head_hbf_bytes > 0.0:
             lm_row = lm_head_rows.get(step)
+            lm_analytic_est, lm_analytic_bound, _ = weight_hbf_time_ns(
+                weight_split.lm_head_hbf_bytes, include_layer_overhead=True,
+            )
             if lm_row is None:
-                lm_est, lm_bound, _ = weight_hbf_time_ns(weight_split.lm_head_hbf_bytes, include_layer_overhead=True)
+                lm_est, lm_bound = lm_analytic_est, lm_analytic_bound
             else:
                 lm_est = _number(lm_row.get("est_ns"), "est_ns", optional=True)
                 lm_bound = _number(lm_row["bound_ns"], "bound_ns")
+                if event_layer_times is None and weight_stack_proxy:
+                    lm_bound = max(lm_bound, lm_analytic_bound)
+                    if lm_est is not None:
+                        lm_est = max(lm_est, lm_analytic_est)
             if event_layer_times is not None:
                 lm_est = event_layer_times[step, model.layers]
+                if isinstance(lm_est, EventLayerTime):
+                    lm_est = lm_est.total_ns
             lm_est, lm_bound = _apply_shared_link_floor(
-                lm_est, lm_bound, weight_split.lm_head_hbf_bytes, pkg.shared_link_gb_s,
+                lm_est, lm_bound, head_transfers[step], pkg.shared_link_gb_s,
             )
-            w_lm_by_kind = {"est": lm_est, "bound": lm_bound}
+            w_lm_by_kind = {"est": lm_est, "bound": comparable_bound(lm_est, lm_bound)}
 
         attn = [term["attn_staged_ns" if options.staged else "attn_ns"] for term in terms]
-        work = sum(p + a + q for p, a, q in zip(pre, attn, post))
-        tpot, waits, wait_share = {}, {}, {}
+        gpu_work = [ns for layer in zip(pre, attn, post) for ns in layer]
+        work = sum(gpu_work)
+        gpu_hbm = [_hbm_read_ns(nbytes, bandwidth) for nbytes in gpu_hbm_bytes]
+        write = [_hbm_read_ns(nbytes, bandwidth) for nbytes in write_bytes]
+        head_write_bytes = head_transfers[step] if stage_in_hbm else 0.0
+        head_write = _hbm_read_ns(head_write_bytes, bandwidth)
+        total_hbm_reads = sum(gpu_hbm_bytes) + head_hbm
+        total_hbm_writes = sum(write_bytes) + head_write_bytes
+        hbm_floor = _hbm_read_ns(total_hbm_reads + total_hbm_writes, bandwidth)
+        tpot, waits, wait_share, gaps, idle_windows = {}, {}, {}, {}, {}
         for kind in ("est", "bound"):
             h = h_by_kind[kind]
             w_lm = w_lm_by_kind[kind]
-            if any(value is None for value in h) or w_lm is None:
+            layer_reads = [ns for phase in zip(h_w_pre_by_kind[kind], h, h_w_post_by_kind[kind]) for ns in phase]
+            if any(value is None for value in layer_reads) or w_lm is None:
                 tpot[kind], waits[kind], wait_share[kind] = None, [None] * len(rows), None
+                gaps[kind] = [None] * len(rows)
+                idle_windows[kind] = None
                 continue
-            if not has_hbf_weights or weights_in_trace:
-                total, wait, per_layer = timeline(h, pre, attn, post, options.overlap, options.staged)
+            if options.mode == "ideal":
+                total = max(sum(layer_reads), work, sum(gpu_hbm) + sum(write))
+                wait, per_layer = max(0.0, total - work) if math.isfinite(total) else math.inf, None
+                # Preserve the ideal overlap convention for a head resident on HBM.
+                step_time = (max(sum(layer_reads) + w_lm, work + head, hbm_floor)
+                             if w_lm else max(total + head, hbm_floor))
+                idle = max(0.0, step_time + layer_overhead_total - sum(layer_reads) - w_lm)
+                # Ideal overlap supplies a time bound with synthetic, evenly distributed idle time.
+                windows = [(3 * layer, idle / len(rows)) for layer in range(len(rows))]
             else:
-                total, wait, per_layer = _timeline_with_weights(
-                    h, h_w_pre_by_kind[kind], h_w_post_by_kind[kind],
-                    pre, attn, post, options.overlap, options.staged,
-                )
-            if not has_hbf_weights:
-                tpot[kind] = total + extra
-            elif options.mode == "ideal":
-                tot_hbf = sum(h) + sum(h_w_pre_by_kind[kind]) + sum(h_w_post_by_kind[kind]) + w_lm
-                tpot[kind] = max(tot_hbf, work + head) + layer_overhead_total
-            elif options.mode == "serial" and options.staged:
-                tpot[kind] = total + head + w_lm + layer_overhead_total
-            else:
-                tpot[kind] = total + max(head, w_lm) + layer_overhead_total
+                total, wait, per_layer, windows = _scheduled_layers(layer_reads, write, gpu_work, gpu_hbm, options)
+                step_time = total + w_lm + head_write + head
+                if math.isfinite(step_time):
+                    tail = head_write + head + layer_overhead_total + max(0.0, hbm_floor - step_time)
+                    windows = _finish_idle_windows(windows, w_lm, tail)
+            tpot[kind] = max(step_time, hbm_floor) + layer_overhead_total
+            idle_windows[kind] = windows if math.isfinite(tpot[kind]) else None
+            idle_by_layer = [0.0] * len(rows) if idle_windows[kind] is not None else [math.inf] * len(rows)
+            for phase, duration in idle_windows[kind] or ():
+                idle_by_layer[min(phase // 3, len(rows) - 1)] += duration
+            gaps[kind] = idle_by_layer
             waits[kind] = per_layer or [None] * len(rows)
             if total and math.isfinite(total):
                 wait_share[kind] = wait / total
@@ -969,15 +1225,15 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
                 )
                 if ha_val is None:
                     _record_fallback(ha_err)
-                    ha_val = term["attn_staged_ns"]
+                    ha_val = term["hbm_attn_ns"]
                     hbm_attn_analytic += ha_val
                 else:
                     hbm_attn_table += ha_val
                 hbm_attn.append(ha_val)
             hbm_tpot = sum(p + ha + q for p, ha, q in zip(hbm_pre, hbm_attn, hbm_post)) + hbm_extra
         else:
-            hbm_attn = [term["attn_staged_ns"] for term in terms]
-            hbm_tpot = sum(p + term["attn_staged_ns"] + q for p, term, q in zip(hbm_pre, terms, hbm_post)) + hbm_extra
+            hbm_attn = [term["hbm_attn_ns"] for term in terms]
+            hbm_tpot = sum(p + a + q for p, a, q in zip(hbm_pre, hbm_attn, hbm_post)) + hbm_extra
             if use_aic:
                 hbm_attn_analytic = sum(hbm_attn)
         if use_aic:
@@ -989,25 +1245,41 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
                         "fixed_ns": layer_overhead_total},
             })
         for layer, (_, term, ha) in enumerate(zip(rows, terms, hbm_attn)):
-            h_est_l = h_by_kind["est"][layer]
-            if h_est_l is not None:
-                h_est_l = h_est_l + h_w_pre_by_kind["est"][layer] + h_w_post_by_kind["est"][layer]
+            w_pre_est = h_w_pre_by_kind["est"][layer]
+            kv_est = h_by_kind["est"][layer]
+            w_post_est = h_w_post_by_kind["est"][layer]
+            est_parts = (w_pre_est, kv_est, w_post_est)
+            h_est_l = None if None in est_parts else sum(est_parts)
             h_bnd_l = h_by_kind["bound"][layer] + h_w_pre_by_kind["bound"][layer] + h_w_post_by_kind["bound"][layer]
+            i = layer * 3
             layer_out.append({
                 "step": step, "layer": layer,
                 "hbf_est_ns": h_est_l, "hbf_bound_ns": h_bnd_l,
+                "hbf_pre_read_est_ns": w_pre_est, "hbf_kv_read_est_ns": kv_est, "hbf_post_read_est_ns": w_post_est,
+                "hbf_pre_read_bound_ns": h_w_pre_by_kind["bound"][layer],
+                "hbf_kv_read_bound_ns": h_by_kind["bound"][layer],
+                "hbf_post_read_bound_ns": h_w_post_by_kind["bound"][layer],
+                "hbf_pre_read_cold_bound_ns": term["hbf_pre_read_cold_bound_ns"],
+                "hbf_kv_read_cold_bound_ns": term["hbf_kv_read_cold_bound_ns"],
+                "hbf_bound_cap_source": term["hbf_bound_cap_source"],
+                "hbm_read_bytes": sum(gpu_hbm_bytes[i:i + 3]),
+                "hbm_staging_read_bytes": term["hbm_staging_read_bytes"],
+                "hbm_staging_write_kv_bytes": write_bytes[i + 1],
+                "hbm_staging_write_weight_bytes": write_bytes[i] + write_bytes[i + 2],
                 "pre_ns": pre[layer], "attn_compute_ns": term["attn_compute_ns"], "dequant_ns": term["dequant_ns"],
                 "attn_ns": term["attn_ns"], "attn_staged_ns": term["attn_staged_ns"], "post_ns": post[layer],
                 "hbm_layer_ns": hbm_pre[layer] + ha + hbm_post[layer], "attn_flops": term["attn_flops"],
                 "wait_est_ns": waits["est"][layer], "wait_bound_ns": waits["bound"][layer],
+                "hbf_gap_est_ns": gaps["est"][layer], "hbf_gap_bound_ns": gaps["bound"][layer],
             })
         buffer = staging_by_step[step]
         hbm_hbf_cap = cap if buffer == peak_staging else hybrid_capacity(staging_bytes=buffer)
-        w_est_tot = (sum(h_w_pre_by_kind["est"]) + sum(h_w_post_by_kind["est"])
-                     + (w_lm_by_kind["est"] or 0.0))
+        w_est_parts = h_w_pre_by_kind["est"] + h_w_post_by_kind["est"] + [w_lm_by_kind["est"]]
+        w_est_tot = None if None in w_est_parts else sum(w_est_parts)
         w_bnd_tot = (sum(h_w_pre_by_kind["bound"]) + sum(h_w_post_by_kind["bound"])
                      + (w_lm_by_kind["bound"] or 0.0))
-        last_weight_hbf_est = w_est_tot
+        last_weight_hbf_est = None if merged_weight_timing else w_est_tot
+        any_merged_timing |= merged_weight_timing
         step_out.append({
             "step": step, "tpot_hbf_est_ns": tpot["est"], "tpot_hbf_bound_ns": tpot["bound"],
             "tpot_hbm_ns": hbm_tpot,
@@ -1017,8 +1289,14 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
             "hbf_over_hbm": _finite_ratio(tpot["est"], hbm_tpot),
             "hbf_over_hbm_bound": _finite_ratio(tpot["bound"], hbm_tpot),
             "gpu_ns": work + extra,
+            "hbm_read_bytes": total_hbm_reads, "hbm_staging_write_bytes": total_hbm_writes,
+            "hbm_staging_read_bytes": (sum(term["hbm_staging_read_bytes"] for term in terms)
+                                       + (weight_split.lm_head_hbf_bytes if stage_in_hbm else 0.0)),
+            "hbm_staging_write_lm_head_bytes": head_write_bytes, "hbm_bandwidth_floor_ns": hbm_floor,
             "hbf_read_est_ns": None if tpot["est"] is None else sum(h_by_kind["est"]) + w_est_tot,
             "hbf_read_bound_ns": sum(h_by_kind["bound"]) + w_bnd_tot,
+            "hbf_idle_windows_est": None if idle_windows["est"] is None else json.dumps(idle_windows["est"]),
+            "hbf_idle_windows_bound": None if idle_windows["bound"] is None else json.dumps(idle_windows["bound"]),
             "hbf_wait_share": wait_share["est"], "hbf_wait_share_bound": wait_share["bound"],
             "hbm_fits": None if hbm_all_kv_cap is None else hbm_all_kv_cap.hbm_fits,
             "hbm_fits_hbf": hbm_hbf_cap.fits,
@@ -1060,6 +1338,8 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
             "weight_hbf_decode_gb": weight_split.decode_hbf_bytes / 1e9,
             "weight_hbf_est_ns": last_weight_hbf_est,
         })
+    context.update(weight_traffic_approximate=weight_traffic_approximate,
+                   hbf_timing_merged=any_merged_timing, hbf_bound_capped=bound_capped)
     if use_aic:
         context["timing"] = "aic"
         context["aic_commit"] = aic_tables.commit if aic_tables is not None else None
@@ -1150,24 +1430,28 @@ def assumptions(context):
     if batch % stacks and not (event_timing and meta["all_stacks"]):
         lines.append(f"B mod N = {batch % stacks} ≠ 0：B/b 是平均近似，而 h 是最忙的 stack（b 个请求）的时间。")
     if options.mode == "serial" and not options.staged:
-        lines.append("serial + stream：注意力边读边算（HBF 页到达即消费），层时间 = pre + max(h, a) + post，"
-                     "a 只计 HBM 层（如 KIVI 残差窗口）的字节；等待占比 = Σ max(0, h − a) / T。")
+        lines.append("serial + stream：HBF KV 到达即供注意力消费，注意力与 KV 读取重叠。"
+                     "HBF 权重直接供 GPU 消费，线性算子等待对应权重就绪。")
     elif options.mode == "serial":
-        lines.append("serial + staged：HBF 读完一层写入 HBM 后再计算，层时间 = pre + h + a_staged + post，"
-                     "a_staged 计入 HBM 层与 HBF 层全部字节；写入 HBM 的开销不计；等待占比 = Σ h / T。")
+        lines.append("serial + staged：权重和 KV 各阶段依次完成 HBF 读取、暂存写入及对应 GPU 消费。")
     elif options.mode == "prefetch":
         d = options.depth
         lines.append(f"prefetch:{d}：第 l 层的 HBF 读最早在第 l−{d + 1} 层计算结束后开始（缓冲 {d + 1} 层），"
-                     "也不早于第 l−1 层读完；预取数据先进入 HBM，注意力项用 a_staged，kv_consume 不起作用；"
-                     "写入 HBM 的开销不计。查询相关的选择（selection = dynamic）不能预取。"
-                     "等待占比 = Σ max(0, r_end(l) − (c_end(l−1) + pre)) / T。")
+                     "也不早于上一层完成暂存。每个 GPU 阶段以平均速率占用 HBM，预取写入使用同一带宽的余量。"
+                     "预取使用暂存模式，要求查询无关的稀疏选择。")
     else:
-        lines.append(f"ideal：HBF 读与计算完全重叠，T = max(Σ h, Σ (pre + a + post))，a 按 kv_consume = "
-                     f"{options.kv_consume} 取值，是上界；等待占比 = max(0, Σ h − Σ (pre + a + post)) / T。")
+        lines.append(f"ideal：按 kv_consume = {options.kv_consume} 汇总独立的 HBF、GPU 和 HBM 服务时间，"
+                     "取其最大值作为各层耗时的乐观下界。")
+    if options.weights != "hbm" and options.mode != "ideal":
+        lines.append("QKV、注意力及后置线性层依次等待所需权重或 KV。轨迹含独立权重阶段时，整层权重在 QKV 前就绪。"
+                     "只有合并读耗时的含权重轨迹将整个读取阶段放在 QKV 前。")
     if options.staged:
         d = options.depth + 1 if options.mode == "prefetch" else 1
         lines.append(f"暂存缓冲按 {d} 层计，每层预算取该步最大的 KV 传输字节数（按 B/b 折算）"
-                     "与最大的 HBF 层权重字节数之和，计入 hbm_fits_hbf。")
+                     "与最大的 HBF 层权重字节数之和，并可由 LM head 复用，计入 hbm_fits_hbf。")
+        if context["hbm_stacks"]:
+            lines.append("暂存数据在 HBM 计一次写入和一次消费读取，与 HBM 常驻数据共享有效带宽。"
+                         "逐层和逐步 CSV 记录流量，逐步 CSV 提供按有效带宽计算的服务下界。")
     lines.append("等待占比的分母 T 是各层时间之和，不含 lm_head 与 layer_overhead。")
     if (options.attach != "cascade" or options.hbm_stacks is not None
             or context.get("shared_link_gb_s") is not None):
@@ -1187,7 +1471,14 @@ def assumptions(context):
         lines.append(pkg_line)
     if not context.get("hbf_fits_hbm", True):
         lines.append(f"容量警告：{context['hbm_fit_message']}")
+    if context["weight_traffic_approximate"]:
+        lines.append("旧分析表只有合并流量，按页对齐的常驻权重大小近似恢复权重与 KV 字节数。")
+    if context["hbf_timing_merged"]:
+        lines.append("旧计时只有合并读时长，静态选择按整段读完成后启动 QKV 投影估计。")
+    if context["hbf_bound_capped"]:
+        lines.append("设备解析下界高于对应的估计或实测阶段耗时时，排程下界采用该阶段的较短时长。")
     if options.timing == "aic":
+        lines.append("HBM 预取争用按显式权重与 KV 字节计费，查表阶段的激活访问尚未转换为带宽预留。")
         commit_short = (context.get("aic_commit") or "none")[:12]
         lines.append(
             f"GPU 计时模式为 `aic`（AIConfigurator 实测查表，`{context.get('aic_framework')} "
@@ -1341,7 +1632,8 @@ def reconcile_event_layer_times(event_rows, analysis_rows=()):
                 ns = _number(duration, f"HBFSim timing for step {key[0]}, layer {key[1]}")
                 if ns > 0:
                     raise ValueError(f"HBFSim timing for step {key[0]}, layer {key[1]} must be zero with no reads or writes")
-        times[key] = duration
+        weight_ns = row.get("hbfsim_weight_ns")
+        times[key] = duration if weight_ns is None else EventLayerTime(duration, weight_ns)
     for (step, layer), reads in expected.items():
         if reads and (step, layer) not in times:
             raise ValueError(f"Missing HBFSim timing for step {step}, layer {layer} ({reads} read pages)")
@@ -1365,7 +1657,7 @@ def read_event_layer_times(path, analysis_rows=()):
                 if type(step) is int and step < 0:
                     continue
                 yield {"step": step} | {key: _parse_field(row.get(key))
-                                        for key in ("layer", "hbfsim_ns", "read_pages", "write_pages")}
+                                        for key in ("layer", "hbfsim_ns", "hbfsim_weight_ns", "read_pages", "write_pages")}
 
         return reconcile_event_layer_times(decode_rows(), analysis_rows)
 
@@ -1518,6 +1810,14 @@ def main(argv=None):
             if config_path.is_file():
                 _check_event_submit_settings(json.loads(config_path.read_text()), meta)
         layer_rows = read_layers(args.run_dir / "analysis_layers.csv")
+        address_path = args.run_dir / "addr.npz"
+        if (system.get("weights_in_trace") and address_path.is_file()
+                and any(row.get("weight_burst_bytes") is None for row in layer_rows)):
+            from ...frontend.addrtrace import read_weight_burst_bytes
+            weight_traffic = read_weight_burst_bytes(address_path)
+            for row in layer_rows:
+                if row.get("weight_burst_bytes") is None:
+                    row["weight_burst_bytes"] = weight_traffic.get((row["step"], row["layer"]), 0)
         if event_timing:
             event_times = read_event_layer_times(args.run_dir / "layers.csv", layer_rows)
         result = evaluate(layer_rows, model, gpu, options, system, event_layer_times=event_times)

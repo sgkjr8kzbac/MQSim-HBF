@@ -31,6 +31,10 @@ from hbf.frontend.addrtrace import (
     validate,
     write_trace,
 )
+from hbf.frontend.kv.layouts import StripedContiguous
+from hbf.frontend.kv.tensors import Shape, TensorSpec
+from hbf.frontend.pages import iter_layer_pages
+from hbf.frontend.trace.synthetic import generate
 
 
 @pytest.mark.parametrize("interleave", ("page", "row", "request"))
@@ -75,6 +79,128 @@ def test_stack_split_join_roundtrip_and_intra_stack_ocp(interleave, stacks):
         assert sb == s
         assert (su, sblk, spg) == block_page(cfg1, loc)
         assert block_page(cfg, g) == (s * cfg.units + su, sblk, spg)
+
+
+@pytest.mark.parametrize("stacks", range(1, 9))
+@pytest.mark.parametrize("workload", ["dense", "sink_recent"])
+@pytest.mark.parametrize("context", [16 * 1024, 32 * 1024, 128 * 1024])
+def test_striped_contiguous_uses_global_plane_period(stacks, workload, context):
+    cfg = load("ocp", stacks=stacks, blocks_per_plane=64)
+    shape = Shape(3, 8, 128, context)
+    layout = StripedContiguous(cfg, shape, base=13)
+    accesses = generate(cfg, layout, workload, steps=1, count=4, fraction=1 / 64)
+    for layer in iter_layer_pages(cfg, layout, accesses):
+        assert layout.lpa(layer.layer, 0, 0, 0) % cfg.total_units == 0
+        placed = place(cfg, layer.lpa)
+        loads = np.bincount(placed.stack * cfg.units + placed.unit, minlength=cfg.total_units)
+        maximum = -(-len(layer) // cfg.total_units)
+        if workload == "sink_recent" and context == 128 * 1024 and stacks in (3, 6, 7):
+            # One sink page per region can share a plane with a recent-window page.
+            assert loads.max() <= maximum + 1
+        else:
+            assert loads.max() == maximum
+        assert loads.min() == len(layer) // cfg.total_units
+        assert np.bincount(placed.stack, minlength=stacks).min() > 0
+        assert int(loads.sum()) == (context if workload == "dense" else context // 64 + 16)
+
+
+@pytest.mark.parametrize(("stacks", "expected"), [
+    (3, [90, 90, 92]),
+    (5, [54, 54, 54, 55, 55]),
+    (6, [44, 45, 45, 45, 46, 47]),
+    (7, [38, 38, 38, 38, 39, 40, 41]),
+])
+def test_long_stripes_rotate_stack_phases_in_sink_recent(stacks, expected):
+    cfg = load("ocp", stacks=stacks)
+    layout = StripedContiguous(cfg, Shape(3, 8, 128, 16 * 1024))
+    accesses = generate(cfg, layout, "sink_recent", steps=1, fraction=1 / 64)
+    for layer in iter_layer_pages(cfg, layout, accesses):
+        loads = np.bincount(place(cfg, layer.lpa).stack, minlength=stacks)
+        assert sorted(loads) == expected
+
+
+@pytest.mark.parametrize(("workload", "peak"), [("sink_recent", 1), ("dense", 9)])
+def test_heterogeneous_stripes_spread_full_length_tensor_across_planes(workload, peak):
+    cfg = load("ocp", stacks=2)
+    tensors = (TensorSpec("K", 16, 128, window=(0, 16)), TensorSpec("V", 16, 128))
+    layout = StripedContiguous(cfg, Shape(3, 8, 128, 32 * 1024), tensors=tensors)
+    assert layout.block_counts == (1, 2048)
+    accesses = generate(cfg, layout, workload, steps=1, fraction=1 / 64)
+    for layer in iter_layer_pages(cfg, layout, accesses):
+        placed = place(cfg, layer.lpa)
+        loads = np.bincount(placed.stack * cfg.units + placed.unit)
+        assert loads.max() == peak
+
+
+def test_long_stripes_fit_tight_capacity_and_keep_plane_balance():
+    cfg = load("ocp", stacks=8, blocks_per_plane=1, pages_per_block=8)
+    layout = StripedContiguous(cfg, Shape(3, 8, 128, 16 * 1024), base=13)
+    assert cfg.total_capacity_pages == 60_416
+    assert layout.span <= 53_171
+    for workload, peak in (("dense", 2), ("sink_recent", 1)):
+        accesses = generate(cfg, layout, workload, steps=1, fraction=1 / 64)
+        for layer in iter_layer_pages(cfg, layout, accesses):
+            placed = place(cfg, layer.lpa)
+            assert np.bincount(placed.stack * cfg.units + placed.unit).max() == peak
+            for lpa in (int(layer.lpa[0]), int(layer.lpa[-1])):
+                assert layout.lpa(*layout.decode(lpa)) == lpa
+
+
+@pytest.mark.parametrize("stacks", range(2, 9))
+@pytest.mark.parametrize("context", [16, 32, 48])
+def test_short_striped_regions_use_all_stacks_without_padding(stacks, context):
+    cfg = load("ocp", stacks=stacks, blocks_per_plane=1, pages_per_block=8)
+    tensors = (TensorSpec("K", 16, 128, window=(0, 16)), TensorSpec("V", 16, 128))
+    layout = StripedContiguous(cfg, Shape(32, 8, 128, context), tensors=tensors)
+    assert layout.block_counts == (1, context // 16)
+    if context == 16:
+        assert layout.span == layout.pages
+    else:
+        assert layout.span - layout.pages <= 32 * 8 * (stacks - 1)
+    for layer in iter_layer_pages(cfg, layout, generate(cfg, layout, "dense", steps=1)):
+        placed = place(cfg, layer.lpa)
+        counts = np.bincount(placed.stack, minlength=stacks)
+        assert counts.min() > 0
+        assert counts.max() - counts.min() <= (1 if context == 16 else 2)
+        for tensor in range(len(tensors)):
+            starts = [layout.lpa(layer.layer, head, tensor, 0) for head in range(8)]
+            assert {split_stack(cfg, start)[0] for start in starts} == set(range(stacks))
+        assert len(np.unique(placed.stack * cfg.units + placed.unit)) == len(layer)
+        for lpa in layer.lpa:
+            layer_id, head, tensor, block = layout.decode(int(lpa))
+            assert layout.lpa(layer_id, head, tensor, block) == lpa
+
+
+@pytest.mark.parametrize("interleave", ["row", "request"])
+def test_striped_contiguous_keeps_local_period_for_other_interleaves(interleave):
+    shape = Shape(3, 8, 128, 16 * 1024)
+    cfg = load("ocp", stacks=4, stack_interleave=interleave, blocks_per_plane=64)
+    local = StripedContiguous(replace(cfg, stacks=1), shape, base=13)
+    multi = StripedContiguous(cfg, shape, base=13)
+    assert multi.starts == local.starts and multi.gap == local.gap
+    for lpa in (multi.lpa(layer, 0, 0, block) for layer in range(shape.layers)
+                for block in (0, multi.block_counts[0] - 1)):
+        stack, local_lpa = split_stack(cfg, lpa)
+        assert join_stack(cfg, stack, local_lpa) == lpa
+        assert stack == (lpa // cfg.units % cfg.stacks if interleave == "row" else 0)
+
+
+@pytest.mark.parametrize("allocation", ["packed", "dedicated"])
+def test_request_partition_capacity_rejects_spill_and_preserves_valid_mappings(allocation):
+    from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout
+
+    cfg = load("ocp", stacks=2, stack_interleave="request", blocks_per_plane=1, pages_per_block=8)
+    assert cfg.stack_capacity_pages == 7552
+    spec = BatchSpec((BatchRequest(16),), allocation=allocation, stack_policy="per_request")
+    with pytest.raises(ValueError, match="Partition 0 exceeds logical capacity"):
+        PageTableLayout(cfg, Shape(12, 8, 128, 16), spec)
+    fit = PageTableLayout(cfg, Shape(7, 8, 128, 16), spec)
+    lpas = fit.snapshot.table[fit.snapshot.table >= 0]
+    assert len(lpas) == 7 * 16
+    assert np.all(place(cfg, lpas).stack == 0)
+    same_stack = replace(spec, requests=(BatchRequest(16, key=0),) * 2, stack_assign="hash")
+    with pytest.raises(ValueError, match="exceeds logical capacity"):
+        PageTableLayout(cfg, Shape(4, 8, 128, 16), same_stack)
 
 
 def test_multistack_addrtrace_validate_and_slice(tmp_path):

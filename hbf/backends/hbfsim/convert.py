@@ -12,13 +12,14 @@ Coordinates ``(host_channel, die, plane, block, page)`` are derived exclusively 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral
 from pathlib import Path
 
 import numpy as np
 
 from ...device.address import device_lpa, place, split_stack
 from ...device.config import topology_name
-from ...frontend.pages import group_subbatches
+from ...frontend.pages import BURST_BYTES, burst_mask_runs, group_subbatches
 
 READ_BYTES_MODES = ("burst", "useful", "page")
 
@@ -69,7 +70,7 @@ class HbfSimGeometry:
 
 @dataclass(frozen=True)
 class ConvertedRequest:
-    """One page-granular HBFSim raw-physical request with preserved class metadata."""
+    """One contiguous HBFSim raw-physical transaction within a page."""
     lpa: int
     op: str
     addr: int
@@ -78,13 +79,16 @@ class ConvertedRequest:
     useful_bytes: int = 4096
     burst_bytes: int = 4096
     burst_runs: int = 1
+    page_first: bool = True
 
 
 class ConvertedBatch:
     """One sub-batch of HBFSim raw-physical requests stored as NumPy columns.
 
     Columns: ``lpa``, ``op``, ``addr``, ``bytes``, ``cls``, ``useful_bytes``,
-    ``burst_bytes``, ``burst_runs``. Accessing ``.requests`` materializes a tuple of
+    ``burst_bytes``, ``burst_runs``. ``page_first`` identifies the first transaction
+    from each source page when any page produced multiple transactions. The byte and
+    run metadata describes the source page. Accessing ``.requests`` materializes a tuple of
     ``ConvertedRequest`` objects on demand for compatibility with legacy callers.
     """
 
@@ -101,6 +105,7 @@ class ConvertedBatch:
         "useful_bytes",
         "burst_bytes",
         "burst_runs",
+        "page_first",
     )
 
     def __init__(
@@ -119,6 +124,7 @@ class ConvertedBatch:
         burst_runs=None,
         *,
         requests=None,
+        page_first=None,
     ) -> None:
         # Backward-compatible 5-arg construction: ConvertedBatch(step, layer, sb, arrival_ns, requests)
         if requests is None and op is None and isinstance(lpa, (tuple, list)):
@@ -135,6 +141,8 @@ class ConvertedBatch:
             useful_arr = np.fromiter((r.useful_bytes for r in reqs), dtype=np.int32, count=n)
             burst_arr = np.fromiter((r.burst_bytes for r in reqs), dtype=np.int32, count=n)
             runs_arr = np.fromiter((r.burst_runs for r in reqs), dtype=np.int32, count=n)
+            starts = np.fromiter((r.page_first for r in reqs), dtype=bool, count=n)
+            page_first = None if starts.all() else starts
         else:
             lpa_arr = np.asarray(lpa, dtype=np.int64)
             op_arr = np.asarray(op)
@@ -149,6 +157,9 @@ class ConvertedBatch:
         object.__setattr__(self, "subbatch", int(subbatch))
         object.__setattr__(self, "arrival_ns", int(arrival_ns))
         shape = (lpa_arr.size,)
+        if page_first is not None and (page_first.shape != shape or page_first.dtype != bool):
+            raise ValueError("HBFSim page_first must have one Boolean per transaction")
+        object.__setattr__(self, "page_first", page_first)
         for name, column in (
             ("lpa", lpa_arr), ("op", op_arr), ("addr", addr_arr), ("bytes", bytes_arr),
             ("cls", cls_arr), ("useful_bytes", useful_arr), ("burst_bytes", burst_arr), ("burst_runs", runs_arr),
@@ -176,8 +187,9 @@ class ConvertedBatch:
                 useful_bytes=u,
                 burst_bytes=b,
                 burst_runs=r,
+                page_first=first,
             )
-            for l, o, a, nb, c, u, b, r in zip(
+            for l, o, a, nb, c, u, b, r, first in zip(
                 self.lpa.tolist(),
                 self.op.tolist(),
                 self.addr.tolist(),
@@ -186,6 +198,7 @@ class ConvertedBatch:
                 self.useful_bytes.tolist(),
                 self.burst_bytes.tolist(),
                 self.burst_runs.tolist(),
+                [True] * len(self) if self.page_first is None else self.page_first.tolist(),
                 strict=True,
             )
         )
@@ -207,6 +220,15 @@ def infer_speed_grade(cfg) -> int:
     return 1 if cfg.host_channels <= SPEED_GRADES[1]["max_channels"] else 2
 
 
+def _check_page_geometry(cfg, geom=None):
+    if cfg.page_bytes != 4096:
+        raise ValueError(
+            f"HBFSim requires 4096-byte pages; topology {topology_name(cfg)!r} has page_bytes={cfg.page_bytes}"
+        )
+    if geom is not None and geom.page_bytes != cfg.page_bytes:
+        raise ValueError(f"HBFSim geometry page size {geom.page_bytes} differs from cfg.page_bytes={cfg.page_bytes}")
+
+
 def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
     """Map ``hbf.device.config.Config`` onto an HBFSim physical geometry.
 
@@ -217,10 +239,7 @@ def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
     grade = infer_speed_grade(cfg) if speed_grade is None else int(speed_grade)
     if grade not in SPEED_GRADES:
         raise ValueError(f"Unsupported HBF speed grade {grade}; expected 1, 2, or 3")
-    if cfg.page_bytes != 4096:
-        raise ValueError(
-            f"HBFSim requires 4096-byte pages; topology {topology_name(cfg)!r} has page_bytes={cfg.page_bytes}"
-        )
+    _check_page_geometry(cfg)
 
     if cfg.address_map == "ocp":
         total_ch = cfg.host_channels
@@ -257,6 +276,19 @@ def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
             f"Topology {topology_name(cfg)!r} cannot map losslessly to HBFSim "
             f"({geom.total_planes} mapped planes != {cfg.total_units} config units)"
         )
+    return geom
+
+
+def _resolve_geometry(cfg, geom):
+    expected = hbfsim_geometry(cfg)
+    if geom is None:
+        return expected
+    _check_page_geometry(cfg, geom)
+    for field in ("stacks", "channels_per_stack", "dies_per_channel", "planes_per_die",
+                  "blocks_per_plane", "pages_per_block"):
+        actual, required = getattr(geom, field), getattr(expected, field)
+        if actual != required:
+            raise ValueError(f"HBFSim geometry {field}={actual} differs from the configured {required}")
     return geom
 
 
@@ -299,8 +331,8 @@ def decode_physical_address(geom: HbfSimGeometry, byte_addr: int) -> tuple[int, 
 
 def physical_coords(cfg, lpa: int, *, geom: HbfSimGeometry | None = None) -> tuple[int, int, int, int, int, int]:
     """Scalar ``(stack, channel, die, plane, block, page)`` of global host ``lpa`` via ``device/address.py``."""
-    geom = hbfsim_geometry(cfg) if geom is None else geom
-    stack_idx, local = split_stack(cfg, lpa)
+    _resolve_geometry(cfg, geom)
+    stack, local = split_stack(cfg, lpa)
     if cfg.address_map == "ocp":
         dev = device_lpa(cfg, local)
         cph = cfg.core_channels_per_host
@@ -315,10 +347,8 @@ def physical_coords(cfg, lpa: int, *, geom: HbfSimGeometry | None = None) -> tup
             host_ch, die, plane = ch, 0, chip
         else:
             host_ch, die = ch, chip * cfg.dies + die_idx
-    extra_stack, channel = divmod(host_ch, geom.channels_per_stack)
-    stack = stack_idx + extra_stack
     block, page = divmod(local // cfg.units, cfg.pages_per_block)
-    return stack, channel, die, plane, block, page
+    return stack, host_ch, die, plane, block, page
 
 
 def _physical_plane_coords(cfg, lpas):
@@ -350,10 +380,9 @@ def _physical_plane_coords(cfg, lpas):
 
 def physical_coords_array(cfg, lpas, *, geom: HbfSimGeometry | None = None):
     """Vectorized ``(stack, channel, die, plane, block, page, byte_addr)`` via ``device/address.py``."""
-    geom = hbfsim_geometry(cfg) if geom is None else geom
-    placed, host_ch, die, plane = _physical_plane_coords(cfg, lpas)
-    stack = placed.stack + host_ch // geom.channels_per_stack
-    channel = host_ch % geom.channels_per_stack
+    geom = _resolve_geometry(cfg, geom)
+    placed, channel, die, plane = _physical_plane_coords(cfg, lpas)
+    stack = placed.stack
     block = placed.offset // cfg.pages_per_block
     page = placed.offset % cfg.pages_per_block
     ppn = (
@@ -371,12 +400,7 @@ def _physical_byte_addresses(cfg, lpas, geom):
     placed, host_ch, die, plane = _physical_plane_coords(cfg, lpas)
     channel = placed.stack * geom.channels_per_stack + host_ch
     physical_plane = (channel * geom.dies_per_channel + die) * geom.planes_per_die + plane
-    offset = placed.offset
-    if geom.pages_per_block != cfg.pages_per_block:
-        # An explicit geometry can give the same block and page coordinates a different stride.
-        block, page = np.divmod(offset, cfg.pages_per_block)
-        offset = block * geom.pages_per_block + page
-    return (physical_plane * (geom.blocks_per_plane * geom.pages_per_block) + offset) * geom.page_bytes
+    return (physical_plane * (geom.blocks_per_plane * geom.pages_per_block) + placed.offset) * geom.page_bytes
 
 
 def resident_block_count(cfg, resident) -> int:
@@ -451,9 +475,9 @@ def convert_trace(
     """Convert an ``AddressTrace`` into a ``ConvertedTrace`` for HBFSim raw-physical execution.
 
     * ``op == 'D'`` release records are dropped (raw-physical mode rejects logical invalidation).
-    * Read transactions issue ``burst_bytes`` (default, 64 B-aligned per OCP §4.1) or
-      ``useful_bytes`` / ``page_bytes`` according to ``read_bytes``; writes always issue
-      whole 4 KiB pages (``cfg.page_bytes``).
+    * ``burst`` submits every contiguous 64 B-aligned run at its page offset. Legacy
+      traces with only byte counts use a page prefix, as does the synthetic ``useful``
+      mode. ``page`` mode and all writes submit whole pages.
     * Arrival timestamps are assigned in ``(step, layer, subbatch)`` order spaced by
       ``interval_ns`` (default ``cfg.interval_ns``), matching MQSim's batch schedule.
     * ``cls`` is preserved on every request for write/erase attribution.
@@ -476,7 +500,7 @@ class _TraceConversion:
     def __init__(self, cfg, trace, geom, interval_ns, read_bytes, *, read_only):
         if read_bytes not in READ_BYTES_MODES:
             raise ValueError(f"read_bytes must be one of {READ_BYTES_MODES}, got {read_bytes!r}")
-        self.geometry = hbfsim_geometry(cfg) if geom is None else geom
+        self.geometry = _resolve_geometry(cfg, geom)
         self.resident = tuple((int(lo), int(hi)) for lo, hi in trace.meta.get("resident", ()))
         self.resident_blocks_per_plane = resident_block_count(cfg, self.resident)
         self.dropped_releases = 0
@@ -507,8 +531,13 @@ def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read
         if not n:
             continue
         raw_ops = chunk.op
+        masks = chunk.burst_mask
+        if masks is not None and (masks.shape != raw_ops.shape or masks.dtype != np.uint64):
+            raise ValueError("Burst masks must contain one unsigned 64-bit value per request")
         keep = raw_ops != "D"
         n_keep = int(keep.sum())
+        if n_keep != n and masks is not None and np.any(masks[~keep]):
+            raise ValueError("Burst mask belongs to a non-read request")
         conversion.dropped_releases += n - n_keep
         if n_keep == 0:
             continue
@@ -528,6 +557,8 @@ def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read
             burst = chunk.burst_bytes[keep]
             runs = chunk.burst_runs[keep]
             cls_arr = chunk.cls[keep]
+            if masks is not None:
+                masks = masks[keep]
 
         bad = ~((ops == "R") | (ops == "W"))
         if np.any(bad):
@@ -545,7 +576,8 @@ def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read
 
         sb_ids, slices = group_subbatches(sbs)
         for sb, sel in zip(sb_ids, slices):
-            yield ConvertedBatch(
+            yield _convert_batch(
+                None if masks is None else masks[sel], cfg.page_bytes, read_bytes,
                 step=chunk.step,
                 layer=chunk.layer,
                 subbatch=sb,
@@ -562,6 +594,56 @@ def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read
             batch_index += 1
 
 
+def _convert_batch(masks, page_bytes, read_bytes, **columns):
+    """Submit one address/length pair per burst run, keeping the source page metadata."""
+    if masks is None:
+        return ConvertedBatch(**columns)
+    if masks.dtype != np.uint64:
+        raise ValueError("Burst masks must be unsigned 64-bit integers")
+    lengths = columns["bytes"]
+    full_mask = (1 << (page_bytes // BURST_BYTES)) - 1
+    specified = masks != 0
+    if np.any(specified & ((masks > full_mask) | (columns["op"] != "R"))):
+        raise ValueError("Burst mask selects units outside the page or belongs to a non-read request")
+    full = masks == full_mask
+    if np.any(full & ((columns["burst_bytes"] != page_bytes) | (columns["burst_runs"] != 1))):
+        raise ValueError("Burst mask does not match the page's burst byte and run counts")
+    has_offsets = specified & ~full
+    partial = np.flatnonzero(has_offsets)
+    if not len(partial):
+        return ConvertedBatch(**columns)
+
+    counts = np.ones(len(lengths), dtype=np.int64)
+    offsets, sizes = [], []
+    for index in partial:
+        mask = int(masks[index])
+        runs = (mask & ~(mask << 1)).bit_count()
+        if runs != columns["burst_runs"][index] or mask.bit_count() * BURST_BYTES != columns["burst_bytes"][index]:
+            raise ValueError("Burst mask does not match the page's burst byte and run counts")
+        if read_bytes == "burst":
+            counts[index] = runs
+            for offset, size in burst_mask_runs(mask):
+                offsets.append(offset)
+                sizes.append(size)
+
+    if read_bytes != "burst":
+        return ConvertedBatch(**columns)
+
+    first = np.cumsum(counts) - counts
+    if np.all(counts == 1):
+        columns["addr"][partial] += offsets
+        return ConvertedBatch(**columns)
+    repeated = np.repeat(np.arange(len(lengths)), counts)
+    positions = np.flatnonzero(has_offsets[repeated])
+    for name in ("lpa", "op", "addr", "bytes", "cls", "useful_bytes", "burst_bytes", "burst_runs"):
+        columns[name] = columns[name][repeated]
+    columns["addr"][positions] += offsets
+    columns["bytes"][positions] = sizes
+    page_first = np.zeros(len(repeated), dtype=bool)
+    page_first[first] = True
+    return ConvertedBatch(**columns, page_first=page_first)
+
+
 def batches_to_converted(
     cfg,
     batches,
@@ -573,12 +655,25 @@ def batches_to_converted(
     """Convert explicit ``Batch`` objects (preserving their exact ``arrival_ns``) to ``ConvertedTrace``."""
     if read_bytes not in READ_BYTES_MODES:
         raise ValueError(f"read_bytes must be one of {READ_BYTES_MODES}, got {read_bytes!r}")
-    geom = hbfsim_geometry(cfg) if geom is None else geom
+    geom = _resolve_geometry(cfg, geom)
     resident_t = tuple((int(lo), int(hi)) for lo, hi in resident)
     out_batches: list[ConvertedBatch] = []
     cls_counts: dict[str, int] = {}
     for batch in batches:
-        reqs = [req for req in batch.requests if req.op != "D"]
+        reqs, masks = [], []
+        for req in batch.requests:
+            mask = req.burst_mask
+            if isinstance(mask, bool) or not isinstance(mask, Integral):
+                raise ValueError("Burst mask must be an integer")
+            mask = int(mask)
+            if not 0 <= mask < 2**64:
+                raise ValueError("Burst mask is outside the unsigned 64-bit page bitmap")
+            if req.op == "D":
+                if mask:
+                    raise ValueError("Burst mask belongs to a non-read request")
+            else:
+                reqs.append(req)
+                masks.append(mask)
         if not reqs:
             continue
         m = len(reqs)
@@ -593,7 +688,8 @@ def batches_to_converted(
         for tag, cnt in _class_counts(cls_arr):
             cls_counts[tag] = cls_counts.get(tag, 0) + cnt
         out_batches.append(
-            ConvertedBatch(
+            _convert_batch(
+                np.asarray(masks, dtype=np.uint64) if any(masks) else None, cfg.page_bytes, read_bytes,
                 step=batch.step,
                 layer=batch.layer,
                 subbatch=batch.subbatch,

@@ -17,6 +17,16 @@ import numpy as np
 BURST_BYTES = 64
 
 
+def burst_mask_runs(mask):
+    """Yield each contiguous run of a nonzero bitmap as (byte offset, byte length)."""
+    while mask:
+        start = (mask & -mask).bit_length() - 1
+        shifted = mask >> start
+        run = (shifted ^ (shifted + 1)).bit_length() - 1
+        yield start * BURST_BYTES, run * BURST_BYTES
+        mask ^= ((1 << run) - 1) << start
+
+
 @dataclass(frozen=True)
 class Request:
     lpa: int
@@ -24,6 +34,7 @@ class Request:
     useful_bytes: int = 4096
     burst_bytes: int = 4096
     burst_runs: int = 1  # contiguous runs of wanted 64 B units: one burst read command each
+    burst_mask: int = 0  # bit i selects 64 B unit i; zero means no explicit offsets
 
 
 @dataclass(frozen=True)
@@ -60,6 +71,7 @@ class LayerPages:
     attended_elements: int = 0
     hbf_elements: int = 0
     subbatch: np.ndarray | None = None  # explicit submitted batch IDs, when read from an address trace
+    burst_mask: np.ndarray | None = None  # optional uint64 bitmap per 4 KiB page
 
     def __len__(self):
         return len(self.lpa)
@@ -163,8 +175,12 @@ def schedule(cfg, layout, accesses):
             if op == "W" and useful != filled * layout.token_bytes(t):
                 raise ValueError("Partial-page prefill write would cause an update read")
             token = layout.token_bytes(t)
+            mask = 0
+            if op == "R" and cfg.page_bytes <= 64 * BURST_BYTES:
+                for lo, hi in burst_chunks(intervals, start, token):
+                    mask |= (1 << hi) - (1 << lo)
             requests.append(Request(lpa, op, useful, burst_bytes(intervals, start, token),
-                                    burst_runs(intervals, start, token)))
+                                    burst_runs(intervals, start, token), mask))
         for start in range(0, len(requests), limit):
             serial = serials[step, layer]
             serials[step, layer] += 1
@@ -333,10 +349,17 @@ def layer_pages(cfg, layout, step, layer, rows, cached=None):
     chunk_lo = lo * token_bytes // BURST_BYTES
     chunk_hi = -(-(hi * token_bytes) // BURST_BYTES)
     chunks, runs = _union(group, chunk_lo, chunk_hi, cfg.page_bytes // BURST_BYTES + 1)
+    mask = None
+    if cfg.page_bytes <= 64 * BURST_BYTES and np.any(chunks * BURST_BYTES < cfg.page_bytes):
+        # Unsigned subtraction also handles an interval ending at bit 64.
+        lo_bits = np.left_shift(np.uint64(1), chunk_lo.astype(np.uint64))
+        hi_bits = np.left_shift(np.uint64(1), chunk_hi.astype(np.uint64))
+        mask = np.bitwise_or.reduceat(hi_bits - lo_bits, np.flatnonzero(new))
     return LayerPages(step, layer, lpa[new], t[new], tokens * token_bytes[new], chunks * BURST_BYTES, runs,
                       hbm_bytes=int(hbm_bytes), attended_tokens=attended,
                       tensor_tokens={specs[i].name: int(tensor_tokens[i]) for i in range(len(specs))},
-                      dequant_ops=float(dequant), attended_elements=elements, hbf_elements=hbf_elements)
+                      dequant_ops=float(dequant), attended_elements=elements, hbf_elements=hbf_elements,
+                      burst_mask=mask)
 
 
 def iter_layer_pages(cfg, layout, accesses):

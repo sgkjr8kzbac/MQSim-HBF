@@ -8,6 +8,7 @@ import pytest
 from hbf.models import MODELS, ModelSpec, experts_touched, load_model, presets
 from hbf.ext.system import (GPUS, GpuSpec, SystemOptions, decode_activation_workspace_bytes, evaluate, linear_ns,
                             load_gpu, main, parse_overlap, read_layers, timeline)
+from hbf.ext.system.evaluate import _prefetch_timeline
 
 LLAMA = load_model("llama-3.1-8b")
 META = {"batch": 1, "stacks": 1, "selection": "static", "kv_format": "bf16"}
@@ -98,14 +99,31 @@ def test_prefetch_through_evaluate():
     data = rows(steps=(0, 1), attended_tokens=65536, burst_bytes=4 * 2 ** 20, est_ns=300_000)
     result = evaluate(data, LLAMA, gpu(), SystemOptions("prefetch:1"), META)
     layers = [row for row in result.layers if row["step"] == 0]
-    total, wait, _ = timeline([300_000] * 32, [row["pre_ns"] for row in layers],
+    # All GPU phases saturate HBM, and each media read outlasts the previous layer's GPU work.
+    write_ns = data[0]["burst_bytes"] / 3350
+    total, wait, _ = timeline([300_000 + write_ns] * 32, [row["pre_ns"] for row in layers],
                               [row["attn_staged_ns"] for row in layers], [row["post_ns"] for row in layers],
                               "prefetch:1")
     step = result.steps[0]
     assert step["tpot_hbf_est_ns"] == pytest.approx(total + LM_HEAD_NS)
     assert step["hbf_wait_share"] == pytest.approx(wait / total)
+    assert sum(row["hbf_gap_est_ns"] + row["hbf_est_ns"] for row in layers) == pytest.approx(
+        step["tpot_hbf_est_ns"])
     assert step["gpu_ns"] == pytest.approx(sum(r["pre_ns"] + r["attn_staged_ns"] + r["post_ns"] for r in layers)
                                            + LM_HEAD_NS)
+
+
+@pytest.mark.parametrize("post_hbm,total", [(5, 16), (8, 18.2), (10, 20)])
+def test_prefetch_writes_use_only_spare_hbm_bandwidth(post_hbm, total):
+    # Layer 0 needs 2 ns of HBF service and 4 ns of HBM writes. Layer 1's media read
+    # ends at 7 ns. Its 4 ns of writes share bandwidth with layer 0's post until 16 ns.
+    elapsed, wait, waits, gaps = _prefetch_timeline(
+        [0, 2, 0, 0, 1, 0], [0, 4, 0, 0, 4, 0], [0, 0, 10, 0, 0, 0], [0, 0, post_hbm, 0, 0, 0], 1,
+    )
+    assert elapsed == pytest.approx(total)
+    assert wait == pytest.approx(total - 10)
+    assert waits == pytest.approx([6, total - 16])
+    assert sum(duration for _, duration in gaps) == pytest.approx(total - 3)
 
 
 def test_prefetch_rejected_for_dynamic_selection():
@@ -224,7 +242,11 @@ def test_numpy_inputs_give_python_outputs():
             for row in rows(attended_tokens=4096, burst_bytes=8192)]
     result = evaluate(data, LLAMA, gpu(), SystemOptions("prefetch:1"), META | {"kv_bytes_per_request": 10})
     for row in result.layers + result.steps:
-        assert all(type(value) in (int, float, bool, type(None)) for value in row.values()), row
+        for key, value in row.items():
+            if key.startswith("hbf_idle_windows_"):
+                assert all(type(phase) is int and type(duration) is float for phase, duration in json.loads(value))
+            else:
+                assert type(value) in (int, float, bool, type(None)), row
 
 
 def write_run(directory, layers=32, steps=(0, 1)):

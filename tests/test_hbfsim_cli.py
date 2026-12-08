@@ -369,13 +369,24 @@ def test_native_event_timing_four_stacks(hbfsim_bin_or_skip, tmp_path, grade, to
     with (output / "system_steps.csv").open(newline="") as stream:
         row = next(csv.DictReader(stream))
     assert float(row["hbf_read_est_ns"]) == pytest.approx(hbf_ns)
-    assert float(row["tpot_hbf_est_ns"]) == pytest.approx(float(row["gpu_ns"]) + hbf_ns)
+    staged_bytes = sum(stats["cls_counts"].values()) * geometry["page_bytes"]
+    assert float(row["hbm_staging_write_bytes"]) == staged_bytes
     meta = json.loads((output / "meta.json").read_text())["system"]
     assert meta["hbf_timing"] == "hbfsim" and meta["all_stacks"] and meta["analysis_batch"] == 4
     assert meta["weights_in_trace"]
 
     from hbf.ext.system import main as system_main
     replayed = system_main([str(output), "--output", str(tmp_path / "replayed")])
+    staged_ns = staged_bytes / replayed.context["gpu"].bandwidth * 1e9
+    assert float(row["tpot_hbf_est_ns"]) == pytest.approx(float(row["gpu_ns"]) + hbf_ns + staged_ns)
+    with (output / "layers.csv").open(newline="") as stream:
+        first = next(csv.DictReader(stream))
+    with (output / "batches.csv").open(newline="") as stream:
+        first_batch = next(csv.DictReader(stream))
+    assert float(first_batch["hbfsim_weight_ns"]) == float(first_batch["hbfsim_ns"]) > 0
+    weight_ns = float(first["hbfsim_weight_ns"])
+    assert 0 < weight_ns < float(first["hbfsim_ns"])
+    assert replayed.layers[0]["hbf_pre_read_est_ns"] == pytest.approx(weight_ns)
     assert replayed.steps[0]["tpot_hbf_est_ns"] == pytest.approx(float(row["tpot_hbf_est_ns"]))
 
 

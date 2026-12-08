@@ -46,7 +46,7 @@ from random import Random
 import numpy as np
 
 from ...config_options import cli_option, comma_ints, validate_choices
-from ...device.address import block_and_page, join_stacks, place
+from ...device.address import block_and_page, join_stacks, place, split_stacks
 from ..trace.synthetic import share
 from ..trace.tokens import Access
 from .layouts import LAYOUTS, Layout
@@ -822,7 +822,16 @@ class Segments(Placer):
         self.intra_parts = self.parts // self.cfg.stacks if (
             self.cfg.stacks > 1 and self.spec.stack_policy == "per_request"
         ) else self.parts
-        self.intra_cfg = self.cfg if self.banks == self.cfg.units else _PartitionCfg(self.cfg, self.banks)
+        self.partition_capacity = None
+        if self.spec.stack_policy == "per_request":
+            rows = self.cfg.stack_capacity_pages // self.cfg.units
+            full = rows * self.banks
+            tail = full + np.arange(self.banks)
+            self.partition_capacity = [
+                full + int(self._in_partition(p, self.to_lpa(p, tail)).sum()) for p in range(self.parts)
+            ]
+        self.intra_cfg = (self.cfg if self.cfg.stacks == 1 and self.banks == self.cfg.units
+                          else _PartitionCfg(self.cfg, self.banks))
         self.segment = self.banks * self.cfg.pages_per_block
         self.load = [0] * self.parts
         self.owner, self.frontier, self.segments, self.used, self.admitted = {}, {}, {}, {}, {}
@@ -860,35 +869,56 @@ class Segments(Placer):
             return ("packed", self.owner[r], cls)
         return ("dedicated", r, cls)
 
+    def _in_partition(self, p, lpas):
+        stack, local = split_stacks(self.cfg, lpas)
+        return (stack == p // self.intra_parts) & (local < self.cfg.stack_capacity_pages)
+
+    def _mapped_allocation(self, p, start, n):
+        """Check the partition high-water mark and translate new pages before advancing a frontier."""
+        if self.partition_capacity is not None and start + n > self.partition_capacity[p]:
+            raise ValueError(f"Partition {p} exceeds logical capacity ({self.partition_capacity[p]} pages)")
+        lpas = self.to_lpa(p, np.arange(start, start + n, dtype=np.int64))
+        if np.any(lpas >= self.cfg.total_capacity_pages):
+            raise ValueError(f"Partition {p} exceeds logical capacity")
+        if self.partition_capacity is not None and not self._in_partition(p, lpas).all():
+            raise ValueError(f"Partition {p} allocation maps outside its stack")
+        return lpas
+
     def _alloc(self, key, p, n):
-        """Partition-local page indices of the next n pages of frontier ``key`` in partition ``p``."""
+        """Map the next n pages of frontier ``key`` in partition ``p``."""
         if self.spec.allocation == "packed" and self.spec.frontiers == "single":
             start = self.frontier.get(p, 0)
+            lpas = self._mapped_allocation(p, start, n)
             self.frontier[p] = start + n
-            return np.arange(start, start + n, dtype=np.int64)
+            return lpas
         used0 = self.used.get(key, 0)
-        segments = self.segments.setdefault(key, [])
-        while len(segments) * self.segment < used0 + n:
-            segments.append(self.next_segment[p])
-            self.next_segment[p] += 1
-        used = used0 + np.arange(n, dtype=np.int64)
+        segments = self.segments.get(key, [])
+        next_segment = self.next_segment[p]
+        needed = max(0, -(-(used0 + n) // self.segment) - len(segments))
+        reserved = segments + list(range(next_segment, next_segment + needed)) if needed else segments
+        lpas = np.empty(n, dtype=np.int64)
+        pos = 0
+        while pos < n:
+            segment, offset = divmod(used0 + pos, self.segment)
+            count = min(n - pos, self.segment - offset)
+            lpas[pos:pos + count] = self._mapped_allocation(p, reserved[segment] * self.segment + offset, count)
+            pos += count
+        if needed:
+            self.segments[key] = reserved
+            self.next_segment[p] += needed
         self.used[key] = used0 + n
-        return np.asarray(segments, dtype=np.int64)[used // self.segment] * self.segment + used % self.segment
+        return lpas
 
     def _align_frontier(self, key, p, offset):
         """Align frontier ``key`` to a row of ``self.banks`` plus ``offset``, writing padding if needed."""
         if self.spec.allocation == "packed" and self.spec.frontiers == "single":
             start = self.frontier.get(p, 0)
-            aligned = -(-start // self.banks) * self.banks + offset
-            if aligned > start:
-                self.snapshot.write(self.to_lpa(p, np.arange(start, aligned, dtype=np.int64)), "padding")
-            self.frontier[p] = aligned
-            return
-        start = self.used.get(key, 0)
+        else:
+            start = self.used.get(key, 0)
         aligned = -(-start // self.banks) * self.banks + offset
         pad = aligned - start
         if pad > 0:
-            self.snapshot.write(self.to_lpa(p, self._alloc(key, p, pad)), "padding")
+            self.snapshot.write(self._alloc(key, p, pad), "padding")
 
     def _intra_slots(self, active, block_starts, block_ends, layer, head, t, block):
         """Map (layer, head, t, block) to intra-span slot indices and total span."""
@@ -939,8 +969,8 @@ class Segments(Placer):
             return layer, head, t, block, np.zeros(0, dtype=np.int64)
         span, slots = self._intra_slots(active, block_starts, block_ends, layer, head, t, block)
         self._align_frontier(key, p, offset)
+        lpa = self._alloc(key, p, span)
         self.load[p] += span
-        lpa = self.to_lpa(p, self._alloc(key, p, span))
         filled = np.zeros(span, dtype=bool)
         filled[slots] = True
         self.snapshot.kinds["prefill"] += int(filled.sum())
@@ -1019,8 +1049,8 @@ class Segments(Placer):
         p = self.owner[r]
         cls = self._class_of(t)
         key = self._frontier_key(r, cls)
+        lpa = self._alloc(key, p, len(layer))
         self.load[p] += len(layer)
-        lpa = self.to_lpa(p, self._alloc(key, p, len(layer)))
         self.record(r, layer, head, np.full(len(layer), t, dtype=np.int64),
                     np.full(len(layer), block, dtype=np.int64), lpa)
         self.snapshot.write(lpa, "decode")

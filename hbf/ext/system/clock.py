@@ -1,4 +1,5 @@
 """GPU TPOT step clock registered by ``hbf.ext.system`` into ``registry.clocks['tpot']``."""
+import json
 import math
 
 import numpy as np
@@ -6,7 +7,6 @@ import numpy as np
 from ...frontend.weights import resolve_weight_split, weight_pages_and_rounds
 from ...lifetime.clock import StepClock, StepTime, stack_link_floor_ns, stack_read_load
 from ...lifetime.geometry import F1
-from ...lifetime.interference import hbf_gaps
 from .evaluate import SystemOptions, evaluate, resolve_packaging
 
 
@@ -35,12 +35,14 @@ class Clock(StepClock):
             weight_hbf_layers=self.options.weight_hbf_layers,
         )
         page_bytes = getattr(geometry, "page_bytes", 4096)
+        pre_post = zip(self.weight_split.layer_hbf_pre_bytes, self.weight_split.layer_hbf_post_bytes)
         weight_pr = [
-            weight_pages_and_rounds(b, stacks=self.stacks, banks=self.banks, page_bytes=page_bytes)
-            for b in self.weight_split.layer_hbf_bytes
+            [weight_pages_and_rounds(b, stacks=self.stacks, banks=self.banks, page_bytes=page_bytes)
+             for b in phases]
+            for phases in pre_post
         ]
-        self._weight_layer_pages = tuple(p for p, _ in weight_pr)
-        self._weight_layer_rounds = tuple(r for _, r in weight_pr)
+        self._weight_layer_pages = tuple(sum(p for p, _ in phases) for phases in weight_pr)
+        self._weight_layer_rounds = tuple(sum(r for _, r in phases) for phases in weight_pr)
         self.layer_ns, self.round_ns, self.balance = layer_ns, round_ns, balance
         self.ratios = dict(ratios or {})
         self.selection, self.kv_format = selection, kv_format
@@ -107,15 +109,13 @@ class Clock(StepClock):
         result = evaluate(rows, self.model, self.gpu, self.options, meta)
         return result.steps[0], result.layers
 
-    def _gaps(self, row, layers, h):
-        """Per-layer HBF idle gaps of one step; the TPOT not covered by reads and gaps goes to layer 0."""
+    def _gaps(self, row):
+        """Continuous idle durations and the decoder layer owning each following read."""
         if not math.isfinite(row["tpot_hbf_est_ns"]):
-            return [math.inf] * len(layers)
-        attn = [x["attn_staged_ns" if self.options.staged else "attn_ns"] for x in layers]
-        gaps = hbf_gaps(h, [x["pre_ns"] for x in layers], attn, [x["post_ns"] for x in layers],
-                        self.options.overlap, self.options.staged)
-        gaps[0] += max(0.0, row["tpot_hbf_est_ns"] - sum(h) - sum(gaps))
-        return gaps
+            return (math.inf,) * self.model.layers, None
+        windows = json.loads(row["hbf_idle_windows_est"])
+        return (tuple(ns for _, ns in windows),
+                tuple(min(phase // 3, self.model.layers - 1) for phase, _ in windows))
 
     def step(self, contexts, partitions=None, partition_banks=None, hbm_tokens=None,
              *, req_stacks=None, stack_policy=None, read_placement=None):
@@ -138,7 +138,8 @@ class Clock(StepClock):
             burst_scale = r.get("burst", 1.0)
             stack_bytes = read_placement.stack_burst_bytes * burst_scale
             max_stack_bytes = stack_bytes.max(axis=1)
-            shared = stack_bytes.sum(axis=1) * multiplier + read_placement.remote_burst_bytes * burst_scale
+            physical = stack_bytes.sum(axis=1)
+            shared = physical * multiplier + read_placement.remote_burst_bytes * burst_scale
         def round_and_share(pages):
             rounds, maximum, total = stack_read_load(
                 pages, partitions, partition_banks, req_stacks, stack_policy,
@@ -168,9 +169,10 @@ class Clock(StepClock):
             if placed_loads is not None:
                 layer_rounds, _, totals = map(tuple, zip(*placed_loads))
                 layer_pages = np.array(totals, dtype=float)
-                for demand, link_bytes in zip(layer_demands, shared):
+                for demand, link_bytes, stage_bytes in zip(layer_demands, shared, physical):
                     demand["kv_link_bytes"] = float(link_bytes / multiplier)
-                link_sig = (totals, tuple(max_stack_bytes), tuple(shared))
+                    demand["kv_staging_bytes"] = float(stage_bytes)
+                link_sig = (totals, tuple(max_stack_bytes), tuple(shared), tuple(physical))
             key = ("L", all_stacks, b, layer_rounds, d_sig, link_sig)
             hit = self.cache.get(key)
             if hit is not None:
@@ -194,7 +196,7 @@ class Clock(StepClock):
                     | layer_demands[l] for l in range(self.model.layers)]
             row, layers = self._evaluate(rows, b, all_stacks)
             h_eff = [x["hbf_est_ns"] for x in layers] if self.weight_split.has_hbf_weights else h
-            gaps = self._gaps(row, layers, h_eff)
+            gaps, gap_layers = self._gaps(row)
             if self.weight_split.has_hbf_weights:
                 eff_rounds = tuple(r_l + w_r for r_l, w_r in zip(layer_rounds, self._weight_layer_rounds))
                 w_pages_mean = sum(self._weight_layer_pages) / len(self._weight_layer_pages)
@@ -203,8 +205,9 @@ class Clock(StepClock):
                 eff_rounds = layer_rounds
                 eff_pages_mean = float(layer_pages.mean())
             out = StepTime(row["tpot_hbf_est_ns"], row["gpu_ns"], row["tpot_hbm_ns"],
-                           sum(h_eff) / len(h_eff), tuple(gaps), eff_pages_mean,
-                           max(eff_rounds) if eff_rounds else 0, b, eff_rounds)
+                           sum(h_eff) / len(h_eff), gaps, eff_pages_mean,
+                           max(eff_rounds) if eff_rounds else 0, b, eff_rounds,
+                           gap_layers=gap_layers, gap_layer_count=self.model.layers)
             self.cache[key] = out
             return out
         per_req = geo.per_request_row_pages(hbf_ctx) * share
@@ -217,7 +220,7 @@ class Clock(StepClock):
         if placed_loads is not None:
             rounds, _, pages = placed_loads[0]
             st_b, tot_b = max_stack_bytes[0], shared[0]
-            link_sig = (pages, st_b, tot_b)
+            link_sig = (pages, st_b, tot_b, physical[0])
         key = (all_stacks, b, rounds) + tuple(int(round(math.log1p(d[k]) * 200)) for k in sorted(d)) + link_sig
         hit = self.cache.get(key)
         if hit is not None:
@@ -230,11 +233,12 @@ class Clock(StepClock):
             ))
         if placed_loads is not None:
             d["kv_link_bytes"] = tot_b / multiplier
+            d["kv_staging_bytes"] = physical[0]
         rows = [{"step": 0, "layer": layer, "est_ns": est, "bound_ns": rounds * self.read_ns} | d
                 for layer in range(self.model.layers)]
         row, layers = self._evaluate(rows, b, all_stacks)
         h = [x["hbf_est_ns"] for x in layers] if self.weight_split.has_hbf_weights else [est] * len(layers)
-        gaps = self._gaps(row, layers, h)
+        gaps, gap_layers = self._gaps(row)
         if self.weight_split.has_hbf_weights:
             eff_rounds = rounds + max(self._weight_layer_rounds, default=0)
             w_pages_mean = sum(self._weight_layer_pages) / len(self._weight_layer_pages)
@@ -244,7 +248,7 @@ class Clock(StepClock):
             eff_rounds = rounds
             eff_pages = pages
             h_mean = est
-        out = StepTime(row["tpot_hbf_est_ns"], row["gpu_ns"], row["tpot_hbm_ns"], h_mean, tuple(gaps),
-                       eff_pages, eff_rounds, b)
+        out = StepTime(row["tpot_hbf_est_ns"], row["gpu_ns"], row["tpot_hbm_ns"], h_mean, gaps,
+                       eff_pages, eff_rounds, b, gap_layers=gap_layers, gap_layer_count=self.model.layers)
         self.cache[key] = out
         return out

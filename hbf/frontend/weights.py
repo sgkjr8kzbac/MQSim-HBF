@@ -285,11 +285,10 @@ class WeightLayout:
         }
 
 
-def _weight_chunk(cfg, step: int, layer: int, lpas: np.ndarray, *, sb_offset: int = 0) -> LayerChunk:
+def _weight_chunk(cfg, step: int, layer: int, lpas: np.ndarray) -> LayerChunk:
     if not len(lpas):
         return LayerChunk(step=step, layer=layer)
-    return page_chunk(cfg, step, layer, lpas, "R", "weight",
-                      subbatch=sb_offset + np.arange(len(lpas), dtype=np.int64) // cfg.batch_pages)
+    return page_chunk(cfg, step, layer, lpas, "R", "weight")
 
 
 def weight_chunks(cfg, layout: WeightLayout, steps, *, include_lm_head: bool = True,
@@ -326,11 +325,11 @@ def _max_local_lpa(cfg, trace: AddressTrace) -> int:
     return top
 
 
-def _merge_chunk(cfg, base: LayerChunk, weight_lpas: np.ndarray) -> LayerChunk:
+def _merge_chunk(cfg, base: LayerChunk, weight_lpas: np.ndarray, *, weights_first=False) -> LayerChunk:
     if not len(weight_lpas):
         return base
     if not len(base):
-        w = _weight_chunk(cfg, base.step, base.layer, weight_lpas, sb_offset=0)
+        w = _weight_chunk(cfg, base.step, base.layer, weight_lpas)
         return LayerChunk(
             step=base.step, layer=base.layer,
             subbatch=w.subbatch, request=w.request, op=w.op, lpa=w.lpa,
@@ -340,19 +339,25 @@ def _merge_chunk(cfg, base: LayerChunk, weight_lpas: np.ndarray) -> LayerChunk:
             attended_elements=base.attended_elements, hbf_elements=base.hbf_elements,
             dequant_ops=base.dequant_ops, tensor_tokens=base.tensor_tokens,
         )
-    sb_off = int(base.subbatch.max()) + 1
-    w = _weight_chunk(cfg, base.step, base.layer, weight_lpas, sb_offset=sb_off)
+    w = _weight_chunk(cfg, base.step, base.layer, weight_lpas)
+    first, second = (w, base) if weights_first else (base, w)
+    sb_off = int(first.subbatch.max()) + 1
+    burst_mask = None
+    if base.burst_mask is not None:
+        weight_mask = np.zeros(len(w), dtype=np.uint64)
+        burst_mask = np.concatenate((weight_mask, base.burst_mask) if weights_first else (base.burst_mask, weight_mask))
     return LayerChunk(
         step=base.step,
         layer=base.layer,
-        subbatch=np.concatenate([base.subbatch, w.subbatch]),
-        request=np.concatenate([base.request, w.request]),
-        op=np.concatenate([base.op, w.op]),
-        lpa=np.concatenate([base.lpa, w.lpa]),
-        useful_bytes=np.concatenate([base.useful_bytes, w.useful_bytes]),
-        burst_bytes=np.concatenate([base.burst_bytes, w.burst_bytes]),
-        burst_runs=np.concatenate([base.burst_runs, w.burst_runs]),
-        cls=np.concatenate([base.cls, w.cls]),
+        subbatch=np.concatenate([first.subbatch, second.subbatch + sb_off]),
+        request=np.concatenate([first.request, second.request]),
+        op=np.concatenate([first.op, second.op]),
+        lpa=np.concatenate([first.lpa, second.lpa]),
+        useful_bytes=np.concatenate([first.useful_bytes, second.useful_bytes]),
+        burst_bytes=np.concatenate([first.burst_bytes, second.burst_bytes]),
+        burst_runs=np.concatenate([first.burst_runs, second.burst_runs]),
+        burst_mask=burst_mask,
+        cls=np.concatenate([first.cls, second.cls]),
         hbm_bytes=base.hbm_bytes,
         attended_tokens=base.attended_tokens,
         attended_elements=base.attended_elements,
@@ -460,7 +465,7 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
 
 
 def attach_read_weights(cfg, meta, chunks, model, *, weights, weight_hbf_frac=None, weight_hbf_layers=None):
-    """Attach resident weights to a read-only layer stream that covers every model layer."""
+    """Prepend the layer-wide weight phase to each read-only device layer."""
     segment_pages = cfg.units * cfg.pages_per_block
     kv_top = _max_local_lpa(cfg, AddressTrace(meta, []))
     base_local = -(-kv_top // segment_pages) * segment_pages
@@ -472,7 +477,7 @@ def attach_read_weights(cfg, meta, chunks, model, *, weights, weight_hbf_frac=No
 
     def with_weights():
         for chunk in chunks:
-            yield _merge_chunk(cfg, chunk, layout.layer_lpas(chunk.layer))
+            yield _merge_chunk(cfg, chunk, layout.layer_lpas(chunk.layer), weights_first=True)
             if chunk.layer == model.layers - 1 and layout.lm_head_page_count:
                 yield _weight_chunk(cfg, chunk.step, model.layers, layout.lm_head_lpas())
 
