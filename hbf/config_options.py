@@ -1,4 +1,5 @@
 """Register CLI flags and config keys from dataclass option fields."""
+from argparse import BooleanOptionalAction
 from dataclasses import field, fields
 
 _DEFAULT = object()
@@ -28,7 +29,9 @@ def add_options(parser, options, group=None, *, skip=(), defaults_to_none=False)
                 continue
             arg = dict(spec["argument"])
             if defaults_to_none:
-                default = False if arg.get("action") == "store_true" else None
+                default = None
+                if arg.get("action") == "store_true":
+                    arg["action"] = BooleanOptionalAction
             else:
                 default = option.default if spec["default"] is _DEFAULT else spec["default"]
                 if callable(default):
@@ -77,7 +80,7 @@ def option_overrides(args, options, fallback=None, *, skip=()):
             continue
         raw = getattr(args, flag, None)
         if spec["argument"].get("action") == "store_true":
-            value = bool(raw or base.get(option.name, option.default))
+            value = bool(raw) if raw is not None else bool(base.get(option.name, option.default))
         elif raw is not None:
             value = spec["parse"](raw) if spec["parse"] is not None else raw
         else:

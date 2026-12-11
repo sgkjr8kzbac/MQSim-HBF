@@ -4,6 +4,7 @@ import json
 import math
 import os
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -267,7 +268,7 @@ def _parse_device_overrides(device):
     """Parse ``device`` flag sequence or mapping into ``(topology, kwargs)`` for ``device.config.load``."""
     topology = "ocp"
     overrides = {}
-    if isinstance(device, dict):
+    if isinstance(device, Mapping):
         overrides = dict(device)
         topology = overrides.pop("topology", topology)
         return topology, overrides
@@ -398,7 +399,8 @@ def calibrate(directory, model, gpu="b200", kv_format="bf16", *, mode="dense", g
     cfg = load_cfg(topology, **overrides)
     batches = tuple(batches or calibration_batches(model, kv_format, context, kv_spec=kv_spec, banks=cfg.units))
     inputs = {"model": model, "gpu": gpu, "format": kv_format, "mode": mode, "generation": generation or {},
-              "context": context, "batches": list(batches), "device": list(device), "policy": policy,
+              "context": context, "batches": list(batches),
+              "device": dict(device) if isinstance(device, Mapping) else list(device), "policy": policy,
               "partition": partition, "snapshot_batch": snapshot_batch, "version": 5}
     if kv_spec:
         inputs["kv_spec"] = kv_spec

@@ -2,6 +2,7 @@
 import math
 from copy import copy
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -24,14 +25,34 @@ def validate_lifetime_policy(geometry, policy):
                          "Use a sliding window on HBM or select another allocation policy.")
 
 
-def row_burst_bytes(tokens, tpp, token_bytes):
-    """Host burst bytes for a row packed across complete pages and a final partial page."""
+@lru_cache(maxsize=128)
+def _burst_profile(tpp, token_bytes, useful_token_bytes):
+    """Cumulative union of burst chunks and overlap at each token boundary."""
+    starts = np.arange(tpp) * token_bytes // BURST_BYTES
+    ends = -(-(np.arange(tpp) * token_bytes + useful_token_bytes) // BURST_BYTES)
+    previous = np.r_[0, ends[:-1]]
+    counts = np.r_[0, np.cumsum(ends - np.maximum(starts, previous))]
+    overlap = np.r_[np.maximum(0, previous - starts), 0]
+    return counts, overlap
+
+
+def _page_bursts(lo, hi, tpp, token_bytes, useful_token_bytes):
+    counts, overlap = _burst_profile(tpp, token_bytes, useful_token_bytes)
+    lo, hi = np.clip(lo, 0, tpp), np.clip(hi, 0, tpp)
+    return np.where(hi > lo, counts[hi] - counts[lo] + overlap[lo], 0)
+
+
+def row_burst_bytes(tokens, tpp, token_bytes, useful_token_bytes=None):
+    """Host bursts per page, covering each token's payload within its row stride."""
     full, rem = np.divmod(tokens, tpp)
+    if useful_token_bytes is not None and useful_token_bytes < token_bytes:
+        counts, _ = _burst_profile(tpp, token_bytes, useful_token_bytes)
+        return (full * counts[tpp] + counts[rem]) * BURST_BYTES
     bursts_per_page = -(-(tpp * token_bytes) // BURST_BYTES)
     return (full * bursts_per_page - (-(rem * token_bytes) // BURST_BYTES)) * BURST_BYTES
 
 
-def shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, token_bytes):
+def shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, token_bytes, useful_token_bytes=None):
     """Media pages and host burst bytes read from the completed pages of a shared extent."""
     start_page = np.maximum(np.maximum(stored_lo // tpp, first // tpp), lo // tpp)
     stop_page = np.minimum(stored_hi // tpp, -(-hi // tpp))
@@ -40,6 +61,12 @@ def shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, token_bytes):
     # granularity at each edge while leaving the media count at whole pages.
     first_offset = np.maximum(0, lo - start_page * tpp)
     last_limit = np.minimum(tpp, hi - (stop_page - 1) * tpp)
+    if useful_token_bytes is not None and useful_token_bytes < token_bytes:
+        def chunks(start, stop):
+            return _page_bursts(start, stop, tpp, token_bytes, useful_token_bytes)
+        bursts = np.where(pages == 1, chunks(first_offset, last_limit),
+                          chunks(first_offset, tpp) + (pages - 2) * chunks(0, tpp) + chunks(0, last_limit))
+        return pages, np.where(pages > 0, bursts * BURST_BYTES, 0)
     first_skipped = first_offset * token_bytes // BURST_BYTES
     last_used = -(-(last_limit * token_bytes) // BURST_BYTES)
     bursts_per_page = -(-(tpp * token_bytes) // BURST_BYTES)
@@ -174,7 +201,7 @@ class Geometry:
 
     def per_request_burst_bytes(self, ctx):
         """Host bytes by layer and request, with one representative row for uniform layers."""
-        return (self.heads * sum(row_burst_bytes(self._tokens(spec, ctx), tpp, spec.token_bytes)
+        return (self.heads * sum(row_burst_bytes(self._tokens(spec, ctx), tpp, spec.token_bytes, spec.useful_token_bytes)
                                  for spec, tpp in zip(self.hbf, self.tpp)))[None, :]
 
     def shared_prefix_read_load(self, ctx, first, end):
@@ -184,7 +211,8 @@ class Geometry:
         for spec, tpp in zip(self.hbf, self.tpp):
             lo, hi = self.window(spec, ctx)
             stored_lo, stored_hi = self.window(spec, end)
-            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, spec.token_bytes)
+            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, spec.token_bytes,
+                                            spec.useful_token_bytes)
             pages += self.heads * sensed
             bursts += self.heads * wire
         return pages[None, :], bursts[None, :]
@@ -221,7 +249,7 @@ class Geometry:
             tok_sum = float(np.sum(tokens))
             if spec.tier == "hbf":
                 tpp = self.page_bytes // spec.token_bytes
-                burst += float(np.sum(row_burst_bytes(tokens, tpp, spec.token_bytes)))
+                burst += float(np.sum(row_burst_bytes(tokens, tpp, spec.token_bytes, spec.useful_token_bytes)))
                 hbm += extra * spec.token_bytes
             else:
                 hbm += tok_sum * spec.token_bytes

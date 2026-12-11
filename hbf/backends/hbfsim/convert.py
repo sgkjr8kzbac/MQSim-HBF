@@ -568,6 +568,13 @@ def _iter_trace_batches(cfg, chunks, conversion, step_interval, read_bytes, read
         if read_only and np.any(ops == "W"):
             raise ValueError("HBFSim streaming requires a read-only trace")
 
+        if np.any(ops == "W"):
+            # Gathering repeated IDs can move a read across a dependent write.
+            sb_runs = sbs[np.r_[True, sbs[1:] != sbs[:-1]]]
+            if len(np.unique(sb_runs)) != len(sb_runs):
+                raise ValueError("Chunks containing writes require contiguous subbatch IDs; "
+                                 "regrouping noncontiguous IDs could reorder read/write dependencies")
+
         for tag, cnt in _class_counts(cls_arr):
             counts[tag] = counts.get(tag, 0) + cnt
 

@@ -111,7 +111,7 @@ def sim_report_lines(rows, config, calibrations=()):
     if config.get("prefill", "disaggregated") != "disaggregated":
         extras.append(f"prefill `{config['prefill']}`")
     if config.get("pre_open"):
-        extras.append("预开段 `--pre-open`")
+        extras.append("理想化预开段 `--pre-open`：假设非 replay 擦除隐藏于 M5 关键路径之外，未验证空闲窗口调度")
     if config.get("separate_prefix"):
         extras.append("前缀独立前沿 `--separate-prefix`")
     if config.get("weights", "hbm") != "hbm":

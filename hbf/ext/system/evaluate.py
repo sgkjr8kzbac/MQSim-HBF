@@ -1285,6 +1285,8 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
                 idle_by_layer[min(phase // 3, len(rows) - 1)] += duration
             gaps[kind] = idle_by_layer
             waits[kind] = per_layer or [None] * len(rows)
+            # Layer-only wait share: total excludes step-level overhead and the
+            # HBM bandwidth floor included in TPOT.
             if total and math.isfinite(total):
                 wait_share[kind] = wait / total
             elif wait == 0:

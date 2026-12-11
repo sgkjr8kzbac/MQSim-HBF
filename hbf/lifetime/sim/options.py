@@ -71,7 +71,9 @@ class SimOptions:
                                           help="M5 average-rate or timed-arrival prefill writes")
     prefill_transfer_gb_s: float | None = cli_option(None, group="sim", type=float, omit_default=True,
                                                      help="KV transfer GB/s for disaggregated timed prefill")
-    pre_open: bool = cli_option(False, group="sim", action="store_true", help="pre-open free segments in idle time")
+    pre_open: bool = cli_option(False, group="sim", action="store_true",
+                                help="idealized ablation: assume non-replay erases are hidden off the M5 "
+                                     "critical path; idle-window scheduling is not verified")
     separate_prefix: bool = cli_option(False, group="sim", action="store_true",
                                        help="use a separate shared-prefix write frontier")
     lifetime_bucket: str = cli_option("none", group="sim", choices=LIFETIME_BUCKETS,

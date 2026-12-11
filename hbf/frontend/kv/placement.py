@@ -46,7 +46,7 @@ from random import Random
 import numpy as np
 
 from ...config_options import cli_option, comma_ints, validate_choices
-from ...device.address import block_and_page, join_stacks, place, split_stacks
+from ...device.address import block_and_page, join_stack, join_stacks, place, split_stack, split_stacks
 from ..trace.synthetic import share
 from ..trace.tokens import Access
 from .layouts import LAYOUTS, Layout
@@ -449,13 +449,22 @@ class PageTableLayout(Layout):
         if len(written):
             real_span = max(real_span, int(written.max()) + 1)
         self._real_span = real_span
+        self._prefix_cfg = cfg
         self._prefix_stride = 0
         self.span = real_span
         if spec.prefix_reads == "per_request" and spec.prefix_tokens > 0 and self.snapshot.prefix_pages > 0:
             max_rank = int(self.snapshot.prefix_ranks.max()) if self.snapshot.prefix_ranks is not None else 0
             if max_rank > 0:
-                self._prefix_stride = -(-real_span // cfg.units) * cfg.units
-                self.span = real_span + max_rank * self._prefix_stride
+                physical = np.r_[table[table >= 0], written]
+                stacks, local = split_stacks(cfg, physical)
+                self._prefix_local_span = int(local.max()) + 1
+                # A full local row preserves the intra-stack bank mapping. Join
+                # back onto the original stack for every interleave mode.
+                self._prefix_stride = -(-self._prefix_local_span // cfg.units) * cfg.units
+                virtual = local + max_rank * self._prefix_stride
+                if virtual.max() >= cfg.stack_capacity_pages // cfg.units * cfg.units:
+                    raise ValueError("Shared prefix virtual copies exceed full-row stack capacity")
+                self.span = max(real_span, int(join_stacks(cfg, stacks, virtual).max()) + 1)
         if self.span > 0:
             cfg.lba(self.base + self.span - 1)
         self._keys = None
@@ -542,7 +551,8 @@ class PageTableLayout(Layout):
             ranks = self.snapshot.prefix_ranks[r]
             is_pref = (ranks > 0) & (block < self.snapshot.prefix_blocks[r, t_arr])
             if is_pref.any():
-                lpa = np.where(is_pref, lpa + ranks * self._prefix_stride, lpa)
+                stack, local = split_stacks(self._prefix_cfg, lpa[is_pref])
+                lpa[is_pref] = join_stacks(self._prefix_cfg, stack, local + ranks[is_pref] * self._prefix_stride)
         return self.base + lpa
 
     def decode(self, lpa):
@@ -553,8 +563,10 @@ class PageTableLayout(Layout):
             for coords, val in zip(map(tuple, index.tolist()), table[table >= 0].tolist()):
                 self._keys.setdefault(val, coords)
         offset = lpa - self.base
-        if self._prefix_stride and offset >= self._real_span:
-            rank, phys = divmod(offset, self._prefix_stride)
+        stack, local = split_stack(self._prefix_cfg, offset)
+        if self._prefix_stride and local >= self._prefix_local_span:
+            rank, phys = divmod(local, self._prefix_stride)
+            phys = join_stack(self._prefix_cfg, stack, phys)
             owner_r, layer, h, t, block = self._keys[phys]
             group = owner_r % self.spec.prefix_groups
             members = [idx for idx in range(len(self.spec.requests)) if idx % self.spec.prefix_groups == group]

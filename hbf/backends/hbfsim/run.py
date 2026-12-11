@@ -44,6 +44,7 @@ DEFAULT_OOB_BYTES = 224
 RESOLVED_REPLAY_SETTINGS = frozenset({
     "hbf-stacks", "hbf-channels", "hbf-dies-per-channel", "hbf-planes-per-die",
     "hbf-blocks-per-plane", "hbf-pages-per-block", "hbf-page-size", "hbf-speed-grade",
+    "hbf-capacity-gb", "hbf-capacity-bytes", "hbf-capacity-ratio",
     "hbf-mapping-mode", "hbf-zone-size-blocks", "hbf-die-blocking", "hbf-initial-free-blocks-erased",
 })
 # Frozen HBFSim fine-v1 frontend overlay (configs/overlays/hbf/frontend/fine-v1.cfg).
@@ -79,7 +80,10 @@ def write_config(
 ) -> HbfSimGeometry:
     """Generate a matching raw-physical config with optional device timing overrides."""
     _check_page_geometry(cfg, geom)
-    geom = hbfsim_geometry(cfg, speed_grade=speed_grade) if geom is None else geom
+    expected = hbfsim_geometry(cfg, speed_grade=speed_grade)
+    if geom is not None and geom != expected:
+        raise ValueError(f"HBFSim geometry {geom!r} differs from the configured {expected!r}")
+    geom = expected
     settings = {}
     for raw_key, raw_value in (overrides or {}).items():
         key = raw_key.strip()
@@ -138,8 +142,8 @@ def write_config(
     if fine_v1:
         kv.update(FINE_V1_OVERLAY)
     for key, value in settings.items():
-        if key in RESOLVED_REPLAY_SETTINGS and value.strip() != str(kv[key]):
-            raise ValueError(f"Cannot override {key}={value!r}: replay resolved {kv[key]!r}. "
+        if key in RESOLVED_REPLAY_SETTINGS and (key not in kv or value.strip() != str(kv[key])):
+            raise ValueError(f"Cannot override {key}={value!r}: replay resolved {kv.get(key, 'device geometry')!r}. "
                              "Set the device geometry or the corresponding replay option before conversion.")
         kv[key] = value
     path = Path(path)
@@ -807,6 +811,7 @@ def simulate_batches(
         cfg,
         cfg_path,
         geom=geom,
+        speed_grade=geom.speed_grade,
         die_blocking=die_blocking,
         match_core_bw=match_core_bw,
         initial_free_blocks_erased=initial_free_blocks_erased,

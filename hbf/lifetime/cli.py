@@ -448,15 +448,23 @@ def _simulation_run(directory, config):
             values = {option.name: config[option.name] for option in fields(SimOptions) if option.name in config}
             options = SimOptions(**(values | {"x": x, "share": share, "pe_limits": tuple(config["pe_limits"])}))
             sim = simulate(geometry, clock, sim_workload, device, options, model=model, gpu=config["gpu"])
-            try:  # the closed form at the same settings, for comparison
-                ref = analytic(geometry, clock, workload, device, policy=config["policy"], x_values=(x,),
-                               pe_limits=config["pe_limits"], share=share, hot=config["hot"],
-                               retention_s=config["retention_s"], prefix_reads=config["prefix_reads"],
-                               t_prog=config["t_prog"], t_bers=config["t_bers"], m5=config["m5"],
-                               suspend_ns=config["suspend_ns"], block_unit=config["block_unit"],
-                               stacks=config["stacks"], align=config["align"], retain_kv=options.retain_kv)[0]
-            except (ValueError, ZeroDivisionError, TypeError):
-                ref = {}
+            # The closed form has no HBF weight capacity or refresh accounting.
+            # An unspecified split assigns half the weights to HBF.
+            hbf_weights = options.weights != "hbm" and (
+                options.weights == "hbf" or (options.weight_hbf_layers or 0) > 0
+                or (options.weight_hbf_frac or 0) > 0
+                or (options.weight_hbf_layers is None and options.weight_hbf_frac is None))
+            ref = {}
+            if not hbf_weights:
+                try:
+                    ref = analytic(geometry, clock, workload, device, policy=config["policy"], x_values=(x,),
+                                   pe_limits=config["pe_limits"], share=share, hot=config["hot"],
+                                   retention_s=config["retention_s"], prefix_reads=config["prefix_reads"],
+                                   t_prog=config["t_prog"], t_bers=config["t_bers"], m5=config["m5"],
+                                   suspend_ns=config["suspend_ns"], block_unit=config["block_unit"],
+                                   stacks=config["stacks"], align=config["align"], retain_kv=options.retain_kv)[0]
+                except (ValueError, ZeroDivisionError, TypeError):
+                    ref = {}
             key = {"model": model.name, "format": kv_format, "mode": config["mode"], "read_share": share}
             rows.append(key | sim.result | {name: ref.get(name[len("analytic_"):]) for name in
                                             ("analytic_avg_pec_per_day", "analytic_refresh_to_kv",

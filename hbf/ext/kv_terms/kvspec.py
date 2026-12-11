@@ -950,7 +950,8 @@ class KVGeometry:
         bursts = np.zeros((self.layers, len(ctx)), dtype=float)
         for entry in self._hbf_entries:
             lo, hi = _combined_bounds(entry.spec.window, entry.group_window, ctx)
-            wire = entry.heads * row_burst_bytes(hi - lo, entry.tpp, entry.spec.token_bytes)
+            wire = entry.heads * row_burst_bytes(hi - lo, entry.tpp, entry.spec.token_bytes,
+                                                entry.spec.useful_token_bytes)
             for layer in entry.layers if entry.reuse == "hbf" else entry.stored_layers:
                 bursts[layer] += wire
         return bursts
@@ -963,7 +964,8 @@ class KVGeometry:
         for entry in self._hbf_entries:
             lo, hi = _combined_bounds(entry.spec.window, entry.group_window, ctx)
             stored_lo, stored_hi = _combined_bounds(entry.spec.window, entry.group_window, end)
-            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, first, entry.tpp, entry.spec.token_bytes)
+            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, first, entry.tpp, entry.spec.token_bytes,
+                                            entry.spec.useful_token_bytes)
             for layer in entry.layers if entry.reuse == "hbf" else entry.stored_layers:
                 pages[layer] += entry.heads * sensed
                 bursts[layer] += entry.heads * wire
@@ -1031,7 +1033,8 @@ class KVGeometry:
                     hbm += e.heads * tail * e.spec.token_bytes
                 on_hbf = e.tier == "hbf" and not (l in e.consumer_layers and e.reuse == "hbm")
                 if on_hbf:
-                    burst += e.heads * float(np.sum(row_burst_bytes(tokens, e.tpp, e.spec.token_bytes)))
+                    burst += e.heads * float(np.sum(row_burst_bytes(tokens, e.tpp, e.spec.token_bytes,
+                                                                   e.spec.useful_token_bytes)))
                     if l in e.copy_layers:
                         copy_writes += e.heads * tok_sum * e.spec.useful_token_bytes
                     if e.spec.role == "data":
