@@ -164,6 +164,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.max_average_extra = 0.0
         self.guard = False
         self.pending_reads = False
+        self.pending_read_upper = 0.0
         self.drops = 0  # bumps whenever live data dies or moves (retry point of a stalled admission)
         self.blocked = None
         self.m5_extra = self.m5_extra_die = self.m5_extra_bank = 0.0
@@ -383,6 +384,14 @@ class Simulator(_StorageMixin, _OpsMixin):
 
     def _read_limit(self, n):
         """Find the earliest threshold at any bank with live reads."""
+        if n <= 1:
+            return n
+        max_scale = max(self.read_scale, self.weight_read_scale if self.weight_entries else 0.0)
+        mult = 2 if self.opt.prefix_mode != "none" else 1
+        upper_rate = (self.n_running * mult + len(self.weight_entries)) * max_scale * self.dev.pages_per_block
+        if float(self.reads.max()) + self.pending_read_upper + n * upper_rate < self.opt.x:
+            return n
+        self._flush_reads()
         rates, edges = self._rates()
         read = rates > 0
         if edges:
@@ -514,6 +523,9 @@ class Simulator(_StorageMixin, _OpsMixin):
                             seen_cs.add((be, req_st))
                             self.n["cross_stack_read_pages"] += k * float(self.e_pages[be])
         self.pending_reads = True
+        max_scale = max(self.read_scale, self.weight_read_scale if self.weight_entries else 0.0)
+        mult = 2 if self.opt.prefix_mode != "none" else 1
+        self.pending_read_upper += k * (len(on) * mult + len(self.weight_entries)) * max_scale * self.dev.pages_per_block
         self.sl_ctx[on] = ctx1
         self.sl_gen[on] += k
         observed = max(0.0, self.t - max(self.warmup, start))
@@ -564,14 +576,15 @@ class Simulator(_StorageMixin, _OpsMixin):
         for e in np.flatnonzero((self.e_state == IDLE) & (self.e_ttl <= self.t)).tolist():
             if self.e_state[e] == IDLE:
                 self._kill(e)
-        self._flush_reads()
-        for s in np.flatnonzero(self.reads >= o.x * (1 - 1e-9)).tolist():
-            if self.reads[s] < o.x * (1 - 1e-9):
-                continue
-            if self.live[s] > EPS:
-                self._refresh(s, "refresh_rd")
-            elif self.state[s] == OPEN and self.owner[s] == -1:
-                self._close(s)  # blocks past X take no new data
+        if float(self.reads.max()) + self.pending_read_upper >= o.x * (1 - 1e-9):
+            self._flush_reads()
+            for s in np.flatnonzero(self.reads >= o.x * (1 - 1e-9)).tolist():
+                if self.reads[s] < o.x * (1 - 1e-9):
+                    continue
+                if self.live[s] > EPS:
+                    self._refresh(s, "refresh_rd")
+                elif self.state[s] == OPEN and self.owner[s] == -1:
+                    self._close(s)  # blocks past X take no new data
         if o.retention_s:
             n = self.c_count
             due = self.c_v[:n] & (self.c_t[:n] + o.retention_s <= self.t)
@@ -749,7 +762,6 @@ class Simulator(_StorageMixin, _OpsMixin):
             return None
         self._advance(on, n, scheduled, start)
         self._staging()
-        self._flush_reads()
         for slot in on[self.sl_ctx[on] >= self.sl_end[on]].tolist():
             self._complete(slot)
         self._flush_decode()
@@ -829,6 +841,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self.vllm_dirty = False
             stranded_frac = self.vllm_stranded
             stranded_pages = stranded_frac * self.vllm.ids * self.vllm.pages_per_id * self.geo.layers
+        self._flush_reads()
         row = {"t_s": self.t, "running": self.n_running, "queued": len(self.queue),
                "sum_context": int(self.sl_ctx[on].sum()),
                "tpot_ms": step.tpot_ns / 1e6 if step else None,
@@ -988,6 +1001,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         }
 
     def segment_rows(self):
+        self._flush_reads()
         rows = []
         for s in range(self.S):
             row = {"segment": s, "partition": int(self.part_of[s]), "state": int(self.state[s]),

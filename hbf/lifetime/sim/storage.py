@@ -222,11 +222,13 @@ class _StorageMixin:
     def _add_read_edge(self, i, lo, hi):
         edges = row_edges(lo, hi, self.row)
         if edges is not None:
-            if i not in self.c_edges:
-                self.c_edges[i] = np.zeros(self.row)
-            add_edges(self.c_edges[i], edges, 1.0)
+            arr = self.c_edges.get(i)
+            if arr is None:
+                arr = self.c_edges[i] = np.zeros(self.row)
+            add_edges(arr, edges, 1.0)
 
     def _trim_runs(self, i, pages, *, newest):
+        self._entry_reads(int(self.c_e[i]))
         runs = self.c_runs[i]
         at = -1 if newest else 0
         while pages > EPS and runs:
@@ -261,6 +263,7 @@ class _StorageMixin:
     def _drop(self, i):
         """Invalidate occupancy row i; returns (entry, pages)."""
         e, s, n = int(self.c_e[i]), int(self.c_s[i]), float(self.c_n[i])
+        self._entry_reads(e)
         self.c_v[i] = False
         self.c_runs.pop(i)
         self.c_edges.pop(i, None)
@@ -427,6 +430,7 @@ class _StorageMixin:
 
     def _write(self, e, n, cause, align=False, *, target_part=None):
         """Append n pages of entry e: per-stack 1/N frontiers for striped multi-stack, or one partition."""
+        self._entry_reads(e)
         if target_part is not None:
             self._write_part(e, int(target_part), n, cause, align=align)
             return
@@ -463,9 +467,13 @@ class _StorageMixin:
     def _read_row(self, i, scale):
         s = int(self.c_s[i])
         self.read_base[s] += self.c_full[i] * scale
-        if i in self.c_edges:
-            corrections = self.read_edges.setdefault(s, np.zeros(self.row))
-            corrections += self.c_edges[i] * scale
+        corr = self.c_edges.get(i)
+        if corr is not None:
+            corrections = self.read_edges.get(s)
+            if corrections is None:
+                self.read_edges[s] = corr * scale
+            else:
+                corrections += corr * scale
         self.reads[s] = self.read_base[s] + (self.read_edges[s].max() if s in self.read_edges else 0.0)
 
     def _read_once(self, e):
@@ -478,38 +486,75 @@ class _StorageMixin:
                 self._read_row(i, self.weight_read_scale)
 
     def _read_load(self, entry_steps):
-        n = self.c_count
-        ce = self.c_e[:n]
-        weight = entry_steps[ce] * self.read_scale
-        if self.weight_entries:
-            is_weight = self.e_kind[ce] == WEIGHT
-            weight[is_weight] = entry_steps[ce[is_weight]] * self.weight_read_scale
-        weight[~self.c_v[:n]] = 0.0
-        base = np.bincount(self.c_s[:n], self.c_full[:n] * weight, self.S)
+        base = np.zeros(self.S)
         partial = {}
-        for i, corrections in self.c_edges.items():
-            if weight[i] > 0:
-                s = int(self.c_s[i])
-                if s not in partial:
-                    partial[s] = np.zeros(self.row)
-                partial[s] += corrections * weight[i]
+        active = np.flatnonzero(entry_steps > 0)
+        if not len(active):
+            return base, partial
+        c_full = self.c_full
+        c_edges = self.c_edges
+        e_rows = self.e_rows
+        read_scale = self.read_scale
+        has_weights = bool(self.weight_entries)
+        e_kind = self.e_kind if has_weights else None
+        w_scale = self.weight_read_scale if has_weights else 0.0
+        for e in active.tolist():
+            scale = w_scale if (has_weights and e_kind[e] == WEIGHT) else read_scale
+            w = float(entry_steps[e]) * scale
+            if w <= 0.0:
+                continue
+            for s, i in e_rows[e].items():
+                full = c_full[i]
+                if full:
+                    base[s] += full * w
+                corr = c_edges.get(i)
+                if corr is not None:
+                    if s not in partial:
+                        partial[s] = corr * w
+                    else:
+                        partial[s] += corr * w
         return base, partial
 
     def _flush_reads(self):
         """Apply completed steps to the banks which supplied those reads."""
         if not self.pending_reads:
+            self.pending_read_upper = 0.0
             return
-        base, partial = self._read_load(self.e_steps)
-        self.read_base += base
-        self.reads += base
-        for s, counts in partial.items():
-            if s in self.read_edges:
-                self.read_edges[s] += counts
-            else:
-                self.read_edges[s] = counts
-            self.reads[s] = self.read_base[s] + self.read_edges[s].max()
-        self.e_steps[:] = 0.0
+        active = np.flatnonzero(self.e_steps > 0)
+        if len(active):
+            c_full = self.c_full
+            c_edges = self.c_edges
+            e_rows = self.e_rows
+            read_scale = self.read_scale
+            read_base = self.read_base
+            read_edges = self.read_edges
+            reads = self.reads
+            has_weights = bool(self.weight_entries)
+            e_kind = self.e_kind if has_weights else None
+            w_scale = self.weight_read_scale if has_weights else 0.0
+            touched = set()
+            for e in active.tolist():
+                scale = w_scale if (has_weights and e_kind[e] == WEIGHT) else read_scale
+                w = float(self.e_steps[e]) * scale
+                if w <= 0.0:
+                    continue
+                for s, i in e_rows[e].items():
+                    full = c_full[i]
+                    if full:
+                        read_base[s] += full * w
+                        reads[s] += full * w
+                    corr = c_edges.get(i)
+                    if corr is not None:
+                        if s not in read_edges:
+                            read_edges[s] = corr * w
+                        else:
+                            read_edges[s] += corr * w
+                        touched.add(s)
+            for s in touched:
+                reads[s] = read_base[s] + read_edges[s].max()
+            self.e_steps[active] = 0.0
         self.pending_reads = False
+        self.pending_read_upper = 0.0
 
     def _entry_reads(self, e):
         steps = self.e_steps[e]
@@ -546,27 +591,52 @@ class _StorageMixin:
 
     def _m5_reader_banks(self, on):
         """Physical banks supplying the private, shared and weight pages for each reader."""
-        readers = []
-        for slot in on.tolist():
-            entries = [int(self.sl_entry[slot]), *self.sl_prefix_blocks[slot], *self.weight_entries]
-            if self.sl_prefix[slot] >= 0:
-                entries.append(int(self.sl_prefix[slot]))
-            banks = np.zeros(self.n_stacks * self.dev.banks, dtype=bool)
+        total_banks = self.n_stacks * self.dev.banks
+        n_parts = self.parts
+        row = self.row
+        part_of = self.part_of
+        e_rows = self.e_rows
+        c_runs = self.c_runs
+        weight_entries = self.weight_entries
+        sl_entry = self.sl_entry
+        sl_prefix = self.sl_prefix
+        sl_prefix_blocks = self.sl_prefix_blocks
+        readers = np.zeros((len(on), total_banks), dtype=bool)
+        for idx, slot in enumerate(on.tolist()):
+            banks = readers[idx]
+            entries = [int(sl_entry[slot])]
+            pb = sl_prefix_blocks[slot]
+            if pb:
+                entries.extend(pb)
+            if weight_entries:
+                entries.extend(weight_entries)
+            pre = int(sl_prefix[slot])
+            if pre >= 0:
+                entries.append(pre)
+            full_parts = [False] * n_parts
+            full_count = 0
             for e in entries:
-                for s, i in self.e_rows[e].items():
-                    start = int(self.part_of[s]) * self.row
-                    span = banks[start:start + self.row]
-                    if span.all():
+                if full_count == n_parts:
+                    break
+                for s, i in e_rows[e].items():
+                    part = int(part_of[s])
+                    if full_parts[part]:
                         continue
-                    for lo, hi in self.c_runs[i]:
-                        if hi - lo >= self.row - EPS:
+                    start = part * row
+                    span = banks[start:start + row]
+                    for lo, hi in c_runs[i]:
+                        if hi - lo >= row - EPS:
                             span[:] = True
+                            full_parts[part] = True
+                            full_count += 1
                             break
-                        first, stop = int(lo) % self.row, math.ceil(hi) - (int(lo) // self.row) * self.row
+                        first, stop = int(lo) % row, math.ceil(hi) - (int(lo) // row) * row
                         span[first:stop] = True
-                        span[:max(0, stop - self.row)] = True
-            readers.append(banks)
-        return np.array(readers)
+                        if stop > row:
+                            span[:stop - row] = True
+                    if full_count == n_parts:
+                        break
+        return readers
 
     # ---- admission and completion ------------------------------------------------------------
     def _partition(self, req):
