@@ -7,6 +7,7 @@ import numpy as np
 from ..config_options import cli_option
 from ..device.address import join_stacks, split_stacks
 from .addrtrace import AddressTrace, LayerChunk, page_chunk
+from .pages import UNATTRIBUTED_REQUEST
 
 WEIGHT_MODES = ("hbm", "hbf", "split")
 
@@ -305,7 +306,7 @@ class WeightLayout:
 def _weight_chunk(cfg, step: int, layer: int, lpas: np.ndarray) -> LayerChunk:
     if not len(lpas):
         return LayerChunk(step=step, layer=layer)
-    return page_chunk(cfg, step, layer, lpas, "R", "weight")
+    return page_chunk(cfg, step, layer, lpas, "R", "weight", request=UNATTRIBUTED_REQUEST)
 
 
 def weight_chunks(cfg, layout: WeightLayout, steps, *, include_lm_head: bool = True,
@@ -318,7 +319,7 @@ def weight_chunks(cfg, layout: WeightLayout, steps, *, include_lm_head: bool = T
     """
     chunks = []
     if prefill_weights and layout.total_pages > 0:
-        chunks.append(page_chunk(cfg, -2, -1, layout.all_lpas(), "W", "weight"))
+        chunks.append(page_chunk(cfg, -2, -1, layout.all_lpas(), "W", "weight", request=UNATTRIBUTED_REQUEST))
     for step in steps:
         for layer in range(layout.model.layers):
             lpas = layout.layer_lpas(layer)
@@ -474,7 +475,7 @@ def attach_weights(cfg, trace: AddressTrace, model, *, weights: str = "hbf",
     out_chunks = []
     if prefill_weights and len(all_trace_lpas) > 0:
         out_chunks.append(page_chunk(cfg, -1, 0, all_trace_lpas.astype(np.int64, copy=False), "W", "weight",
-                                     request=-1))
+                                     request=UNATTRIBUTED_REQUEST))
 
     decode_steps = sorted({ch.step for ch in trace.chunks if ch.step >= 0})
     step_last_layer = {}

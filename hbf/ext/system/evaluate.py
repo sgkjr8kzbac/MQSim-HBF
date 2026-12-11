@@ -20,8 +20,8 @@ from ...lifetime.clock import stack_link_floor_ns
 from ...lifetime.geometry import F1
 from ...models import load_model
 from ...util import _plain, parse_overlap, write_table
-from .aic import (DEFAULT_FRAMEWORK, DEFAULT_VERSION, default_tables_dir, load_aic_tables, model_hbm_decode_attn_ns,
-                  model_layer_post_ns, model_layer_pre_ns, model_lm_head_ns)
+from .aic import (DEFAULT_FRAMEWORK, DEFAULT_VERSION, clear_aic_cache, default_tables_dir, load_aic_tables,
+                  model_hbm_decode_attn_ns, model_layer_post_ns, model_layer_pre_ns, model_lm_head_ns)
 from .gpu import GpuSpec, load_gpu
 
 NS = 1e9
@@ -34,6 +34,7 @@ ROW_KEYS = ("step", "layer", "est_ns", "bound_ns", "burst_bytes", "hbm_bytes", "
             "attended_elements", "kv_link_bytes", "kv_staging_bytes", "weight_burst_bytes",
             "weight_est_ns", "weight_bound_ns", "kv_est_ns", "kv_bound_ns", "page_bytes", "hbm_reuse_write_bytes")
 REQUIRED_ROW_KEYS = ("step", "layer", "bound_ns", "burst_bytes", "attended_tokens")
+AIC_SOURCE_FIELDS = ("aic_commit", "aic_gpu", "aic_framework", "aic_version", "aic_tables_sha256")
 
 
 @dataclass(frozen=True)
@@ -1002,6 +1003,7 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
     bw_scale = (eff_gpu.hbm_bytes_s / gpu.hbm_bytes_s) if gpu.hbm_bytes_s > 0 else 0.0
     use_aic = options.timing == "aic"
     aic_tables = None
+    aic_tables_dir = None
     aic_fallbacks = []
 
     def _record_fallback(reason):
@@ -1014,8 +1016,9 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
                 f"attach={pkg.attach} has 0 HBM stacks (0 GB/s HBM BW); "
                 "AIC tables require HBM stacks, fell back to roofline"
             )
+        aic_tables_dir = Path(options.aic_tables_dir or default_tables_dir()).resolve()
         aic_tables = load_aic_tables(
-            gpu.name, framework=options.aic_framework, version=options.aic_version, tables_dir=options.aic_tables_dir,
+            gpu.name, framework=options.aic_framework, version=options.aic_version, tables_dir=aic_tables_dir,
         )
         if aic_tables is None:
             fw = options.aic_framework or DEFAULT_FRAMEWORK
@@ -1409,6 +1412,8 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
     if use_aic:
         context["timing"] = "aic"
         context["aic_commit"] = aic_tables.commit if aic_tables is not None else None
+        context["aic_tables_dir"] = str(aic_tables_dir)
+        context["aic_tables_sha256"] = aic_tables.tables_sha256 if aic_tables is not None else None
         context["aic_framework"] = (aic_tables.framework if aic_tables is not None
                                     else (options.aic_framework or DEFAULT_FRAMEWORK))
         context["aic_version"] = (aic_tables.version if aic_tables is not None
@@ -1765,6 +1770,14 @@ def check_shape(shape, model, analysis_batch):
                          f"with analysis batch {analysis_batch}")
 
 
+def aic_source_metadata(result):
+    """Resolved AIC provenance for an initial run or a system re-evaluation."""
+    if result.context.get("timing") != "aic":
+        return {}
+    return {key: result.context[key]
+            for key in ("timing", *AIC_SOURCE_FIELDS, "aic_tables_dir", "aic_fallbacks")}
+
+
 def _evaluated_system_metadata(system, result):
     context = result.context
     options = context["options"]
@@ -1784,22 +1797,15 @@ def _evaluated_system_metadata(system, result):
         "base_die_sram_total_mib": context["base_die_sram_mib"],
         "hbf_fits_hbm": context["hbf_fits_hbm"],
     }
-    for field in ("aic_commit", "aic_fallbacks", "weight_hbf_gb", "weight_hbm_gb", "weight_hbf_share"):
+    for field in ("aic_commit", "aic_gpu", "aic_tables_sha256", "aic_fallbacks",
+                  "weight_hbf_gb", "weight_hbm_gb", "weight_hbf_share"):
         saved.pop(field, None)
     if "weight_hbf_gb" in context:
         saved.update(weight_hbf_gb=context["weight_hbf_gb"], weight_hbm_gb=context["weight_hbm_gb"],
                      weight_hbf_share=context["weight_hbf_frac"])
-    if options.timing == "aic":
-        saved["aic_commit"] = context["aic_commit"]
-        if context["aic_gpu"] is not None:
-            saved.update(aic_framework=context["aic_framework"], aic_version=context["aic_version"])
-        if context["aic_fallbacks"]:
-            saved["aic_fallbacks"] = context["aic_fallbacks"]
-    tables_dir = options.aic_tables_dir
-    if tables_dir is None and options.timing == "aic":
-        tables_dir = default_tables_dir()
-    if tables_dir is not None:
-        saved["aic_tables_dir"] = str(Path(tables_dir).resolve())
+    if options.aic_tables_dir is not None:
+        saved["aic_tables_dir"] = str(Path(options.aic_tables_dir).resolve())
+    saved.update(aic_source_metadata(result))
     return saved
 
 
@@ -1901,7 +1907,17 @@ def main(argv=None):
                     row["weight_burst_bytes"] = weight_traffic.get((row["step"], row["layer"]), 0)
         if event_timing:
             event_times = read_event_layer_times(args.run_dir / "layers.csv", layer_rows)
+        if options.timing == "aic":
+            # A separate command must see any changes to the dataset made since the last evaluation.
+            clear_aic_cache()
         result = evaluate(layer_rows, model, gpu, options, system, event_layer_times=event_times)
+        source_override = any(getattr(args, key) is not None
+                              for key in ("gpu", "timing", "aic_framework", "aic_version", "aic_tables_dir"))
+        if options.timing == "aic" and not source_override and "aic_commit" in option_meta:
+            if any(option_meta[key] != result.context[key] for key in AIC_SOURCE_FIELDS if key in option_meta):
+                raise ValueError("AIConfigurator timing source changed since the saved run. "
+                                 "Pass --timing aic to accept the current source, --aic-tables-dir to select "
+                                 "another dataset, or --timing roofline to use analytical timing.")
         explicit = any(value is not None and value is not False
                        for key, value in vars(args).items() if key not in ("run_dir", "output"))
         # A plain roofline evaluation of legacy input still writes only the system reports.

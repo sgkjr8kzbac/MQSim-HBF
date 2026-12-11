@@ -5,7 +5,7 @@ Usage:
 
 Reads ``SWEEP_DIR/summary.csv`` (plus optional ``grid.json`` and ``runs/<run>/{meta,config}.json``),
 groups points by all varied parameters other than batch size, and reports for each group:
-- Knee batch size ``B*`` (largest tested batch with ``tpot_hbf_est_ns <= slo_ms * 1e6``;
+- Knee batch size ``B*`` (largest tested batch that fits in HBM and has ``tpot_hbf_est_ns <= slo_ms * 1e6``;
   flags ``all_meet`` / ``none_meet`` without extrapolating);
 - TPOT (ms) and throughput (tokens/s) at ``B*``;
 - KV footprint (GiB) and HBF capacity utilization (``kv_gib / (stacks * stack_gib)``) at ``B*``;
@@ -121,14 +121,16 @@ def _resolve_hw_and_kv(
     plc_cfg = cfg.get("placement") or {}
 
     stacks = (
-        _int_or_none(_first_present(row, STACKS_KEYS))
+        _int_or_none(row.get("hbf_stacks"))
+        or _int_or_none(_first_present(row, STACKS_KEYS))
         or _int_or_none(sys_meta.get("stacks"))
         or _int_or_none(plc_cfg.get("stacks"))
         or _int_or_none(_first_present(grid_base, STACKS_KEYS))
         or default_stacks
     )
     agg_gb_s = (
-        _float_or_none(_first_present(row, BW_KEYS))
+        _float_or_none(row.get("hbf_stack_gb_s"))
+        or _float_or_none(_first_present(row, BW_KEYS))
         or _float_or_none(dev_cfg.get("aggregate_gb_s"))
         or _float_or_none(_first_present(grid_base, BW_KEYS))
         or default_agg_gb_s
@@ -165,7 +167,7 @@ def _resolve_hw_and_kv(
     if kv_bytes is None and "kv_bytes_per_request" in sys_meta:
         hbm_tier = float(sys_meta.get("hbm_tier_bytes_per_request") or 0.0)
         kv_bytes = batch * max(0.0, float(sys_meta["kv_bytes_per_request"]) - hbm_tier)
-    if kv_bytes is None and hbf_read_bytes is not None:
+    if kv_bytes is None and "kv_bytes" not in row and hbf_read_bytes is not None:
         kv_bytes = hbf_read_bytes
 
     return stacks, stack_gib, agg_gb_s, page_bytes, kv_bytes, hbf_read_bytes
@@ -253,6 +255,7 @@ def summarize_knee(
 
             entries.append({
                 "batch": batch,
+                "fits": all(str(item.get("hbm_fits_hbf", "")).strip().lower() != "false" for item in items),
                 "tpot_ns": tpot_ns,
                 "tok_s": tok_s,
                 "stacks": stacks,
@@ -263,7 +266,7 @@ def summarize_knee(
             })
 
         base_record = {col: val for col, val in zip(group_cols, gkey)}
-        meeting = [e for e in entries if e["tpot_ns"] <= slo_ns]
+        meeting = [e for e in entries if e["fits"] and e["tpot_ns"] <= slo_ns]
         if not entries:
             knee_status = "no_valid_rows"
             chosen = None
@@ -312,6 +315,7 @@ def summarize_knee(
                 "capacity_util": round(cap_util, 6) if cap_util is not None else None,
                 "hbf_bw_util": round(bw_util, 6) if bw_util is not None else None,
             }
+        record["hbm_infeasible_batches"] = ",".join(str(e["batch"]) for e in entries if not e["fits"])
         out_rows.append(record)
     return group_cols, out_rows
 
@@ -322,6 +326,7 @@ def format_markdown(group_cols: list[str], rows: list[dict]) -> str:
         *group_cols,
         "status",
         "B*",
+        "HBM-infeasible B",
         "TPOT (ms)",
         "tok/s",
         "KV (GiB)",
@@ -331,7 +336,7 @@ def format_markdown(group_cols: list[str], rows: list[dict]) -> str:
     lines = [
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join("---" for _ in group_cols) + (" | " if group_cols else "")
-        + "--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        + "--- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in rows:
         b_cell = "—" if r["knee_batch"] is None else str(r["knee_batch"])
@@ -344,7 +349,8 @@ def format_markdown(group_cols: list[str], rows: list[dict]) -> str:
         kv = "—" if r["kv_gib"] is None else f"{r['kv_gib']:.2f}"
         cu = "—" if r["capacity_util"] is None else f"{r['capacity_util'] * 100:.2f}%"
         bu = "—" if r["hbf_bw_util"] is None else f"{r['hbf_bw_util'] * 100:.2f}%"
-        vals = [*(str(r[c]) for c in group_cols), r["knee_status"], b_cell, tpot, tps, kv, cu, bu]
+        infeasible = r.get("hbm_infeasible_batches") or "—"
+        vals = [*(str(r[c]) for c in group_cols), r["knee_status"], b_cell, infeasible, tpot, tps, kv, cu, bu]
         lines.append("| " + " | ".join(vals) + " |")
     return "\n".join(lines)
 
@@ -372,6 +378,7 @@ def main(argv: list[str] | None = None) -> None:
         fieldnames = list(rows[0].keys()) if rows else [
             *group_cols, "slo_ms", "knee_status", "tested_batches", "knee_batch",
             "tpot_ms", "throughput_tok_s", "kv_gib", "hbf_capacity_gib", "capacity_util", "hbf_bw_util",
+            "hbm_infeasible_batches",
         ]
         with args.output.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=fieldnames)

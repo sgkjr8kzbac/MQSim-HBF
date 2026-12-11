@@ -11,6 +11,7 @@ from hbf.device.config import load
 from hbf.frontend.addrtrace import (AddressTrace, LayerChunk, iter_trace, make_meta, read_trace,
                                     validate, write_trace)
 from hbf.frontend.kv.layouts import LAYOUTS
+from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, generate_batch
 from hbf.frontend.kv.tensors import Shape
 from hbf.frontend.trace.synthetic import generate
 
@@ -74,6 +75,28 @@ def test_write_trace_preserves_npz_column_order_and_dtypes(tmp_path):
         assert archive["lpa"].tolist() == [2, 4, 4]
         assert archive["cls"].dtype == np.dtype("U8")
         assert archive["cls"].tolist() == ["prefill", "prefill", "kv"]
+
+
+def test_address_trace_attributes_private_and_shared_snapshot_pages(tmp_path):
+    cfg = load("ocp")
+    spec = BatchSpec((BatchRequest(64, 16), BatchRequest(64, 16)), prefix_tokens=32)
+    layout = PageTableLayout(cfg, Shape(1, 1, 128, 80), spec)
+    requests = [set(int(lpa) for lpa in table[table >= 0]) for table in layout.snapshot.table]
+    expected = {lpa: r for r, pages in enumerate(requests) for lpa in pages}
+    expected.update(dict.fromkeys(requests[0] & requests[1], -1))
+    assert set(expected.values()) == {-1, 0, 1}
+    accesses = list(generate_batch(cfg, layout, "dense"))
+    meta, chunks = iter_trace(cfg, layout, accesses, emit_placement_writes=True)
+    write_trace(tmp_path, meta, chunks)
+    trace = read_trace(tmp_path)
+    validate(cfg, trace)
+    prefill, reads = trace.chunks
+    assert dict(zip(reads.lpa.tolist(), reads.request.tolist(), strict=True)) == expected
+    assert dict(zip(prefill.lpa.tolist(), prefill.request.tolist(), strict=True)) == {
+        int(lpa): expected.get(int(lpa), -1) for lpa in prefill.lpa
+    }
+    _, stream = iter_trace(cfg, layout, accesses, stream_reads=True)
+    assert next(stream).request.tolist() == reads.request.tolist()
 
 
 def test_read_trace_loads_npz_columns_once_and_preserves_layer_data(tmp_path, monkeypatch):

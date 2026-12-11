@@ -55,10 +55,13 @@ STEP_KEYS = ("pages", "rounds", "min_rounds", "channel_rounds", "protocol_rounds
 SYSTEM_KEYS = ("tpot_hbf_est_ns", "tpot_hbf_bound_ns", "tpot_hbm_ns", "tokens_per_s_hbf", "tokens_per_s_hbm",
                "hbf_over_hbm", "hbf_wait_share")
 FIT_KEYS = ("hbm_fits", "hbm_fits_hbf")
+UTILIZATION_KEYS = ("hbf_stacks", "hbf_stack_gb_s", "stack_gib", "page_bytes", "kv_bytes", "hbf_read_bytes")
+AIC_SOURCE_KEYS = ("aic_commit", "aic_gpu", "aic_framework", "aic_version", "aic_tables_dir", "aic_tables_sha256",
+                   "aic_fallbacks")
 WRITE_KEYS = ("write_legal", "write_skips", "write_backward", "write_overwrites", "write_live_erases", "decode_pages",
               "padding_pages")
 METRICS = (STEP_KEYS + ("max_block_reads", "bottleneck") + SYSTEM_KEYS + FIT_KEYS + ("effective_gb_s",)
-           + WRITE_KEYS)
+           + WRITE_KEYS + UTILIZATION_KEYS + tuple(f"used_{key}" for key in AIC_SOURCE_KEYS))
 
 
 def _analysis_check(args):
@@ -68,7 +71,15 @@ def _analysis_check(args):
 
 def _analysis_execute(directory, run):
     pipeline(directory=directory, binary=None, **run)
-    return summarize_run(directory, run["shape"].head_dim)
+    row = summarize_run(directory, run["shape"].head_dim)
+    cfg, stacks = run["cfg"], run["stacks"]
+    row.update(hbf_stacks=stacks, hbf_stack_gb_s=cfg.aggregate_gb_s,
+               stack_gib=cfg.units * cfg.blocks_per_plane * cfg.pages_per_block * cfg.page_bytes / 2**30,
+               page_bytes=cfg.page_bytes)
+    if row["pages"] is not None and row["hbf_read_bytes"] is None:
+        batch = run["batch"]
+        row["hbf_read_bytes"] = row["pages"] * cfg.page_bytes * (batch / (-(-batch // stacks)))
+    return row
 
 
 def _endurance():
@@ -323,8 +334,17 @@ def summarize_run(directory, head_dim):
     if elements is None and tokens is not None:
         elements = tokens * 2 * head_dim
     row["effective_gb_s"] = None if not est or elements is None else elements * 2 / est
-    meta = directory / "meta.json"
-    check = ((json.loads(meta.read_text()).get("batch") or {}).get("write_check") if meta.exists() else None)
+    meta_path = directory / "meta.json"
+    meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
+    sys_meta = meta.get("system") or {}
+    if "kv_bytes_per_request" in sys_meta:
+        row["kv_bytes"] = sys_meta["batch"] * max(
+            0, sys_meta["kv_bytes_per_request"] - sys_meta.get("hbm_tier_bytes_per_request", 0)
+        )
+    row["hbf_read_bytes"] = _mean([step.get("hbf_kv_transfer_bytes") for step in system])
+    if sys_meta.get("timing") == "aic":
+        row.update({f"used_{key}": cell(sys_meta[key]) for key in AIC_SOURCE_KEYS if key in sys_meta})
+    check = (meta.get("batch") or {}).get("write_check")
     if check:  # --check-writes: the write order verdict of hbf.frontend.kv.placement.check_write_order
         row |= {"write_legal": check["legal"], "write_skips": check["skips"], "write_backward": check["backward"],
                 "write_overwrites": check["overwrites"], "write_live_erases": check["live_erases"],

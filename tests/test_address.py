@@ -1,5 +1,6 @@
 """Static address mapping (hbf/device/address.py): scalar parity and MQSim I2 verification."""
 import csv
+import json
 import random
 
 import numpy as np
@@ -139,6 +140,33 @@ def test_new_ocp_presets_validate_and_match_mqsim(binary, tmp_path, preset, exp_
     est_ns = float(est_row["est_batches_ns"])
     mq_ns = float(mq_row["mqsim_ns"])
     assert abs(est_ns - mq_ns) / mq_ns < 0.05, f"{preset}: est={est_ns} vs mqsim={mq_ns}"
+
+
+def test_ocp_single_plane_partitions_and_times_each_die_separately(tmp_path):
+    from hbf.backends.hbfsim.convert import hbfsim_geometry, physical_coords_array
+    from hbf.backends.rounds.analysis import locate, plane_geometry
+    from hbf.cli import main
+    from hbf.frontend.kv.placement import partition_geometry
+
+    cfg = load("ocp", planes=1)
+    assert plane_geometry(cfg) == (64, 1)
+    assert hbfsim_geometry(cfg).dies_per_channel == 4
+    parts, banks, to_lpa = partition_geometry(cfg, "die")
+    assert (parts, banks) == (64, 1)
+    first_pages = to_lpa(np.arange(parts), 0)
+    assert sorted(first_pages.tolist()) == list(range(cfg.units))
+    addresses = to_lpa(0, np.arange(4))
+    assert [locate(cfg, int(lpa)) for lpa in addresses] == [(0, 0, p) for p in range(4)]
+    _, _, dies, planes, _, _, _ = physical_coords_array(cfg, addresses)
+    assert dies.tolist() == planes.tolist() == [0] * 4
+
+    out = tmp_path / "rounds"
+    main(["run", "--backend", "rounds", "--topology", "ocp", "--planes", "1", "--layers", "1",
+          "--heads", "1", "--context", "64", "--alloc", "packed", "--partition", "die", "--check-writes",
+          "--output", str(out)])
+    with (out / "analysis_layers.csv").open() as stream:
+        assert float(next(csv.DictReader(stream))["est_ns"]) > 0
+    assert json.loads((out / "meta.json").read_text())["batch"]["write_check"]["legal"]
 
 
 def test_lifetime_die_partition_uses_preset_banks_per_die(tmp_path):

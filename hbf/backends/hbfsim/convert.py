@@ -245,7 +245,7 @@ def hbfsim_geometry(cfg, speed_grade: int | None = None) -> HbfSimGeometry:
         total_ch = cfg.host_channels
         dies_per_ch = cfg.dies_per_host_channel
         planes_per_die = cfg.planes
-    elif cfg.dies == 1 and cfg.planes == 1:
+    elif cfg.chip_as_plane:
         total_ch = cfg.channels
         dies_per_ch = 1
         planes_per_die = cfg.chips
@@ -343,7 +343,7 @@ def physical_coords(cfg, lpa: int, *, geom: HbfSimGeometry | None = None) -> tup
         die = (core_ch % cph) + cph * chip
     else:
         ch, chip, die_idx, plane = cfg.physical(lpa)
-        if cfg.dies == 1 and cfg.planes == 1:
+        if cfg.chip_as_plane:
             host_ch, die, plane = ch, 0, chip
         else:
             host_ch, die = ch, chip * cfg.dies + die_idx
@@ -357,17 +357,11 @@ def _physical_plane_coords(cfg, lpas):
         cph = cfg.core_channels_per_host
         host_ch = placed.host
         core_ch = placed.channel
-        if cfg.planes == 1:
-            # The shared placement flattens chips into planes for this geometry.
-            # OCP HBFSim keeps the chip in the die coordinate and plane is always zero.
-            chip = (placed.unit // cfg.channels) % cfg.chips
-            plane = np.zeros_like(core_ch)
-        else:
-            chip = placed.die % cfg.chips
-            plane = placed.plane
+        chip = placed.die % cfg.chips
+        plane = placed.plane
         die = (core_ch % cph) + cph * chip
     else:
-        if cfg.dies == 1 and cfg.planes == 1:
+        if cfg.chip_as_plane:
             host_ch = placed.die
             die = np.zeros_like(host_ch)
             plane = placed.plane

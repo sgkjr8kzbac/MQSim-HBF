@@ -1,4 +1,5 @@
 """Execute every Quick Start command in README.md and verify TOML/JSON configs + subcommands."""
+import csv
 import json
 import re
 import shlex
@@ -102,6 +103,44 @@ def test_toml_and_json_configs_with_set_overrides_and_subcommands(tmp_path):
     # Invalid subcommand exits cleanly.
     with pytest.raises(SystemExit):
         main(["unknown-cmd"])
+
+
+def test_lifetime_generated_config_replays_workload_and_device_options(tmp_path):
+    from hbf.cli import main
+
+    original = tmp_path / "original"
+    replay = tmp_path / "replay"
+    main([
+        "lifetime", "--analytic", "--no-calibrate", "--workload", "chat",
+        "--input-len", "fixed:2000", "--output-len", "fixed:64", "--concurrency", "4",
+        "--seed", "13", "--format", "bf16,kivi2", "--pages-per-block", "128,256",
+        "--retention-h", "1.5", "--program-ns", "120000", "--erase-ns", "800000",
+        "--output", str(original),
+    ])
+    main(["lifetime", str(original / "config.json"), "--output", str(replay)])
+    for filename in ("config.json", "endurance_summary.csv"):
+        assert (original / filename).read_bytes() == (replay / filename).read_bytes()
+
+
+def test_lifetime_generated_config_replays_request_trace_options(tmp_path):
+    from hbf.cli import main
+
+    trace = tmp_path / "requests.csv"
+    trace.write_text("arrival_s,prompt_tokens,output_tokens\n0,128,2\n0.014,160,2\n")
+    original = tmp_path / "original"
+    replay = tmp_path / "replay"
+    main([
+        "lifetime", "--requests-csv", str(trace), "--requests-format", "csv", "--requests-max", "1",
+        "--requests-no-loop", "--hours", ".001", "--warmup-h", "0", "--no-calibrate",
+        "--m5", "off", "--no-stagger", "--output", str(original),
+    ])
+    main(["lifetime", str(original / "config.json"), "--output", str(replay)])
+    assert (original / "config.json").read_bytes() == (replay / "config.json").read_bytes()
+    with (original / "endurance_summary.csv").open() as first, (replay / "endurance_summary.csv").open() as second:
+        before, after = list(csv.DictReader(first)), list(csv.DictReader(second))
+    for row in before + after:
+        row.pop("wall_s")
+    assert before == after
 
 
 def test_resolved_run_config_replays_custom_specs_and_placement(tmp_path):

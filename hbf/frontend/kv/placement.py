@@ -47,7 +47,8 @@ import numpy as np
 
 from ...config_options import cli_option, comma_ints, validate_choices
 from ...device.address import block_and_page, join_stack, join_stacks, place, split_stack, split_stacks
-from ..trace.synthetic import share
+from ..pages import UNATTRIBUTED_REQUEST
+from ..trace.synthetic import share, validate_sampling
 from ..trace.tokens import Access
 from .layouts import LAYOUTS, Layout
 from .policy import PREFIX_SCOPES, STACK_ASSIGNMENTS, STACK_POLICIES, choose_partition, frontier_bucket, prefix_key
@@ -375,20 +376,24 @@ class Snapshot:
     prefix_blocks: np.ndarray | None = None
     prefix_ranks: np.ndarray | None = None
     partition: str = "none"
+    history_requests: list = field(default_factory=list)
+    dead_requests: list = field(default_factory=list)
 
-    def write(self, lpas, kind):
+    def write(self, lpas, kind, request=UNATTRIBUTED_REQUEST):
         lpas = np.asarray(lpas, dtype=np.int64)
         self.history.append(lpas)
         self.history_kinds.append(kind)
+        self.history_requests.append(request)
         self.kinds[kind] += len(lpas)
 
     def written(self):
         return np.concatenate(self.history) if self.history else np.zeros(0, dtype=np.int64)
 
-    def kill(self, lpas):
+    def kill(self, lpas, request=UNATTRIBUTED_REQUEST):
         lpas = np.asarray(lpas, dtype=np.int64)
         if len(lpas):
             self.dead.append(lpas)
+            self.dead_requests.append(request)
 
     def dead_lpas(self):
         return np.concatenate(self.dead) if self.dead else np.zeros(0, dtype=np.int64)
@@ -845,7 +850,7 @@ class Placer:
             lpas = self.snapshot.table[r, np.ix_(stored, heads)[0], np.ix_(stored, heads)[1], t, block].ravel()
             lpas = lpas[lpas >= 0]
             if len(lpas):
-                self.snapshot.kill(lpas)
+                self.snapshot.kill(lpas, r)
         read = np.asarray(m.read_layers, dtype=np.int64)
         if len(read) and len(heads):
             self.snapshot.table[r, np.ix_(read, heads)[0], np.ix_(read, heads)[1], t, block] = -1
@@ -1013,9 +1018,9 @@ class Segments(Placer):
         slots = starts_tbl[layer, t, head] + (block - b_off[t])
         return cursor, slots
 
-    def _place_span(self, key, p, active, block_starts, block_ends, offset, r_for_keys):
+    def _place_span(self, key, p, active, block_starts, block_ends, offset, r, *, shared=False):
         """Align frontier ``key``, place ``active`` tensors' prompt blocks, and return keys + mapped LPAs."""
-        layer, head, t, block = self.prompt_keys(r_for_keys, tensors=active,
+        layer, head, t, block = self.prompt_keys(r, tensors=active,
                                                  block_starts=block_starts, block_ends=block_ends)
         if not len(layer):
             return layer, head, t, block, np.zeros(0, dtype=np.int64)
@@ -1025,10 +1030,13 @@ class Segments(Placer):
         self.load[p] += span
         filled = np.zeros(span, dtype=bool)
         filled[slots] = True
-        self.snapshot.kinds["prefill"] += int(filled.sum())
-        self.snapshot.kinds["padding"] += int((~filled).sum())
-        self.snapshot.history.append(lpa)
-        self.snapshot.history_kinds.append("prefill")
+        padding = span - int(filled.sum())
+        owners = UNATTRIBUTED_REQUEST if shared else r
+        if padding and not shared:
+            owners = np.where(filled, r, UNATTRIBUTED_REQUEST)
+        self.snapshot.write(lpa, "prefill", owners)
+        self.snapshot.kinds["prefill"] -= padding
+        self.snapshot.kinds["padding"] += padding
         return layer, head, t, block, lpa[slots]
 
     def _write_prefix(self, r, g, *, p=None, pref_key=None):
@@ -1050,7 +1058,7 @@ class Segments(Placer):
         fkey = ("packed", p, cls) if self.spec.allocation == "packed" else ("prefix", key)
         starts = {t: 0 for t in active}
         ends = {t: counts[t] for t in active}
-        layer, head, t, block, mapped = self._place_span(fkey, p, active, starts, ends, offset, r)
+        layer, head, t, block, mapped = self._place_span(fkey, p, active, starts, ends, offset, r, shared=True)
         pref_dtype = self.snapshot.table.dtype
         pref = {tv: np.full((self.shape.layers, self.shape.kv_heads, counts[tv]), -1, dtype=pref_dtype) for tv in active}
         for tv in active:
@@ -1105,7 +1113,7 @@ class Segments(Placer):
         self.load[p] += len(layer)
         self.record(r, layer, head, np.full(len(layer), t, dtype=np.int64),
                     np.full(len(layer), block, dtype=np.int64), lpa)
-        self.snapshot.write(lpa, "decode")
+        self.snapshot.write(lpa, "decode", r)
 
 
 class VllmPool(Placer):
@@ -1203,13 +1211,13 @@ class VllmPool(Placer):
             return
         lpa = self.lpas(r, layer, head, t, block)
         self.record(r, layer, head, t, block, lpa)
-        self.snapshot.write(np.sort(lpa), "prefill")
+        self.snapshot.write(np.sort(lpa), "prefill", r)
 
     def flush(self, r, t, block, layer, head):
         t_arr, b_arr = np.full(len(layer), t, dtype=np.int64), np.full(len(layer), block, dtype=np.int64)
         lpa = self.lpas(r, layer, head, t_arr, b_arr)
         self.record(r, layer, head, t_arr, b_arr, lpa)
-        self.snapshot.write(lpa, "decode")
+        self.snapshot.write(lpa, "decode", r)
 
 
 def check_write_order(cfg, lpas, *, dead_lpas=None, live_lpas=None, partition="none", snapshot=None):
@@ -1289,6 +1297,7 @@ def generate_batch(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, 
     request's logical KV (the draw order is step, layer, request, head)."""
     if mode not in ("dense", "uniform_tokens", "sink_recent"):
         raise ValueError("A placed batch supports the dense, uniform_tokens and sink_recent modes")
+    validate_sampling(steps, fraction, count, select_tokens)
     rng = Random(seed)
     heads, spec = layout.heads, layout.spec
     always = [spec_t for spec_t in layout.all_tensors if spec_t.role == "meta" or spec_t.tier == "hbm"]

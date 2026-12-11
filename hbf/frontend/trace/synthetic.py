@@ -26,6 +26,17 @@ def query_selection(picked, blocks, fraction, seed, step, key):
     return set(Random(f"{seed}:{step}:{key}").sample(picked, share(blocks, fraction)))
 
 
+def validate_sampling(steps, fraction, count, select_tokens):
+    problems = [message for ok, message in (
+        (type(steps) is int and steps > 0, "--steps must be a positive integer"),
+        (type(fraction) in (int, float) and 0 < fraction <= 1, "--fraction must be in (0, 1]"),
+        (type(count) is int and count > 0, "--count must be a positive integer"),
+        (type(select_tokens) is int and select_tokens > 0, "--select-tokens must be a positive integer"),
+    ) if not ok]
+    if problems:
+        raise ValueError("Invalid generator parameters: " + "; ".join(problems))
+
+
 def generate(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, unit=0,
              hot_fraction=.5, hot_units=1, select_tokens=16,
              select_static=False, reuse=0.0, query_groups=1, full_tensors=(),
@@ -41,15 +52,12 @@ def generate(cfg, layout, mode, *, steps=1, seed=1, fraction=.1, count=4, unit=0
         if mode in ("channel_select",):
             raise REGISTRY.missing_error("mode", mode)
         raise ValueError(f"Invalid generator parameters: unknown mode {mode!r}")
+    validate_sampling(steps, fraction, count, select_tokens)
     shape = layout.shape
     problems = [message for ok, message in (
-        (steps > 0, "--steps must be positive"),
-        (0 < fraction <= 1, "--fraction must be in (0, 1]"),
-        (count > 0, "--count must be positive"),
         (0 <= hot_fraction <= 1, "--hot-fraction must be in [0, 1]"),
         (1 <= hot_units <= cfg.units, f"--hot-units must be in [1, {cfg.units}]"),
         (0 <= unit < cfg.units, f"--unit must be in [0, {cfg.units})"),
-        (type(select_tokens) is int and select_tokens > 0, "--select-tokens must be a positive integer"),
         (type(select_static) is bool, "select_static must be True or False"),
         (not isinstance(reuse, bool) and isinstance(reuse, (int, float)) and 0 <= reuse <= 1,
          "--reuse must be a number in [0, 1]"),

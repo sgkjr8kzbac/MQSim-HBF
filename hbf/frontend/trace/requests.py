@@ -465,7 +465,7 @@ def scripted(requests, **overrides):
 # ---- Unified request-level trace schema & public dataset importers (R7) ----------------------
 
 REQUEST_CSV_REQUIRED = ("arrival_s", "prompt_tokens", "output_tokens")
-REQUEST_CSV_OPTIONAL = ("prefix_id", "prefix_tokens", "session_id")
+REQUEST_CSV_OPTIONAL = ("prefix_id", "prefix_tokens", "session_id", "prefix_hashes", "prefix_hash_block_tokens")
 REQUEST_CSV_ALLOWED = set(REQUEST_CSV_REQUIRED + REQUEST_CSV_OPTIONAL)
 PREFIX_MODES = ("conversation", "longest", "none")
 
@@ -474,7 +474,8 @@ PREFIX_MODES = ("conversation", "longest", "none")
 class RequestRecord:
     """One request in the unified request-level trace format.
 
-    Canonical CSV columns are ``arrival_s,prompt_tokens,output_tokens[,prefix_id[,prefix_tokens[,session_id]]]``.
+    CSV requires ``arrival_s,prompt_tokens,output_tokens``. Optional ``prefix_hashes`` is a JSON
+    array of integer block hashes, and ``prefix_hash_block_tokens`` is the source block size.
     ``prefix_tokens`` stores per-group shared-prefix length in tokens and ``session_id`` stores an
     optional conversation/session routing ID distinct from shared ``prefix_id`` (so single-turn
     requests sharing a universal system prompt keep ``prefix_id`` while leaving ``session_id=None``).
@@ -504,10 +505,15 @@ class RequestRecord:
                 )
         if self.session_id is not None and (type(self.session_id) is not int or self.session_id < 0):
             raise ValueError(f"session_id must be None or a non-negative int, got {self.session_id!r}")
+        if not isinstance(self.prefix_hashes, (list, tuple)) or any(type(h) is not int for h in self.prefix_hashes):
+            raise ValueError("prefix_hashes must be an array of integer block hashes")
+        object.__setattr__(self, "prefix_hashes", tuple(self.prefix_hashes))
+        if type(self.prefix_hash_block_tokens) is not int or self.prefix_hash_block_tokens < 1:
+            raise ValueError("prefix_hash_block_tokens must be a positive integer")
 
 
 def read_requests_csv(path):
-    """Read unified request-level CSV ``arrival_s,prompt_tokens,output_tokens[,prefix_id[,prefix_tokens]]``."""
+    """Read unified request-level CSV, including optional group information and block hashes."""
     path = Path(path)
     records = []
     with path.open(newline="", encoding="utf-8") as stream:
@@ -551,18 +557,18 @@ def read_requests_csv(path):
                     session_id = None
                 else:
                     session_id = int(sid_raw)
+                hashes_raw = (row.get("prefix_hashes") or "").strip()
+                hashes = json.loads(hashes_raw) if hashes_raw else ()
+                block_raw = (row.get("prefix_hash_block_tokens") or "").strip()
+                block_tokens = int(block_raw) if block_raw else 512
+                record = RequestRecord(
+                    arrival_s=arrival_s, prompt_tokens=prompt_tokens, output_tokens=output_tokens,
+                    prefix_id=prefix_id, prefix_tokens=prefix_tokens if prefix_id is not None else None,
+                    session_id=session_id, prefix_hashes=hashes, prefix_hash_block_tokens=block_tokens,
+                )
             except ValueError as err:
                 raise ValueError(f"Cannot parse row {idx} in {path}: {err}") from None
-            if prefix_id is None:
-                prefix_tokens = None
-            records.append(RequestRecord(
-                arrival_s=arrival_s,
-                prompt_tokens=prompt_tokens,
-                output_tokens=output_tokens,
-                prefix_id=prefix_id,
-                prefix_tokens=prefix_tokens,
-                session_id=session_id,
-            ))
+            records.append(record)
     if not records:
         raise ValueError(f"Request trace CSV contains no requests: {path}")
     if any(records[i].arrival_s < records[i - 1].arrival_s for i in range(1, len(records))):
@@ -571,7 +577,7 @@ def read_requests_csv(path):
 
 
 def write_requests_csv(path, records, *, include_prefix=None, include_prefix_tokens=None, include_session=None):
-    """Write ``RequestRecord`` sequence to unified CSV ``arrival_s,prompt_tokens,output_tokens[,prefix_id[,prefix_tokens[,session_id]]]``."""
+    """Write request records to unified CSV, preserving block hash sequences and their source block size."""
     path = Path(path)
     records = list(records)
     if not records:
@@ -584,6 +590,7 @@ def write_requests_csv(path, records, *, include_prefix=None, include_prefix_tok
         include_prefix = True
     if include_session is None:
         include_session = any(r.session_id is not None for r in records)
+    include_hashes = any(r.prefix_hashes or r.prefix_hash_block_tokens != 512 for r in records)
     header = list(REQUEST_CSV_REQUIRED)
     if include_prefix:
         header.append("prefix_id")
@@ -591,6 +598,8 @@ def write_requests_csv(path, records, *, include_prefix=None, include_prefix_tok
         header.append("prefix_tokens")
     if include_session:
         header.append("session_id")
+    if include_hashes:
+        header.extend(("prefix_hashes", "prefix_hash_block_tokens"))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.writer(stream)
@@ -603,6 +612,9 @@ def write_requests_csv(path, records, *, include_prefix=None, include_prefix_tok
                 row.append("" if rec.prefix_tokens is None else rec.prefix_tokens)
             if include_session:
                 row.append("" if rec.session_id is None else rec.session_id)
+            if include_hashes:
+                row.extend((json.dumps(rec.prefix_hashes, separators=(",", ":")) if rec.prefix_hashes else "",
+                            rec.prefix_hash_block_tokens))
             writer.writerow(row)
     return path
 

@@ -276,3 +276,19 @@ def test_endurance_sweep_list_values_become_one_comma_list(tmp_path):
     rows = sweep(grid, tmp_path / "sweep", progress=io.StringIO())
     assert {f"days_to_limit_avg@{limit}" for limit in ("1e4", "1e5", "1e6")} <= set(rows[0])
     assert all(rows[0][f"days_to_limit_avg@{limit}"] is not None for limit in ("1e4", "1e5", "1e6"))
+
+
+def test_aic_provenance_survives_compact_sweep(tmp_path, monkeypatch):
+    monkeypatch.setenv("HBF_AIC_TABLES_DIR", str(tmp_path / "missing"))
+    output = tmp_path / "sweep"
+    grid = {
+        "base": {"model": "llama-3.1-8b", "context": 256, "gpu": "b200"},
+        "vary": {"timing": ["aic", "roofline"]},
+    }
+    requested_aic, roofline = sweep(grid, output, keep=False)
+    assert requested_aic["status"] == "ok"
+    assert requested_aic["used_aic_tables_dir"] == str(tmp_path / "missing")
+    assert requested_aic["used_aic_commit"] is None
+    assert "tables unavailable" in requested_aic["used_aic_fallbacks"]
+    assert roofline["used_aic_fallbacks"] is None
+    assert not (output / "runs").exists()

@@ -441,6 +441,19 @@ def test_k7_sliding_age_ladder_and_grouped_presets():
     assert [row["hbm_bytes"] for row in rows] == [1048576, 1048576, 1048576, 0]
 
 
+@pytest.mark.parametrize("params,flag", [
+    ({"fraction": 0}, "--fraction"),
+    ({"steps": 0}, "--steps"),
+    ({"count": 0}, "--count"),
+    ({"select_tokens": 0}, "--select-tokens"),
+])
+def test_placed_batch_validates_sampling(params, flag):
+    cfg = load("ocp")
+    layout = PageTableLayout(cfg, Shape(1, 1, 128, 64), batch("packed", [(64, 0), (64, 0)]))
+    with pytest.raises(ValueError, match=flag):
+        list(generate_batch(cfg, layout, "uniform_tokens", **params))
+
+
 def test_k7_batch_spec_defaults_and_validation():
     for kwargs in (
         {"allocation": "packed", "frontiers": "invalid"},

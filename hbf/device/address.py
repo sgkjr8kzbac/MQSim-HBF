@@ -254,7 +254,7 @@ def place(cfg, lpa):
     chip, rest = rest % chips, rest // chips
     die, rest = rest % dies, rest // dies
     plane = rest % planes
-    if dies == planes == 1:
+    if cfg.chip_as_plane:
         hbf_die, hbf_plane = channel, chip
     else:
         hbf_die, hbf_plane = (channel * chips + chip) * dies + die, plane

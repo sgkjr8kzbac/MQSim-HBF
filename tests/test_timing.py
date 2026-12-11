@@ -2,12 +2,14 @@
 import csv
 from pathlib import Path
 
+import numpy as np
 import pytest
 
+from hbf.frontend.addrtrace import AddressTrace, make_meta, page_chunk, validate
 from hbf.frontend.kv.layouts import LAYOUTS
 from hbf.frontend.kv.tensors import Shape
 from hbf.frontend.trace.synthetic import generate
-from hbf.backends.rounds.analysis import Protocol, analyze_accesses
+from hbf.backends.rounds.analysis import Protocol, analyze_accesses, analyze_trace
 from hbf.cli import main
 from hbf.device.config import load
 
@@ -30,6 +32,18 @@ def test_one_plane_queue_matches_mqsim():
     assert row["est_ns"] == row["est_batches_ns"] == 1 + 13 * (290 + 4096 + 20) + 16 + 1 == 57_296
     assert row["bound_ns"] == 13 * 4096 and row["bottleneck"] == "bank"
     assert step["est_ns"] == 57_296 and step["max_block_reads"] == 13
+
+
+def test_repeated_reads_of_one_page_take_separate_independent_plane_rounds():
+    cfg = load("ocp", **HBF_COMMANDS)
+    meta = make_meta(cfg, resident=((0, 1),))
+    chunk = page_chunk(cfg, 0, 0, np.zeros(4, dtype=np.int64), "R", "kv", subbatch=np.arange(4))
+    trace = AddressTrace(meta, [chunk])
+    validate(cfg, trace)
+    (row,), (step,) = analyze_trace(cfg, trace.chunks)
+    assert row["rounds"] == step["max_block_reads"] == 4
+    assert row["est_ns"] == 1 + 4 * (290 + 4096 + 20) + cfg.transfer_ns + 1
+    assert row["bound_ns"] <= row["est_ns"] <= row["est_batches_ns"]
 
 
 @pytest.mark.parametrize("cache,expected,mqsim", [(True, 37_593, 37_624), (False, 47_001, 47_032)])

@@ -36,14 +36,8 @@ from ...frontend.pages import BURST_BYTES
 
 
 def plane_geometry(cfg):
-    """HBF dies and planes per die of a topology.
-
-    With one die and one plane per MQSim chip (the chip-as-plane setup), a channel is one HBF die
-    and its chips are that die's planes. Otherwise MQSim's own (channel, chip, die) is the die.
-    """
-    if cfg.dies == cfg.planes == 1:
-        return cfg.channels, cfg.chips
-    return cfg.channels * cfg.chips * cfg.dies, cfg.planes
+    """HBF dies and planes per die of a topology."""
+    return cfg.hbf_dies, cfg.banks_per_die
 
 
 def locate(cfg, lpa, offsets=None):
@@ -55,7 +49,7 @@ def locate(cfg, lpa, offsets=None):
     """
     channel, chip, die, plane = cfg.physical(lpa)
     offset = cfg.stack_and_local(lpa)[1] // cfg.units if offsets is None else offsets[lpa]
-    if cfg.dies == cfg.planes == 1:
+    if cfg.chip_as_plane:
         return channel, chip, offset
     return (channel * cfg.chips + chip) * cfg.dies + die, plane, offset
 

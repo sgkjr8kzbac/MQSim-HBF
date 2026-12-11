@@ -381,3 +381,14 @@ def test_request_csv_header_with_spaces(tmp_path):
     plain.write_text("arrival_s,prompt_tokens,output_tokens,prefix_id\n0.0,100,10,3\n0.5,200,20,\n")
     spaced.write_text("arrival_s, prompt_tokens, output_tokens, prefix_id\n0.0, 100, 10, 3\n0.5, 200, 20, \n")
     assert read_requests_csv(spaced) == read_requests_csv(plain)
+
+
+def test_mooncake_csv_preserves_block_hashes_and_source_width(tmp_path):
+    source = tmp_path / "mooncake.jsonl"
+    rows = [{"timestamp": 250 * i, "input_length": 512, "output_length": 1, "hash_ids": hashes}
+            for i, hashes in enumerate(([10, 11], [10, 11], [10, 12], [10, 12]))]
+    source.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    records = import_mooncake_jsonl(source, block_tokens=256)
+    csv_path = write_requests_csv(tmp_path / "converted.csv", records)
+    assert all(rec.prefix_hashes and rec.prefix_hash_block_tokens == 256 for rec in records)
+    assert read_requests_csv(csv_path) == records

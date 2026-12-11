@@ -537,5 +537,10 @@ def main(argv=None):
     build_parser().error(f"invalid choice: {command!r} (choose from {', '.join(repr(c) for c in SUBCOMMANDS)})")
 
 
-if __name__ == "__main__":
+def console_main():
+    """Run the CLI without passing result objects to sys.exit."""
     main()
+
+
+if __name__ == "__main__":
+    console_main()

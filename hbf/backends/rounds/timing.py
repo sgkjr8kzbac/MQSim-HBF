@@ -50,14 +50,19 @@ def round_pages(cfg, placed, group, part=slice(None)):
     die, plane, offset = placed.die[part], placed.plane[part], placed.offset[part]
     if not len(die):
         return np.zeros((dies, 0), dtype=np.int64)
-    span = int(offset.max()) + 1
-    owner = die * (per_die // group) + plane // group
-    keys, counts = np.unique(owner * span + offset, return_counts=True)
-    owners = keys // span
-    first = np.searchsorted(owners, owners)  # keys are sorted, so each owner's offsets are contiguous
-    rank = np.arange(len(keys)) - first
+    groups_per_die = per_die // group
+    owner = die * groups_per_die + plane // group
+    if group == 1:
+        # Each request takes its own round in a bank, including repeat reads of the same page.
+        owners, counts = np.sort(owner), 1
+    else:
+        span = int(offset.max()) + 1
+        keys, counts = np.unique(owner * span + offset, return_counts=True)
+        owners = keys // span
+    first = np.searchsorted(owners, owners)
+    rank = np.arange(len(owners)) - first
     pages = np.zeros((dies, int(rank.max()) + 1), dtype=np.int64)
-    np.add.at(pages, (owners // (per_die // group), rank), counts)
+    np.add.at(pages, (owners // groups_per_die, rank), counts)
     return pages
 
 
@@ -96,7 +101,7 @@ def estimate_ns(cfg, placed, group, part=slice(None)):
 
     With ``cfg.stacks > 1`` each stack is timed independently and the slowest stack sets the latency.
     """
-    if cfg.dies == cfg.planes == 1:
+    if cfg.chip_as_plane:
         return None
     if cfg.stacks == 1 or placed.stack is None:
         return _estimate_single_stack_ns(cfg, placed, group, part)

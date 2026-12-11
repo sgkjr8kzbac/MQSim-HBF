@@ -14,8 +14,8 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [project.scripts]
-hbf = "hbf.cli:main"
-hbf-stage0 = "hbf.cli:main"
+hbf = "hbf.cli:console_main"
+hbf-stage0 = "hbf.cli:console_main"
 
 [tool.setuptools.packages.find]
 include = ["hbf*"]

@@ -21,7 +21,7 @@ import numpy as np
 
 from ..device.address import _row_tail, block_and_page, join_stack, place, split_stacks, stack_block_page
 from ..util import dump
-from .pages import BURST_BYTES, LayerPages, check_prefill_base, iter_layer_pages, schedule
+from .pages import BURST_BYTES, UNATTRIBUTED_REQUEST, LayerPages, check_prefill_base, iter_layer_pages, schedule
 
 VALID_OPS = frozenset(("R", "W", "D"))
 
@@ -62,6 +62,7 @@ class LayerChunk:
         """Return a ``LayerPages`` view of the read (op == 'R') records in this chunk."""
         subbatch = self.subbatch if len(self.subbatch) else None
         burst_mask = self.burst_mask
+        request_ids = self.request if len(self.request) else None
         if select is None and len(self.lpa) and (self.op == "R").all():
             lpa, useful, burst, runs = self.lpa, self.useful_bytes, self.burst_bytes, self.burst_runs
         else:
@@ -70,6 +71,8 @@ class LayerChunk:
             useful = self.useful_bytes[mask]
             burst = self.burst_bytes[mask]
             runs = self.burst_runs[mask]
+            if request_ids is not None:
+                request_ids = request_ids[mask]
             if subbatch is not None:
                 subbatch = subbatch[mask]
             if burst_mask is not None:
@@ -80,14 +83,14 @@ class LayerChunk:
             hbm_bytes=self.hbm_bytes, attended_tokens=self.attended_tokens,
             tensor_tokens=self.tensor_tokens, dequant_ops=self.dequant_ops,
             attended_elements=self.attended_elements, hbf_elements=self.hbf_elements, subbatch=subbatch,
-            burst_mask=burst_mask,
+            burst_mask=burst_mask, request_ids=request_ids,
         )
 
 
 def page_chunk(cfg, step, layer, lpa, op, cls, *, subbatch=None, request=0):
     """``LayerChunk`` of whole-page records: useful and burst bytes are one page, one burst run each.
 
-    ``op`` and ``cls`` are one value for every record or per-record arrays; ``subbatch`` defaults to
+    ``op``, ``cls``, and ``request`` are one value for every record or per-record arrays; ``subbatch`` defaults to
     consecutive sub-batches of ``cfg.batch_pages`` records.
     """
     n = len(lpa)
@@ -382,7 +385,7 @@ def validate(cfg, trace: AddressTrace):
 
 
 def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=False, expected_steps=(),
-               protocol=None, layout_name=None, config_meta=None, stream_reads=False):
+               protocol=None, layout_name=None, config_meta=None, stream_reads=False, request_heads=None):
     """Build ``(meta, chunk_iterator)`` streaming by ``(step, layer)`` from logical accesses.
 
     * Read-only runs without prefill set ``resident = [(layout.base, layout.base + layout.span)]``.
@@ -391,8 +394,12 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
       within the same ``(step, layer)``).
     * Every ``(step, layer)`` in ``expected_steps x range(layout.shape.layers)`` (plus any step
       seen in ``accesses``) yields a ``LayerChunk``, even when it has zero HBF pages.
+    * ``request_heads`` identifies the KV heads per request in emulated batches. An operation with
+      no single request owner, such as a coalesced read shared by several requests, has ID -1.
     """
     accesses = list(accesses)
+    if request_heads is None:
+        request_heads = getattr(layout, "heads", layout.shape.kv_heads)
     use_placement_writes = bool(emit_placement_writes and hasattr(layout, "snapshot"))
     has_writes = prefill or use_placement_writes or any(a.op == "W" for a in accesses)
     resident = () if has_writes else ((layout.base, layout.base + layout.span),)
@@ -409,19 +416,20 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
     if stream_reads:
         if has_writes:
             raise ValueError("Streaming address traces require read-only accesses")
-        return meta, _iter_read_chunks(cfg, layout, accesses, expected_steps)
+        return meta, _iter_read_chunks(cfg, layout, accesses, expected_steps, request_heads)
 
     def _chunks():
         limit = cfg.batch_pages
         # 1a. Placement snapshot write history (prefill/padding + decode flush + aged-out releases).
         if use_placement_writes:
             snap = layout.snapshot
-            w_lpas_parts, w_cls_parts = [], []
-            for arr, kind in zip(snap.history, snap.history_kinds):
+            w_lpas_parts, w_cls_parts, w_request_parts = [], [], []
+            for arr, kind, owner in zip(snap.history, snap.history_kinds, snap.history_requests, strict=True):
                 if len(arr):
                     w_lpas_parts.append(arr)
                     tag = "flush" if kind == "decode" else "prefill"
                     w_cls_parts.append(np.full(len(arr), tag, dtype="U8"))
+                    w_request_parts.append(np.broadcast_to(owner, arr.shape))
             if w_lpas_parts:
                 w_lpas = np.concatenate(w_lpas_parts)
                 w_cls = np.concatenate(w_cls_parts)
@@ -429,6 +437,10 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
                 w_sb = np.arange(n_w, dtype=np.int64) // limit
                 w_op = np.full(n_w, "W", dtype="U1")
                 dead = snap.dead_lpas()
+                request_ids = np.concatenate(w_request_parts + [
+                    np.broadcast_to(owner, arr.shape)
+                    for arr, owner in zip(snap.dead, snap.dead_requests, strict=True)
+                ])
                 if len(dead):
                     next_sb = int(w_sb[-1]) + 1
                     n_d = len(dead)
@@ -438,25 +450,26 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
                     cls_arr = np.concatenate([w_cls, np.full(n_d, "kv", dtype="U8")])
                 else:
                     lpas, sb, op, cls_arr = w_lpas, w_sb, w_op, w_cls
-                yield page_chunk(cfg, -1, -1, lpas, op, cls_arr, subbatch=sb)
+                yield page_chunk(cfg, -1, -1, lpas, op, cls_arr, subbatch=sb, request=request_ids)
         # 1b. Prefill writes at step -1, layer -1 (if requested).
         elif prefill:
             if any(a.op == "W" for a in accesses):
                 raise ValueError("--prefill writes the whole layout; the accesses must not contain writes")
             check_prefill_base(cfg, layout)
             yield page_chunk(cfg, -1, -1, np.arange(layout.base, layout.base + layout.span, dtype=np.int64),
-                             "W", "prefill")
+                             "W", "prefill",
+                             request=UNATTRIBUTED_REQUEST if request_heads < layout.shape.kv_heads else 0)
 
         # 2. Explicit writes (e.g. write_then_read at step -1), scheduled via schedule().
         write_accesses = [a for a in accesses if a.op == "W"]
         writes_by_sl = {}
         if write_accesses:
-            for batch in schedule(cfg, layout, write_accesses):
+            for batch in schedule(cfg, layout, write_accesses, request_heads=request_heads):
                 writes_by_sl.setdefault((batch.step, batch.layer), []).append(batch)
 
         # 3. Read pages by (step, layer) via iter_layer_pages (which validates all accesses).
         reads_by_sl = {}
-        for lp in iter_layer_pages(cfg, layout, accesses):
+        for lp in iter_layer_pages(cfg, layout, accesses, request_heads=request_heads):
             reads_by_sl[lp.step, lp.layer] = lp
 
         # Determine all (step, layer) keys in sorted order.
@@ -469,7 +482,7 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
             lp = reads_by_sl.pop((step, layer), None)
             if not w_batches and lp is None and not include_empty_layer:
                 return None
-            parts_sb, parts_op, parts_lpa, parts_u, parts_b, parts_r, parts_cls = [], [], [], [], [], [], []
+            parts_sb, parts_op, parts_lpa, parts_u, parts_b, parts_r, parts_cls, parts_req = [], [], [], [], [], [], [], []
             sb_offset = 0
             if w_batches:
                 for idx, batch in enumerate(w_batches):
@@ -481,6 +494,7 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
                     parts_b.append(np.fromiter((req.burst_bytes for req in batch.requests), dtype=np.int64, count=m))
                     parts_r.append(np.fromiter((req.burst_runs for req in batch.requests), dtype=np.int64, count=m))
                     parts_cls.append(np.full(m, "prefill", dtype="U8"))
+                    parts_req.append(np.fromiter((req.request_id for req in batch.requests), dtype=np.int64, count=m))
                 sb_offset = len(w_batches)
             if lp is not None and len(lp):
                 m = len(lp)
@@ -491,10 +505,12 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
                 parts_b.append(lp.burst)
                 parts_r.append(lp.runs)
                 parts_cls.append(np.full(m, "kv", dtype="U8"))
+                parts_req.append(lp.request_ids if lp.request_ids is not None else np.zeros(m, dtype=np.int64))
             if parts_lpa:
-                sb, op, lpa, u, b, r, cls = (parts[0] if len(parts) == 1 else np.concatenate(parts) for parts in (
-                    parts_sb, parts_op, parts_lpa, parts_u, parts_b, parts_r, parts_cls))
-                req_ids = np.zeros(len(lpa), dtype=np.int64)
+                sb, op, lpa, u, b, r, cls, req_ids = (
+                    parts[0] if len(parts) == 1 else np.concatenate(parts)
+                    for parts in (parts_sb, parts_op, parts_lpa, parts_u, parts_b, parts_r, parts_cls, parts_req)
+                )
             else:
                 sb = req_ids = lpa = u = b = r = EMPTY_I64
                 op = EMPTY_OP
@@ -527,10 +543,10 @@ def iter_trace(cfg, layout, accesses, *, prefill=False, emit_placement_writes=Fa
     return meta, _chunks()
 
 
-def _iter_read_chunks(cfg, layout, accesses, expected_steps):
+def _iter_read_chunks(cfg, layout, accesses, expected_steps, request_heads):
     """Yield one decoded layer at a time, including layers with no device reads."""
     steps = sorted(set(expected_steps) | {access.step for access in accesses if access.step >= 0})
-    pages = (page for page in iter_layer_pages(cfg, layout, accesses) if page.step >= 0)
+    pages = (page for page in iter_layer_pages(cfg, layout, accesses, request_heads=request_heads) if page.step >= 0)
     current = next(pages, None)
     for step in steps:
         for layer in range(layout.shape.layers):
@@ -540,7 +556,8 @@ def _iter_read_chunks(cfg, layout, accesses, expected_steps):
             n = len(current.lpa)
             yield LayerChunk(
                 step, layer, subbatch=np.arange(n, dtype=np.int64) // cfg.batch_pages,
-                request=np.zeros(n, dtype=np.int64), op=np.full(n, "R", dtype="U1"), lpa=current.lpa,
+                request=current.request_ids if current.request_ids is not None else np.zeros(n, dtype=np.int64),
+                op=np.full(n, "R", dtype="U1"), lpa=current.lpa,
                 useful_bytes=current.useful, burst_bytes=current.burst, burst_runs=current.runs,
                 burst_mask=current.burst_mask,
                 cls=np.full(n, "kv", dtype="U8"), hbm_bytes=current.hbm_bytes,

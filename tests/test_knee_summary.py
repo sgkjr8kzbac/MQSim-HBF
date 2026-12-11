@@ -122,3 +122,41 @@ def test_knee_summary_on_real_small_sweep(tmp_path):
     assert float(row["hbf_capacity_gib"]) == pytest.approx(256.0)
     assert 0 < float(row["capacity_util"]) < 1.0
     assert 0 < float(row["hbf_bw_util"]) <= 1.0
+
+
+def test_knee_summary_keeps_sparse_footprint_and_topology_with_no_keep(tmp_path):
+    grid = {
+        "base": {
+            "topology": "ocp-8ch", "model": "llama-3.1-8b", "gpu": "b200",
+            "context": 1024, "mode": "uniform_pages", "fraction": 0.25,
+        },
+        "vary": {"batch": [1]},
+    }
+    kept = tmp_path / "kept"
+    compact = tmp_path / "compact"
+    sweep(grid, kept)
+    sweep(grid, compact, keep=False)
+    assert summarize_knee(kept, 50) == summarize_knee(compact, 50)
+    _, [row] = summarize_knee(compact, 50)
+    assert row["kv_gib"] == 0.125
+    assert row["hbf_capacity_gib"] == 256
+    assert row["hbf_bw_util"] == pytest.approx(0.024763, abs=1e-5)
+
+
+def test_knee_summary_excludes_hybrid_hbm_overflow(tmp_path):
+    grid = {
+        "base": {
+            "model": "llama-3.1-70b", "gpu": "b200", "attach": "replace",
+            "hbm_stacks": 4, "stacks": 4, "context": 256,
+        },
+        "vary": {"batch": [4]},
+    }
+    sweep_dir = tmp_path / "sweep"
+    [point] = sweep(grid, sweep_dir)
+    assert point["status"] == "ok"
+    assert point["hbm_fits"] and point["hbm_fits_hbf"] is False
+    assert point["tpot_hbf_est_ns"] < 100e6
+    _, [row] = summarize_knee(sweep_dir, 100)
+    assert row["knee_status"] == "none_meet"
+    assert row["knee_batch"] is None
+    assert row["hbm_infeasible_batches"] == "4"

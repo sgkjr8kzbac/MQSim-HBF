@@ -7,8 +7,9 @@ from hbf.backends.mqsim.schedule import batches_from_trace
 from hbf.device.config import load
 from hbf.frontend.addrtrace import validate
 from hbf.frontend.kv.formats import parse_format
+from hbf.frontend.kv.tensors import TensorSpec
 from hbf.verify.timeline import build_timeline
-from hbf.frontend.trace.requests import Workload, load_workload, parse_length
+from hbf.frontend.trace.requests import Workload, load_workload, parse_length, scripted
 from hbf.lifetime.clock import ReadTimeClock, StepClock, StepTime
 from hbf.verify.counts import compare_block_counts, counts_from_trace, rates_from_counts
 from hbf.lifetime.geometry import GIB, Device, Geometry, geometry_for
@@ -56,6 +57,31 @@ def test_timeline_policies_and_retention_validate():
         assert stats["total_programs"] > 0
         if ret_s > 0:
             assert stats["refresh_events_ret"] >= 1
+
+
+@pytest.mark.parametrize("policy", ["packed", "dedicated"])
+def test_timeline_replaces_sliding_pages_after_read(policy):
+    cfg = load("16x64", channels=1, chips=1, dies=1, planes=1, blocks_per_plane=8, pages_per_block=4)
+    geo = Geometry(1, 1, (TensorSpec("kv", 8, cfg.page_bytes, window=(-4, None)),))
+    workload = scripted([dict(arrival=0, input=8, output=4)], max_batch=1)
+    trace, stats = build_timeline(cfg, geo, workload, policy=policy, steps=3, step_s=1,
+                                  align="none", low_watermark=1)
+
+    assert stats["programs_by_cause"]["prefill"] == 4
+    assert stats["programs_by_cause"]["decode"] == 3
+    for chunk in trace.chunks[1:]:
+        ops = list(zip(chunk.op.tolist(), chunk.lpa.tolist(), strict=True))
+        reads = [("R", lpa) for lpa in range(chunk.step, chunk.step + 4)]
+        assert ops == reads + [("D", chunk.step), ("W", chunk.step + 4)]
+
+
+def test_timeline_admission_reserves_sliding_window_appends():
+    cfg = load("16x64", channels=1, chips=1, dies=1, planes=1, blocks_per_plane=8, pages_per_block=4)
+    geo = Geometry(1, 1, (TensorSpec("kv", 8, cfg.page_bytes, window=(-4, None)),))
+    workload = scripted([dict(arrival=0, input=8, output=4)] * 2, max_batch=2)
+    _, stats = build_timeline(cfg, geo, workload, steps=1, step_s=1, align="none", low_watermark=1, max_segments=3)
+    # Each request needs 4 prefill pages and reserves 4 more decode writes.
+    assert stats["admitted"] == 1
 
 
 @pytest.mark.parametrize("case", [

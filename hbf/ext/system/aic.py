@@ -22,6 +22,7 @@ Interpolation strategy (matching ``aiconfigurator-core``'s ``perf_interp`` engin
 from __future__ import annotations
 
 import bisect
+import hashlib
 import json
 import math
 import os
@@ -477,6 +478,20 @@ class AicTableSet:
         self._gen_lanes: list[str] | None = None
         self._gen_grids: dict[str, dict[tuple, _NestedGrid3]] | None = None
         self._comm_data: dict | None = None
+
+    @cached_property
+    def tables_sha256(self) -> str:
+        """Fingerprint the selected manifest entry and the table contents it references."""
+        files = {}
+        for name, info in self.table_meta.items():
+            path = self.tables_dir / info["path"]
+            if path.is_file():
+                with path.open("rb") as stream:
+                    files[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+            else:
+                files[name] = None
+        content = self.commit, self.manifest["entries"][self.entry_key], files
+        return hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
 
     def _load_gemm(self) -> dict[str, _GemmSiteIndex]:
         if self._gemm_indices is not None:

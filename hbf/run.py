@@ -213,8 +213,12 @@ def config_to_lifetime_argv(config):
     """Translate a structured config dict into CLI argv tokens for ``hbf lifetime``."""
     argv = []
     key_map = _lifetime_key_map()
-    for dotted, value in flatten_config(config).items():
-        if dotted.startswith("backend."):
+    flat = flatten_config(config)
+    formats = flat.pop("kv.formats", None)
+    if formats is not None:
+        flat.setdefault("kv.format", formats)
+    for dotted, value in flat.items():
+        if dotted.startswith("backend.") or (dotted in ("ext.system", "ext.kv_terms") and value is None):
             continue
         if dotted not in key_map:
             raise ValueError(f"Unknown config key {dotted!r} for lifetime")
@@ -399,8 +403,41 @@ def resolved_run_config(cfg, shape, layout_name, mode, generation, input_csv, ph
     }
 
 
+def lifetime_config_from_args(args, formats, gpu_name):
+    """Encode the same option keys accepted by ``config_to_lifetime_argv``."""
+    config = {}
+    seen = set()
+    for dotted, flag in _lifetime_key_map().items():
+        if flag in seen:
+            continue
+        seen.add(flag)
+        value = gpu_name if flag == "gpu" else getattr(args, "kv_format" if flag == "format" else flag, None)
+        if value is None:
+            continue
+        if isinstance(value, Path):
+            value = str(value.resolve())
+        elif isinstance(value, (tuple, list)):
+            value = ",".join(map(str, value))
+        elif flag == "rd_threshold":
+            value = str(value)
+        section, *parents, key = dotted.split(".")
+        current = config.setdefault(section, {})
+        for parent in parents:
+            current = current.setdefault(parent, {})
+        current[key] = value
+    config["kv"].pop("format")
+    config["kv"]["formats"] = formats
+    system = config.setdefault("ext", {})
+    if gpu_name is None and args.weights == "hbm":
+        system["system"] = None
+    return config
+
+
 def resolved_lifetime_config(config):
     """Build the structured resolved config dict written to ``config.json`` for lifetime runs."""
+    if "replay_config" in config:
+        return config["replay_config"]
+    # Keep the description for callers that construct the internal run settings directly.
     return {
         "device": {
             "topology": config.get("topology", "ocp"),

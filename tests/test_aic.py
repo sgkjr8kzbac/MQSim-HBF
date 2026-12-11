@@ -459,6 +459,48 @@ def test_cli_records_aic_meta_and_preserves_roofline(tmp_path, monkeypatch):
     assert replayed.context["aic_commit"] == res_aic.context["aic_commit"]
 
 
+def test_run_aic_replay_requires_explicit_source_change(tmp_path, monkeypatch, capsys):
+    from hbf.cli import main as hbf_main
+
+    run_dir = tmp_path / "run"
+    tables_dir = tmp_path / "tables"
+    monkeypatch.setenv("HBF_AIC_TABLES_DIR", str(tables_dir))
+    hbf_main(["run", "--backend", "rounds", "--model", LLAMA8.name, "--context", "256",
+              "--timing", "aic", "--output", str(run_dir)])
+    meta_path, steps_path = run_dir / "meta.json", run_dir / "system_steps.csv"
+    fallback = json.loads(meta_path.read_text())["system"]
+    assert fallback["aic_commit"] is None and fallback["aic_tables_sha256"] is None
+    assert fallback["aic_tables_dir"] == str(tables_dir)
+    assert any("tables unavailable" in reason for reason in fallback["aic_fallbacks"])
+
+    def assert_rejected():
+        previous = meta_path.read_bytes(), steps_path.read_bytes()
+        with pytest.raises(SystemExit, match="2"):
+            main([str(run_dir)])
+        assert "AIConfigurator timing source changed" in capsys.readouterr().err
+        assert (meta_path.read_bytes(), steps_path.read_bytes()) == previous
+
+    _build_synthetic_tables(tmp_path)
+    assert_rejected()  # Previously the run used roofline fallback.
+    evaluated = main([str(run_dir), "--timing", "aic"])
+    saved = json.loads(meta_path.read_text())["system"]
+    assert saved["aic_commit"] == evaluated.context["aic_commit"]
+    assert saved["aic_gpu"] == "b200_sxm"
+    assert len(saved["aic_tables_sha256"]) == 64
+    assert main([str(run_dir)]).steps == evaluated.steps
+
+    _build_synthetic_tables(tmp_path, gemm_util=0.25)
+    assert_rejected()  # Same commit and path, different measured values.
+    changed = main([str(run_dir), "--aic-tables-dir", str(tables_dir)])
+    assert changed.context["aic_commit"] == evaluated.context["aic_commit"]
+    assert changed.context["aic_tables_sha256"] != saved["aic_tables_sha256"]
+    assert changed.steps != evaluated.steps
+
+    tables_dir.rename(tmp_path / "unavailable")
+    assert_rejected()
+    assert main([str(run_dir), "--timing", "roofline"]).steps != changed.steps
+
+
 def test_clock_with_aic_options(tmp_path):
     """Clock with SystemOptions(timing='aic') describes AIC metadata and computes AIC TPOT."""
     tdir = _build_synthetic_tables(tmp_path)

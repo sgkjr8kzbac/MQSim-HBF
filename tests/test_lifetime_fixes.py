@@ -172,6 +172,18 @@ def test_partial_row_refresh_uses_hottest_block():
     assert sim.reads.max() == 0
 
 
+@pytest.mark.parametrize(("threshold", "duration", "reads", "refreshes"),
+                         [(4, .0015, 0, 1), (1e6, .0035, 12, 0)])
+def test_sliding_window_reads_pages_before_retiring_them(threshold, duration, reads, refreshes):
+    geo = Geometry(1, 1, (TensorSpec("kv", 8, PAGE, window=(-4, None)),))
+    requests = [dict(arrival=0, input=4, output=16)]
+    for quantum in (.001, 1):
+        sim = replay(requests, duration, geo=geo, x=threshold, quantum_s=quantum,
+                     align="none", rd_slack=0, refresh="replay")
+        assert sim.result["refresh_events_rd"] == refreshes
+        assert sim.reads.max() == reads
+
+
 @pytest.mark.parametrize("mode", ["average", "arrival"])
 def test_partition_local_delay_is_actual_step_time(mode):
     dev = device(banks=1024, ppb=4, segments=128, partition="die")
@@ -255,6 +267,22 @@ def test_analytic_prefix_misses_and_session_writeback():
     assert estimate["pages_per_request"] == 4 == sim.result["pages_per_request"]
     spread = analytic(ONE_PAGE, clock, workload, dev, stacks=8, m5="off")[0]
     assert spread["fleet_req_per_s"] == prefix["req_per_s"]
+
+
+@pytest.mark.parametrize(("flags", "message"), [
+    (["--prefill", "colocated", "--prefill-rate", "1"], "--prefill colocated requires the event simulation"),
+    (["--weights", "hbf"], "HBF-resident weights require the event simulation"),
+    (["--weights", "split", "--weight-hbf-layers", "1"], "HBF-resident weights require the event simulation"),
+])
+def test_analytic_cli_rejects_unsupported_prefill_or_weights(tmp_path, capsys, flags, message):
+    from hbf.lifetime.cli import main
+
+    output = tmp_path / "unsupported"
+    with pytest.raises(SystemExit) as error:
+        main(["--analytic", "--no-calibrate", "--output", str(output), *flags])
+    assert error.value.code == 2
+    assert message in capsys.readouterr().err
+    assert not output.exists()
 
 
 def test_recycled_occupancy_rows_start_with_fresh_read_geometry():

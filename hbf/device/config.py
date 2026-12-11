@@ -233,16 +233,21 @@ class Config:
         return min(self.channels, OCP_HOST_CHANNELS)
 
     @property
+    def chip_as_plane(self):
+        """Whether a legacy CWDP chip stands in for a plane of its channel's HBF die."""
+        return self.address_map == "cwdp" and self.dies == self.planes == 1
+
+    @property
     def hbf_dies(self):
         """Total HBF core dies modeled by this topology."""
-        if self.dies == self.planes == 1:
+        if self.chip_as_plane:
             return self.channels
         return self.channels * self.chips * self.dies
 
     @property
     def banks_per_die(self):
         """HBF banks (planes) per core die modeled by this topology."""
-        if self.dies == self.planes == 1:
+        if self.chip_as_plane:
             return self.chips
         return self.planes
 

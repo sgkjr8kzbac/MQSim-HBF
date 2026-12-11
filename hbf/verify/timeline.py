@@ -71,6 +71,7 @@ class _Slot:
     ctx: int
     end: int
     staged: int = 0
+    dead: int = 0
 
 
 @dataclass
@@ -81,6 +82,7 @@ class _Prefill:
     prefix_pages: int
     private_pages: int
     align_private: bool
+    retire_pages: int = 0
     written: int = 0
 
     @property
@@ -102,8 +104,9 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
                    lifetime_bucket_bounds=(64, 256, 1024), lifetime_bucket_count=4, lifetime_bucket_window_s=10.0):
     """Expand ``workload`` over ``steps`` decode steps into ``(AddressTrace, stats)``.
 
-    ``geometry`` is any object with ``layers``, ``stored_pages(np.ndarray)`` (e.g.
-    ``hbf.lifetime.geometry.Geometry``). ``step_s`` is the physical duration (seconds) of one
+    ``geometry`` supplies ``layers`` and ``stored_pages(np.ndarray)`` (e.g.
+    ``hbf.lifetime.geometry.Geometry``). A sliding HBF geometry also supplies ``written_pages``
+    and ``dead_pages``. ``step_s`` is the physical duration (seconds) of one
     decode step used to advance request arrivals, session think times, and retention timers.
     ``duration_s`` includes the final step's completion events. A half-open simulator window
     comparing instant-prefill counts must end after that boundary and before the next step
@@ -163,6 +166,7 @@ class _Timeline:
                                                or prefill_transfer_gb_s <= 0):
             raise ValueError("disaggregated prefill needs a positive finite prefill_transfer_gb_s")
         self.cfg, self.geometry, self.workload = cfg, geometry, workload
+        self.sliding = getattr(geometry, "has_hbf_sliding_window", False)
         self.steps, self.step_s, self.policy, self.x, self.retention_s = steps, step_s, policy, x, retention_s
         self.refresh, self.wear, self.align, self.prefix_reads = refresh, wear, align, prefix_reads
         self.reclaim, self.refresh_idle, self.validate_trace = reclaim, refresh_idle, validate_trace
@@ -241,6 +245,14 @@ class _Timeline:
         if hit is None:
             hit = self.page_cache[tokens] = int(self.geometry.stored_pages(np.array([tokens], dtype=np.int64))[0])
         return hit
+
+    def _written_pages(self, start, end):
+        if self.sliding:
+            return int(self.geometry.written_pages(start, end))
+        return max(0, self.stored_pages(end) - self.stored_pages(start))
+
+    def _dead_pages(self, start, end):
+        return int(self.geometry.dead_pages(start, end)) if self.sliding else 0
 
     def _heap_key(self, s):
         return (self.seg_pec[s], s) if self.wear == "dynamic" else (0, s)
@@ -371,6 +383,24 @@ class _Timeline:
                 self.seg_live[s] = 0
                 self._release_segment_if_empty(s)
         return lpas
+
+    def _retire_dead(self, entry, pages):
+        """Release the oldest live pages, returning those still waiting on a decode flush."""
+        if pages <= 0:
+            return 0
+        for s in sorted(entry.seg_lpas, key=entry.seg_born.__getitem__):
+            lpas = entry.seg_lpas[s]
+            if len(lpas) <= pages:
+                pages -= len(lpas)
+                self._drop_entry_from_seg(entry, s)
+                if pages == 0:
+                    return 0
+            else:
+                self._emit("D", "kv", lpas[:pages])
+                del lpas[:pages]
+                self.seg_live[s] -= pages
+                return 0
+        return pages
 
     def _kill_entry(self, entry):
         for s in list(entry.seg_lpas):
@@ -560,7 +590,7 @@ class _Timeline:
             append(entry, pages, align, True)
         slots = [*self.active_slots, *(t.slot for t in self.pending_prefills)]
         for sl in slots:
-            append(sl.entry, self.stored_pages(sl.end) - self.stored_pages(sl.ctx) + sl.staged)
+            append(sl.entry, self._written_pages(sl.ctx, sl.end) + sl.staged)
         append(writes[-1][0], decode)
         return needed
 
@@ -584,8 +614,9 @@ class _Timeline:
         pre = self.prefix_map.get(group)
         new_prefix = group is not None and pre is None
         have = sess.stored_tokens if sess is not None else pre_tokens
-        own = max(0, stored_pages(start) - stored_pages(have)) if have > 0 else stored_pages(start)
+        own = min(self._written_pages(have, start), stored_pages(start)) if have > 0 else stored_pages(start)
         pre_need = stored_pages(pre_tokens) if new_prefix else 0
+        retire = min(self._dead_pages(have, start), sess.total_pages()) if sess is not None and self.sliding else 0
         keep = [e.eid for e in (sess, pre) if e is not None]
         self.protected.update(keep)
         try:
@@ -603,7 +634,7 @@ class _Timeline:
                     slots=self.n_buckets, prefix=True, separate_prefix=self.separate_prefix)
                 writes.append((_Entry(-2, "prefix", bucket=pre_bucket, epoch=pre_epoch), pre_need, True))
             writes.append((private, own, sess is None))
-            decode = stored_pages(end) - stored_pages(start)
+            decode = self._written_pages(start, end)
             fits = lambda: len(self.free_set) >= self._admission_segments(writes, decode) + self.low_wm - 1
             if not fits():
                 for s in list(self.frontiers.values()):
@@ -645,6 +676,7 @@ class _Timeline:
             ent.ttl = math.inf
             ent.stored_tokens = start
             if not self.timed_prefill:
+                self._retire_dead(ent, retire)
                 self._write_pages(ent, own, "prefill", now_s, do_align=(sess is None))
         finally:
             self.protected.difference_update(keep)
@@ -655,13 +687,13 @@ class _Timeline:
             duration = uncached / self.prefill_rate
         elif self.prefill_mode == "disaggregated":
             duration = (pre_need + own) * (self.cfg.page_bytes / 1e9) / self.prefill_transfer_gb_s
-        if duration > 0.0 or (self.timed_prefill and pre_need + own):
+        if duration > 0.0 or (self.timed_prefill and pre_need + own + retire > 0):
             start_s = max(now_s, self.prefill_busy_until)
             end_s = start_s + duration
             if not math.isfinite(end_s):
                 raise ValueError("prefill duration exceeds the timeline's time range")
             self.prefill_busy_until = end_s
-            transfer = _Prefill(slot, start_s, end_s, pre_need, own, sess is None)
+            transfer = _Prefill(slot, start_s, end_s, pre_need, own, sess is None, retire)
             self.pending_prefills.append(transfer)
             if new_prefix:
                 self.pending_prefixes.add(group)
@@ -704,6 +736,8 @@ class _Timeline:
             prefix = transfer.prefix_pages
             prefix_delta = min(target, prefix) - min(transfer.written, prefix)
             private_delta = max(0, target - prefix) - max(0, transfer.written - prefix)
+            if ready:
+                self._retire_dead(slot.entry, transfer.retire_pages)
             if prefix_delta:
                 self._write_pages(slot.prefix, prefix_delta, "prefill", now_s, do_align=transfer.written == 0)
             if private_delta:
@@ -717,14 +751,18 @@ class _Timeline:
             self.active_slots.append(slot)
             self.pending_prefills.popleft()
 
+    def _flush_slot_decode(self, sl, pages, now_s):
+        sl.staged -= pages
+        self._write_pages(sl.entry, pages, "decode", now_s)
+        sl.dead = self._retire_dead(sl.entry, sl.dead)
+
     def _flush_decode(self, now_s):
         row = self.row
         if self.policy == "dedicated":
             for sl in self.active_slots:
                 whole = (sl.staged // row) * row
                 if whole > 0:
-                    sl.staged -= whole
-                    self._write_pages(sl.entry, whole, "decode", now_s)
+                    self._flush_slot_decode(sl, whole, now_s)
             return
         total = sum(sl.staged for sl in self.active_slots)
         whole = (total // row) * row
@@ -736,14 +774,12 @@ class _Timeline:
                 break
             take = min(sl.staged, rem)
             if take > 0:
-                sl.staged -= take
-                self._write_pages(sl.entry, take, "decode", now_s)
+                self._flush_slot_decode(sl, take, now_s)
                 rem -= take
 
     def _complete_slot(self, sl, now_s):
         if sl.staged > 0:
-            self._write_pages(sl.entry, sl.staged, "decode", now_s)
-            sl.staged = 0
+            self._flush_slot_decode(sl, sl.staged, now_s)
         sl.entry.stored_tokens = sl.end
         self.completed += 1
         if sl.prefix is not None:
@@ -892,11 +928,13 @@ class _Timeline:
         # Advance active slots by 1 decode step.
         next_t = (step_idx + 1) * self.step_s if self.timed_prefill else self.cur_t + self.step_s
         finished = []
+        deaths = []
         for sl in self.active_slots:
             new_ctx = sl.ctx + 1
-            delta = self.stored_pages(new_ctx) - self.stored_pages(sl.ctx)
-            if delta > 0:
-                sl.staged += delta
+            sl.staged += self._written_pages(sl.ctx, new_ctx)
+            dead = self._dead_pages(sl.ctx, new_ctx)
+            if dead:
+                deaths.append((sl, dead))
             sl.ctx = new_ctx
             if sl.ctx >= sl.end:
                 finished.append(sl)
@@ -907,6 +945,8 @@ class _Timeline:
             self._admit_pending(self.cur_t, until_s=next_t)
         self.cur_t = next_t
         # Complete finished slots, flush staged decode pages, run housekeeping, admit pending.
+        for sl, dead in deaths:
+            sl.dead += self._retire_dead(sl.entry, dead)
         for sl in finished:
             self.active_slots.remove(sl)
             self._complete_slot(sl, self.cur_t)

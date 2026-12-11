@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 BURST_BYTES = 64
+UNATTRIBUTED_REQUEST = -1
 
 
 def burst_mask_runs(mask):
@@ -35,6 +36,7 @@ class Request:
     burst_bytes: int = 4096
     burst_runs: int = 1  # contiguous runs of wanted 64 B units: one burst read command each
     burst_mask: int = 0  # bit i selects 64 B unit i; zero means no explicit offsets
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -71,6 +73,7 @@ class LayerPages:
     hbf_elements: int = 0
     subbatch: np.ndarray | None = None  # explicit submitted batch IDs, when read from an address trace
     burst_mask: np.ndarray | None = None  # optional uint64 bitmap per 4 KiB page
+    request_ids: np.ndarray | None = None
 
     def __len__(self):
         return len(self.lpa)
@@ -146,7 +149,7 @@ def burst_runs(intervals, start, token_bytes, burst=BURST_BYTES, *, payload_byte
     return runs
 
 
-def schedule(cfg, layout, accesses):
+def schedule(cfg, layout, accesses, *, request_heads=None):
     """Deduplicate logical token accesses into sub-batches of ``Request``s (writes before reads)."""
     if any(spec.density != 1 for spec in layout.all_tensors):
         raise ValueError("Tensor density < 1 is supported by the numpy analysis engine only")
@@ -161,18 +164,20 @@ def schedule(cfg, layout, accesses):
         t = layout.tensor_index(access.kind)
         tokens = layout.tokens(t)
         blocks, first = layout.token_blocks(t, access.token_start, access.token_end)
+        request_id = access.kv_head // request_heads if request_heads is not None else 0
         for block in blocks:
             start = first + block * tokens
             lpa = layout.lpa(access.layer, access.kv_head, t, block)
-            group.setdefault(lpa, (t, start, []))[2].append((
-                max(access.token_start, start), min(access.token_end, start + tokens)
-            ))
+            tensor, first_token, intervals, owner = group.setdefault(lpa, (t, start, [], request_id))
+            if owner != request_id and owner != UNATTRIBUTED_REQUEST:
+                group[lpa] = tensor, first_token, intervals, UNATTRIBUTED_REQUEST
+            intervals.append((max(access.token_start, start), min(access.token_end, start + tokens)))
     batches = []
     serials = Counter()
     limit = cfg.batch_pages
     for (step, layer, op), pages in sorted(logical.items(), key=lambda item: (*item[0][:2], item[0][2] == "R")):
         requests = []
-        for lpa, (t, start, intervals) in sorted(pages.items()):
+        for lpa, (t, start, intervals, request_id) in sorted(pages.items()):
             payload = layout.tensors[t].useful_token_bytes
             useful = union_size(intervals) * payload
             filled = min(start + layout.tokens(t), layout.windows[layout.tensors[t].name][1]) - start
@@ -184,7 +189,7 @@ def schedule(cfg, layout, accesses):
                 for lo, hi in burst_chunks(intervals, start, token, payload_bytes=payload):
                     mask |= (1 << hi) - (1 << lo)
             requests.append(Request(lpa, op, useful, burst_bytes(intervals, start, token, payload_bytes=payload),
-                                    burst_runs(intervals, start, token, payload_bytes=payload), mask))
+                                    burst_runs(intervals, start, token, payload_bytes=payload), mask, request_id))
         for start in range(0, len(requests), limit):
             serial = serials[step, layer]
             serials[step, layer] += 1
@@ -274,7 +279,7 @@ def attended_tokens(head, lo, hi, context):
     return int(tokens.sum())
 
 
-def layer_pages(cfg, layout, step, layer, rows, cached=None, attend=None):
+def layer_pages(cfg, layout, step, layer, rows, cached=None, attend=None, *, request_heads=None):
     """Pages of one (step, layer) from an (n, 4) int64 array of (head, tensor, token_start, token_end),
     where tensor indexes ``layout.all_tensors``. HBM-tier rows (and HBM-cached hits flagged by
     ``cached``) become ``hbm_bytes``; every row counts towards the tokens read per tensor
@@ -348,12 +353,18 @@ def layer_pages(cfg, layout, step, layer, rows, cached=None, attend=None):
     new[:1] = True
     np.not_equal(lpa[1:], lpa[:-1], out=new[1:])
     group = np.cumsum(new) - 1
+    burst_starts = np.flatnonzero(new)
+    request_ids = None
+    if len(lpa) and request_heads is not None and request_heads < layout.shape.kv_heads:
+        owners = head[order] // request_heads
+        request_ids = np.minimum.reduceat(owners, burst_starts)
+        request_ids[request_ids != np.maximum.reduceat(owners, burst_starts)] = UNATTRIBUTED_REQUEST
     tokens, _ = _union(group, lo, hi, int(tpp.max()) + 1 if len(tpp) else 1)
     token_bytes = np.asarray([spec.token_bytes for spec in layout.tensors], dtype=np.int64)[t]
     payload = np.asarray([spec.useful_token_bytes for spec in layout.tensors], dtype=np.int64)[t]
     useful = tokens * payload[new]
     first_byte, end_byte = lo * token_bytes, hi * token_bytes
-    burst_group, burst_starts = group, np.flatnonzero(new)
+    burst_group = group
     padded = payload != token_bytes
     if padded.any():
         counts = np.where(padded, hi - lo, 1)
@@ -378,10 +389,10 @@ def layer_pages(cfg, layout, step, layer, rows, cached=None, attend=None):
                       hbm_bytes=int(hbm_bytes), attended_tokens=attended,
                       tensor_tokens={specs[i].name: int(tensor_tokens[i]) for i in range(len(specs))},
                       dequant_ops=float(dequant), attended_elements=elements, hbf_elements=hbf_elements,
-                      burst_mask=mask)
+                      burst_mask=mask, request_ids=request_ids)
 
 
-def iter_layer_pages(cfg, layout, accesses):
+def iter_layer_pages(cfg, layout, accesses, *, request_heads=None):
     """``LayerPages`` of every (step, layer) with reads, in (step, layer) order.
 
     Accesses are validated as ``schedule`` validates them; writes go through ``schedule`` itself
@@ -412,4 +423,4 @@ def iter_layer_pages(cfg, layout, accesses):
         flags = np.frombuffer(flags_by_layer.pop((step, layer)), dtype=np.int8)
         cached = (flags & 1) != 0 if has_cached else None
         attend = (flags & 2) == 0 if has_query_subset else None
-        yield layer_pages(cfg, layout, step, layer, rows, cached=cached, attend=attend)
+        yield layer_pages(cfg, layout, step, layer, rows, cached=cached, attend=attend, request_heads=request_heads)

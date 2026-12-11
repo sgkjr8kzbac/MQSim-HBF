@@ -30,6 +30,9 @@ arrival_s,prompt_tokens,output_tokens,prefix_id,prefix_tokens
 | `output_tokens` | 是 | int | 解码输出长度（token 数），`>= 1` |
 | `prefix_id` | 否 | int / 空 | 共享前缀分组 ID（非负整数）；留空或 `-1` 表示无共享前缀 |
 | `prefix_tokens` | 否 | int / 空 | 该前缀分组的共享 token 数，`0 <= prefix_tokens <= prompt_tokens`；仅当存在 `prefix_id` 时允许出现。若未提供此列，可在导入时通过 `prefix_tokens` 参数（或 `--prefix-tokens`）为带 `prefix_id` 的请求指定固定前缀长度 |
+| `session_id` | 否 | int / 空 | 会话编号，用于会话级路由；留空或 `-1` 表示无会话编号 |
+| `prefix_hashes` | 否 | JSON 整数数组 / 空 | 按顺序保存原始提示的块哈希，供 `--prefix-mode block` 识别跨组的部分前缀命中。Mooncake 转 CSV 时保留此列 |
+| `prefix_hash_block_tokens` | 否 | int / 空 | 每个源哈希块的 token 数，正整数，留空时为 512 |
 
 转换为 `Workload` / `Request` 时的语义：
 - 当 `prefix_id` 有效且共享长度 `pt > 0` 时，请求拆分为共享前缀 `pt` tokens（由同组请求复用，空闲后保留 `retain_s` 秒）与私有未命中后缀 `input = prompt_tokens - pt` tokens，解码生成 `output_tokens` tokens；

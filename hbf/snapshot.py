@@ -42,12 +42,12 @@ def timing_report(cfg, step_rows, plane_groups=(1,), protocol=None):
               f"tR = {cfg.read_ns} ns，每页传输 {cfg.transfer_ns} ns。理想下界：有效轮数 × tR、最忙核心通道的传输、"
               "最忙主机链路三者取大，不计命令开销，感测与传输完全重叠。估算：按核心通道逐轮累加命令、感测、R/B 和"
               "传输（含 cache read 的重叠），整层作为一次突发；按子批相加的估算与 MQSim 的运行方式对应。"]
-    if cfg.dies == cfg.planes == 1:
+    if cfg.chip_as_plane:
         report.append("chip 当 plane 的拓扑每页一条命令，没有估算，只给理想下界。")
     elif not hbf_command_model(cfg):
         report.append(f"注意：估算只在 HBF 命令模型（`{HBF_COMMAND_MODEL}`）、tR = 4,096 ns 下与 MQSim 校准过，"
                       "当前配置下未经验证。")
-    if cfg.dies != cfg.planes or cfg.planes > 1:
+    if not cfg.chip_as_plane:
         per_die = cfg.planes
         if any(1 < group < per_die for group in plane_groups):
             report.append("联动组小于一个 die 时的估算仅提供分析结果。")
@@ -297,7 +297,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             cfg, layout, accesses, prefill=prefill_layout, emit_placement_writes=emit_placement_writes,
             expected_steps=expected_steps, protocol=protocol, layout_name=layout_name,
             config_meta={"mode": mode, **generation} if input_csv is None else {"input_csv": str(input_csv)},
-            stream_reads=hbfsim_event_timing,
+            stream_reads=hbfsim_event_timing, request_heads=requests[1] if isinstance(requests, tuple) else None,
         )
         if hbfsim_event_timing and has_weights:
             return attach_read_weights(
@@ -426,10 +426,14 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         outcome = ev.evaluate(rows, system["model"], system["gpu"], system["options"], system_meta, **timing)
         write_table(directory / "system_layers.csv", outcome.layers)
         write_table(directory / "system_steps.csv", outcome.steps)
-        if event_layers is not None:
+        aic_source = ev.aic_source_metadata(outcome)
+        if aic_source or event_layers is not None:
             path = directory / "meta.json"
             recorded = json.loads(path.read_text())
-            recorded["hbf_event_artifact_sha256"] = ev.event_replay_fingerprints(directory)
+            if aic_source:
+                recorded["system"].update(aic_source)
+            if event_layers is not None:
+                recorded["hbf_event_artifact_sha256"] = ev.event_replay_fingerprints(directory)
             dump(path, recorded)
         report.extend(ev.report_lines(outcome) + [""])
         if kv_format and kv_format.notes:

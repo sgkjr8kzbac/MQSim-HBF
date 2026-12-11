@@ -125,6 +125,8 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
     if policy not in POLICIES:
         raise ValueError(f"policy must be one of {', '.join(POLICIES)}")
     geometry, clock = lifetime_geometry(geometry, clock)
+    if getattr(getattr(clock, "weight_split", None), "has_hbf_weights", False):
+        raise ValueError("HBF-resident weights require the event simulation for capacity and wear accounting")
     validate_lifetime_policy(geometry, policy)
     validate_analytic_workload(workload)
     if m5 not in M5_MODES + ("off",):

@@ -410,7 +410,7 @@ overlap = "serial"
    | 列 | 类型 | 说明 |
    |---|---|---|
    | `step`、`layer`、`subbatch` | `int64` | 所属步、层和提交子批；`step = -1` 表示 prefill 或初始化写入；各后端按这三列统一赋到达时刻 |
-   | `request` | `int64` | 多请求放置时的请求编号 |
+   | `request` | `int64` | 快照轨迹中的请求编号，从 0 开始。合并后的多请求读、共享前缀写和其他无单一归属的操作记为 -1 |
    | `op` | `U1` | `R` 读、`W` 写、`D` 逻辑释放（不发器件命令，只更新页存活状态；擦除不单列，写 page 0 时按 §5.4.1 自动触发） |
    | `lpa` | `int64` | 主机地址；物理位置由 [hbf/device/address.py](hbf/device/address.py) 唯一决定 |
    | `useful_bytes`、`burst_bytes`、`burst_runs` | `int64` | 有效字节、64 B 读突发字节和连续段数 |

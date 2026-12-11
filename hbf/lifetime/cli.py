@@ -195,6 +195,10 @@ def configure(args):
         weight_hbf_frac=args.weight_hbf_frac,
         weight_hbf_layers=args.weight_hbf_layers,
     )
+    if args.analytic and args.prefill == "colocated":
+        raise ValueError("--prefill colocated requires the event simulation")
+    if args.analytic and args.weights != "hbm":
+        raise ValueError("HBF-resident weights require the event simulation for capacity and wear accounting")
     if args.prefill_write_model == "arrival":
         if args.analytic:
             raise ValueError("--prefill-write-model arrival requires the event simulation")
@@ -265,7 +269,9 @@ def configure(args):
     sim_options.update(t_prog=args.program_ns or params["program_ns"], t_bers=args.erase_ns or params["erase_ns"])
     if not args.analytic:
         SimOptions(**sim_options)
+    from ..run import lifetime_config_from_args
     return {"models": models, "gpu": gpu_spec, "gpu_name": gpu_name, "formats": formats,
+            "replay_config": lifetime_config_from_args(args, formats, gpu_name),
             "kv_spec": args.kv_spec, "topology": args.topology,
             "banks": dev_cfg.units, "dies": dev_cfg.hbf_dies, "banks_per_die": dev_cfg.banks_per_die,
             "host_channels": dev_cfg.host_channels, "page_bytes": dev_cfg.page_bytes,
@@ -396,7 +402,7 @@ def run(directory, **config):
             if so.strict_hbm_fit:
                 opts_meta["strict_hbm_fit"] = True
     meta = {key: value for key, value in config.items()
-            if key not in ("models", "gpu", "workloads", "options", "calibration_dir")}
+            if key not in ("models", "gpu", "workloads", "options", "calibration_dir", "replay_config")}
     meta |= {"models": [model.name for model in config["models"]], "gpu": config["gpu_name"],
              "workloads": [{"name": w.name, "description": w.describe(), "source": w.source}
                            for w in config["workloads"]],
@@ -448,14 +454,9 @@ def _simulation_run(directory, config):
             values = {option.name: config[option.name] for option in fields(SimOptions) if option.name in config}
             options = SimOptions(**(values | {"x": x, "share": share, "pe_limits": tuple(config["pe_limits"])}))
             sim = simulate(geometry, clock, sim_workload, device, options, model=model, gpu=config["gpu"])
-            # The closed form has no HBF weight capacity or refresh accounting.
-            # An unspecified split assigns half the weights to HBF.
-            hbf_weights = options.weights != "hbm" and (
-                options.weights == "hbf" or (options.weight_hbf_layers or 0) > 0
-                or (options.weight_hbf_frac or 0) > 0
-                or (options.weight_hbf_layers is None and options.weight_hbf_frac is None))
+            # The closed form assumes disaggregated prefill and keeps model weights in HBM.
             ref = {}
-            if not hbf_weights:
+            if options.weights == "hbm" and options.prefill == "disaggregated":
                 try:
                     ref = analytic(geometry, clock, workload, device, policy=config["policy"], x_values=(x,),
                                    pe_limits=config["pe_limits"], share=share, hot=config["hot"],

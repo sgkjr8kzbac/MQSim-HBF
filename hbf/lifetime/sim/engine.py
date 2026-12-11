@@ -415,14 +415,16 @@ class Simulator(_StorageMixin, _OpsMixin):
 
     def _context_limit(self, on, n, placement):
         """Find the first context that changes the HBF read rounds or link load."""
-        if n <= 1 or type(self.clock) is ConstantClock:
+        if n <= 1:
+            return n
+        if getattr(self.geo, "has_hbf_sliding_window", False):
+            return 1
+        if type(self.clock) is ConstantClock:
             return n
         if not hasattr(self.clock, "geometry"):
             return 1
         if self.hbm_out:
             return min(n, min(self.geo.tpp)) if hasattr(self.clock, "options") else n
-        if self.geo.has_hbf_sliding_window:
-            return 1
         clock = self.clock
         if not hasattr(clock, "banks"):
             return 1
@@ -472,14 +474,6 @@ class Simulator(_StorageMixin, _OpsMixin):
                 self.sl_staged[on] += self.geo.written_pages(ctx0, ctx1)
             else:
                 self.sl_staged[on] += self.geo.stored_pages(ctx1) - self.geo.stored_pages(ctx0)
-        if hasattr(self.geo, "dead_pages"):
-            dead = self.geo.dead_pages(ctx0, ctx1)
-            if dead.any():
-                for idx in np.flatnonzero(dead).tolist():
-                    slot = int(on[idx])
-                    rem = self._retire_dead(int(self.sl_entry[slot]), float(dead[idx]))
-                    if rem > EPS:
-                        self.sl_dead[slot] += rem
         if self.vllm is not None:
             for idx, slot in enumerate(on.tolist()):
                 self._vllm_write(int(self.sl_entry[slot]), int(ctx0[idx]), int(ctx1[idx]))
@@ -526,6 +520,14 @@ class Simulator(_StorageMixin, _OpsMixin):
         max_scale = max(self.read_scale, self.weight_read_scale if self.weight_entries else 0.0)
         mult = 2 if self.opt.prefix_mode != "none" else 1
         self.pending_read_upper += k * (len(on) * mult + len(self.weight_entries)) * max_scale * self.dev.pages_per_block
+        if hasattr(self.geo, "dead_pages"):
+            # Retiring rows flushes the reads of the step that used them.
+            dead = self.geo.dead_pages(ctx0, ctx1)
+            for idx in np.flatnonzero(dead).tolist():
+                slot = int(on[idx])
+                rem = self._retire_dead(int(self.sl_entry[slot]), float(dead[idx]))
+                if rem > EPS:
+                    self.sl_dead[slot] += rem
         self.sl_ctx[on] = ctx1
         self.sl_gen[on] += k
         observed = max(0.0, self.t - max(self.warmup, start))
