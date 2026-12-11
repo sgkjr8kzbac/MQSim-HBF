@@ -143,12 +143,15 @@ def run_scaled_verification(binary):
 
             kv_prog = tl_stats["host_programs"]
             ref_prog = tl_stats["refresh_programs"]
+            # Include the timeline's final completion in the shared half-open
+            # observation window, stopping before the next completion.
+            duration_s = tl_stats["duration_s"] + c["step_s"] / 2
             mq_rates = rates_from_counts(
                 mq_counts,
                 total_blocks=c["max_segments"] * cfg.units,
                 pages_per_block=cfg.pages_per_block,
                 page_bytes=cfg.page_bytes,
-                duration_s=tl_stats["duration_s"],
+                duration_s=duration_s,
                 kv_programs=kv_prog,
                 refresh_programs=ref_prog,
             )
@@ -163,8 +166,8 @@ def run_scaled_verification(binary):
             clock = _FixedStepClock(c["step_s"], c["layers"])
             opts = SimOptions(
                 policy=c["policy"], x=float(c["x"]), retention_s=c["retention_s"],
-                hours=tl_stats["duration_s"] / 3600.0, warmup_h=0.0,
-                quantum_s=c["step_s"], report_s=max(tl_stats["duration_s"], 1.0),
+                hours=duration_s / 3600.0, warmup_h=0.0,
+                quantum_s=c["step_s"], report_s=max(duration_s, 1.0),
                 rd_slack=0.0, refresh=c["refresh"], low_watermark=c["low_watermark"],
                 m5="off",
             )
@@ -181,7 +184,7 @@ def run_scaled_verification(binary):
             row = {
                 "case": c["name"],
                 "steps": c["steps"],
-                "duration_s": round(tl_stats["duration_s"], 4),
+                "duration_s": round(duration_s, 4),
                 "segments": c["max_segments"],
                 "blocks_exact_match": cmp_blocks["exact_match"],
                 "mqsim_reads": cmp_blocks["mqsim_totals"][0],

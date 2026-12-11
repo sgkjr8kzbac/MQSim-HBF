@@ -105,6 +105,9 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
     ``geometry`` is any object with ``layers``, ``stored_pages(np.ndarray)`` (e.g.
     ``hbf.lifetime.geometry.Geometry``). ``step_s`` is the physical duration (seconds) of one
     decode step used to advance request arrivals, session think times, and retention timers.
+    ``duration_s`` includes the final step's completion events. A half-open simulator window
+    comparing instant-prefill counts must end after that boundary and before the next step
+    completes; use the same observation duration when normalizing both sets of counts.
 
     Timed prefill uses one FIFO compute or transfer resource. ``colocated`` spreads new KV
     writes over uncached tokens / ``prefill_rate`` (tokens/s). ``disaggregated`` uses new KV
@@ -479,11 +482,11 @@ class _Timeline:
         self.seg_block_reads[s] = [0] * self.row
         self.seg_max_reads[s] = 0
 
-    def _reclaim(self, force=False):
+    def _reclaim(self, force=False, target=None):
         for _ in range(self.S):
             if not force and len(self.free_set) >= self.low_wm:
                 break
-            if force and len(self.free_set) >= 1:
+            if force and (target() if target is not None else len(self.free_set) >= 1):
                 break
             # Greedy victim: full unowned (or idle-owned) non-busy segment with fewest live pages.
             cands = []
@@ -518,6 +521,49 @@ class _Timeline:
 
     # -- requests ------------------------------------------------------------------------------
 
+    def _admission_segments(self, writes, decode):
+        """Count new segments for aligned prefill and all outstanding decode appends."""
+        fills, epochs = {}, {}
+        needed = 0
+
+        def append(entry, pages, align=False, prefill=False):
+            nonlocal needed
+            if pages <= 0:
+                return
+            if self.policy == "dedicated":
+                key, segment = ("owner", entry.eid), entry.dseg
+            else:
+                key = -1 if self.separate_prefix and entry.kind == "prefix" else entry.bucket
+                segment = self.frontiers.get(key, -1)
+            if key not in fills:
+                fills[key] = self.seg_fill[segment] if segment >= 0 else 0
+                epochs[key] = self.frontier_epochs.get(key, -1)
+            fill = fills[key]
+            if self.policy != "dedicated":
+                if prefill and 0 <= epochs[key] < entry.epoch:
+                    fill = 0
+                if align and self.align == "row":
+                    fill = math.ceil(fill / self.row) * self.row
+            total = fill + pages
+            needed += max(0, math.ceil(total / self.P) - int(fill > 0))
+            fills[key] = total % self.P
+            if prefill:
+                epochs[key] = max(epochs[key], entry.epoch)
+
+        for transfer in self.pending_prefills:
+            sl = transfer.slot
+            append(sl.prefix, max(0, transfer.prefix_pages - transfer.written),
+                   transfer.written == 0, True)
+            append(sl.entry, transfer.private_pages - max(0, transfer.written - transfer.prefix_pages),
+                   transfer.align_private and transfer.written <= transfer.prefix_pages, True)
+        for entry, pages, align in writes:
+            append(entry, pages, align, True)
+        slots = [*self.active_slots, *(t.slot for t in self.pending_prefills)]
+        for sl in slots:
+            append(sl.entry, self.stored_pages(sl.end) - self.stored_pages(sl.ctx) + sl.staged)
+        append(writes[-1][0], decode)
+        return needed
+
     def _new_entry(self, kind, req, now_s, key=None):
         eid = self.next_eid
         self.next_eid += 1
@@ -543,10 +589,32 @@ class _Timeline:
         keep = [e.eid for e in (sess, pre) if e is not None]
         self.protected.update(keep)
         try:
-            # Ensure free space before admitting.
-            free_pages = len(self.free_set) * self.P + sum(self.P - self.seg_fill[s] for s in self.frontiers.values())
-            if free_pages < own + pre_need + self.row:
-                self._reclaim(force=True)
+            # Plan against the actual frontiers without allocating entries or LPAs yet.
+            bucket, epoch = frontier_bucket(
+                self.lifetime_bucket, start=now_s, output=req.output,
+                bounds=self.lifetime_bucket_bounds, window=self.lifetime_bucket_window_s,
+                slots=self.n_buckets)
+            private = sess or _Entry(-1, "private", bucket=bucket, epoch=epoch)
+            writes = []
+            if new_prefix:
+                pre_bucket, pre_epoch = frontier_bucket(
+                    self.lifetime_bucket, start=now_s, output=req.output,
+                    bounds=self.lifetime_bucket_bounds, window=self.lifetime_bucket_window_s,
+                    slots=self.n_buckets, prefix=True, separate_prefix=self.separate_prefix)
+                writes.append((_Entry(-2, "prefix", bucket=pre_bucket, epoch=pre_epoch), pre_need, True))
+            writes.append((private, own, sess is None))
+            decode = stored_pages(end) - stored_pages(start)
+            fits = lambda: len(self.free_set) >= self._admission_segments(writes, decode) + self.low_wm - 1
+            if not fits():
+                for s in list(self.frontiers.values()):
+                    if self.seg_live[s] == 0:
+                        self._close_segment(s)
+                        if fits():
+                            break
+            if not fits():
+                self._reclaim(force=True, target=fits)
+            if len(self.free_set) < self._admission_segments(writes, decode):
+                return False
             if group is not None:
                 if pre is None:
                     pre = self._new_entry("prefix", req, now_s, key=("prefix", group))
@@ -602,6 +670,7 @@ class _Timeline:
         else:
             self.active_slots.append(slot)
         self.admitted += 1
+        return True
 
     def _admit_pending(self, now_s, until_s=None):
         queue = self.queue
@@ -614,8 +683,9 @@ class _Timeline:
             group = (req.prefix, req.prefix_tokens or self.workload.prefix_tokens) if req.prefix >= 0 else None
             if group in self.pending_prefixes:
                 break
+            if not self._admit_one(req, max(now_s, req.arrival) if self.timed_prefill else now_s, group):
+                break
             queue.pop(0)
-            self._admit_one(req, max(now_s, req.arrival) if self.timed_prefill else now_s, group)
 
     def _advance_prefills(self, now_s):
         # Allocate LPAs only as whole pages finish. Prefix pages are written before private

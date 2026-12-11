@@ -95,12 +95,15 @@ def test_r6b_scaled_mqsim_matches_python_simulator(binary, tmp_path, case):
     cmp_res = compare_block_counts(mq_counts, py_counts)
     assert cmp_res["exact_match"], cmp_res
 
+    # The timeline includes its final completion. End the shared half-open
+    # observation window before the next completion, and use it for both rates.
+    duration_s = tl_stats["duration_s"] + step_s / 2
     mq_rates = rates_from_counts(
         mq_counts,
         total_blocks=case["segs"] * cfg.units,
         pages_per_block=cfg.pages_per_block,
         page_bytes=cfg.page_bytes,
-        duration_s=tl_stats["duration_s"],
+        duration_s=duration_s,
         kv_programs=tl_stats["host_programs"],
         refresh_programs=tl_stats["refresh_programs"],
     )
@@ -110,12 +113,13 @@ def test_r6b_scaled_mqsim_matches_python_simulator(binary, tmp_path, case):
     )
     opts = SimOptions(
         policy="packed", x=256.0, retention_s=0.0,
-        hours=tl_stats["duration_s"] / 3600.0, warmup_h=0.0,
-        quantum_s=step_s, report_s=max(tl_stats["duration_s"], 1.0),
+        hours=duration_s / 3600.0, warmup_h=0.0,
+        quantum_s=step_s, report_s=max(duration_s, 1.0),
         rd_slack=0.0, refresh=case["refresh"], low_watermark=2, m5="off",
     )
     sim = sim_simulate(geo, _FixedClock(step_s, case["layers"]), case["wl"], dev, opts)
     sres = sim.result
+    assert sres["decode_steps"] == tl_stats["steps"]
 
     pec_rel = abs(mq_rates["avg_pec_opened_per_day"] - sres["avg_pec_per_day"]) / sres["avg_pec_per_day"]
     ref_rel = abs(mq_rates["refresh_to_kv"] - sres["refresh_to_kv"]) / sres["refresh_to_kv"]

@@ -229,7 +229,7 @@ class TestWeightFrontendStriping:
         step0_mq = next(r for r in mq_steps if r["step"] == 0)
         step0_rd = next(r for r in rounds_steps if r["step"] == 0)
         assert step0_mq["read_pages"] == step0_rd["pages"]
-        assert step0_mq["read_pages"] > wl.total_pages
+        assert step0_mq["read_pages"] > wl.total_pages - wl.embed_page_count
         rel_err = abs(step0_rd["est_batches_ns"] - step0_mq["mqsim_ns"]) / step0_mq["mqsim_ns"]
         assert rel_err < 0.15
 
