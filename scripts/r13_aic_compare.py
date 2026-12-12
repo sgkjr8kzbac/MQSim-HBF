@@ -84,6 +84,8 @@ def run_compare(output_csv: Path, *, aic_tables_dir: Path | None = None) -> list
                         "stacks": STACKS,
                         "analysis_batch": analysis_batch,
                         "selection": "static",
+                        "attention_dense": True,
+                        "read_unit": "page",
                         "kv_format": fmt.name,
                     }
                     for overlap in OVERLAPS:
@@ -113,10 +115,12 @@ def run_compare(output_csv: Path, *, aic_tables_dir: Path | None = None) -> list
                             "batch": batch,
                             "stacks": STACKS,
                             "overlap": overlap,
+                            "read_unit": meta["read_unit"],
                             "aic_framework": ca["aic_framework"],
                             "aic_version": ca["aic_version"],
                             "aic_commit": (ca["aic_commit"] or "")[:12],
                             "aic_fallback_count": len(ca.get("aic_fallbacks") or ()),
+                            "aic_fallbacks": " | ".join(ca.get("aic_fallbacks") or ()),
                             "pre_roof_us": f"{cr['pre_ns'] / 1e3:.3f}",
                             "pre_aic_us": f"{ca['pre_ns'] / 1e3:.3f}",
                             "pre_aic_over_roof": f"{ca['pre_ns'] / cr['pre_ns']:.4f}",

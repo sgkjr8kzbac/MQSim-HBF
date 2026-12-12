@@ -42,8 +42,9 @@ from typing import Callable
 
 from .backends.rounds.analysis import TIMING_KEYS
 from .cli import build_run_parser, configure
-from .run import resolve_grid_key
-from .snapshot import pipeline
+from .models import HbmCapacityError
+from .run import config_to_run_argv, resolve_grid_key
+from .snapshot import build_layout, pipeline
 from .util import write_table
 
 MAX_JOBS = 3
@@ -55,7 +56,9 @@ STEP_KEYS = ("pages", "rounds", "min_rounds", "channel_rounds", "protocol_rounds
 SYSTEM_KEYS = ("tpot_hbf_est_ns", "tpot_hbf_bound_ns", "tpot_hbm_ns", "tokens_per_s_hbf", "tokens_per_s_hbm",
                "hbf_over_hbm", "hbf_wait_share")
 FIT_KEYS = ("hbm_fits", "hbm_fits_hbf")
-UTILIZATION_KEYS = ("hbf_stacks", "hbf_stack_gb_s", "stack_gib", "page_bytes", "kv_bytes", "hbf_read_bytes")
+UTILIZATION_KEYS = ("hbf_stacks", "hbf_stack_gb_s", "stack_gib", "page_bytes", "kv_bytes", "hbf_read_bytes",
+                    "hbf_kv_transfer_bytes", "hbf_weight_transfer_bytes",
+                    "mean_step_tokens_per_s_hbf", "mean_step_tokens_per_s_hbm")
 AIC_SOURCE_KEYS = ("aic_commit", "aic_gpu", "aic_framework", "aic_version", "aic_tables_dir", "aic_tables_sha256",
                    "aic_fallbacks")
 WRITE_KEYS = ("write_legal", "write_skips", "write_backward", "write_overwrites", "write_live_erases", "decode_pages",
@@ -76,9 +79,19 @@ def _analysis_execute(directory, run):
     row.update(hbf_stacks=stacks, hbf_stack_gb_s=cfg.aggregate_gb_s,
                stack_gib=cfg.units * cfg.blocks_per_plane * cfg.pages_per_block * cfg.page_bytes / 2**30,
                page_bytes=cfg.page_bytes)
-    if row["pages"] is not None and row["hbf_read_bytes"] is None:
+    if run["system"] is None and row["pages"] is not None:
         batch = run["batch"]
-        row["hbf_read_bytes"] = row["pages"] * cfg.page_bytes * (batch / (-(-batch // stacks)))
+        wanted = run["protocol"] and run["protocol"].read_unit == "wanted"
+        read_bytes = row["burst_bytes"] if wanted else row["pages"] * cfg.page_bytes
+        weights = 0
+        if run["weights"] != "hbm":
+            # Without ext/system the trace still contains one stack's weight shard.
+            layers = _group1(directory / "analysis_layers.csv")
+            read_bytes -= sum(layer.get("weight_burst_bytes", 0) for layer in layers) / len(
+                {layer["step"] for layer in layers})
+            weights = decoded_weight_bytes(json.loads((directory / "meta.json").read_text()))
+        kv = read_bytes * (batch / (-(-batch // stacks)))
+        row.update(hbf_kv_transfer_bytes=kv, hbf_weight_transfer_bytes=weights, hbf_read_bytes=kv + weights)
     return row
 
 
@@ -302,11 +315,43 @@ def _mean(values):
     return total / len(values)
 
 
+def resident_kv_bytes(system, config=None):
+    """Batch HBF footprint, excluding HBM staging copies even for older saved runs."""
+    resident = system.get("hbf_kv_resident_bytes")
+    if resident is None and "hbm_reuse_write_bytes_by_layer" in system:
+        # Older runs only recorded HBM including scratch space. Rebuild just the layout.
+        if not config or not config.get("kv"):
+            return None
+        parser = build_run_parser()
+        parser.error = _raise
+        run = configure(parser.parse_args(config_to_run_argv(config)))
+        layout = build_layout(run["cfg"], run["shape"], run["layout_name"], run["tensors"],
+                              run["requests"], run["kv_spec"])
+        resident = layout.pages * run["cfg"].page_bytes
+    if resident is not None:
+        return resident * system["batch"] / system["analysis_batch"]
+    if "kv_bytes_per_request" in system:
+        return system["batch"] * max(0, system["kv_bytes_per_request"] - system.get("hbm_tier_bytes_per_request", 0))
+    return None
+
+
+def decoded_weight_bytes(meta):
+    """Full-batch weight traffic from older traces, excluding the input embedding."""
+    weights = meta.get("weights")
+    if not weights:
+        return 0
+    if "total_pages" not in weights or "embed_pages" not in weights:
+        return None
+    page = (meta.get("system") or {}).get("hbf_page_bytes", 4096)
+    return (weights["total_pages"] - weights["embed_pages"]) * page
+
+
 def summarize_run(directory, head_dim):
     """Summary columns of one finished run directory.
 
     Values from analysis_steps.csv (plane group 1) and system_steps.csv are means over the run's
-    decode steps, except ``max_block_reads`` (maximum over steps) and ``hbm_fits``/``hbm_fits_hbf``
+    decode steps, except throughput (total tokens / total time), ``max_block_reads`` (maximum over steps)
+    and ``hbm_fits``/``hbm_fits_hbf``
     (true only if every step fits). A mean is empty when any step lacks the value, e.g. an
     estimate that does not exist for the topology. ``bottleneck`` is the most common per-layer
     bottleneck of group 1 over all steps. ``effective_gb_s`` = hbf_elements x 2 B (the K and V
@@ -337,11 +382,24 @@ def summarize_run(directory, head_dim):
     meta_path = directory / "meta.json"
     meta = json.loads(meta_path.read_text()) if meta_path.is_file() else {}
     sys_meta = meta.get("system") or {}
-    if "kv_bytes_per_request" in sys_meta:
-        row["kv_bytes"] = sys_meta["batch"] * max(
-            0, sys_meta["kv_bytes_per_request"] - sys_meta.get("hbm_tier_bytes_per_request", 0)
-        )
-    row["hbf_read_bytes"] = _mean([step.get("hbf_kv_transfer_bytes") for step in system])
+    for tier, duration in (("hbf", "tpot_hbf_est_ns"), ("hbm", "tpot_hbm_ns")):
+        rate = f"tokens_per_s_{tier}"
+        row[f"mean_step_{rate}"] = row[rate]
+        if row[rate] is not None and row[duration] and sys_meta.get("batch"):
+            row[rate] = sys_meta["batch"] * 1e9 / row[duration]
+    config = None
+    if "hbf_kv_resident_bytes" not in sys_meta and "hbm_reuse_write_bytes_by_layer" in sys_meta:
+        config_path = directory / "config.json"
+        if config_path.is_file():
+            config = json.loads(config_path.read_text())
+    row["kv_bytes"] = resident_kv_bytes(sys_meta, config)
+    kv = _mean([step.get("hbf_kv_transfer_bytes") for step in system])
+    weights = _mean([step.get("hbf_weight_transfer_bytes") for step in system])
+    if system and "hbf_weight_transfer_bytes" not in system[0]:
+        weights = decoded_weight_bytes(meta)
+    row["hbf_kv_transfer_bytes"] = kv
+    row["hbf_weight_transfer_bytes"] = weights
+    row["hbf_read_bytes"] = kv + weights if kv is not None and weights is not None else None
     if sys_meta.get("timing") == "aic":
         row.update({f"used_{key}": cell(sys_meta[key]) for key in AIC_SOURCE_KEYS if key in sys_meta})
     check = (meta.get("batch") or {}).get("write_check")
@@ -387,6 +445,8 @@ def run_one(task, tool_name="analysis"):
         row |= tool.execute(directory, run)
     except ValueError as error:
         row["status"] = _status("infeasible", error)
+        if isinstance(error, HbmCapacityError):
+            row["hbm_fits_hbf"] = False
     except Exception as error:  # keep the sweep going; reported at the end
         row["status"] = _status("error", f"{type(error).__name__}: {error}")
     finally:

@@ -23,6 +23,10 @@ def _positive_number(value):
 ATTENTIONS = ("gqa", "mla")
 
 
+class HbmCapacityError(ValueError):
+    """The hybrid configuration exceeds its HBM or base-die SRAM budget."""
+
+
 def experts_touched(experts, top_k, batch):
     """Expected distinct routed experts touched by a decode batch of size ``batch``: E(1 - (1 - k/E)^B)."""
     if not experts:

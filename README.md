@@ -378,6 +378,10 @@ overlap = "serial"
 
 第 1、2 项的拐点汇总：`python3 scripts/knee_summary.py SWEEP_DIR --slo 50`。它读 `hbf sweep` 的输出，按除批大小以外的参数分组，给出每组的拐点批大小 B*、TPOT、吞吐、KV 占用、容量利用率和 HBF 带宽利用率。
 
+- `summary.csv` 中的 `tokens_per_s_hbf` 和 `tokens_per_s_hbm` 按总输出 token 数除以总耗时计算。逐步速率的算术平均另存为 `mean_step_tokens_per_s_hbf` 和 `mean_step_tokens_per_s_hbm`。拐点表对不同种子的实验等权平均。
+- `kv_bytes` 统计 HBF 驻留 KV，跨层共享页只算一次。每步平均 HBF 读量 `hbf_read_bytes` 等于 KV 传输量与权重传输量之和，分别见 `hbf_kv_transfer_bytes` 和 `hbf_weight_transfer_bytes`。单栈模拟多栈时，KV 按总批量与模拟批量之比折算，权重按全部分片计算一次。
+- `tested_batches` 包括容量超限和运行失败的批量。任一种子超限或失败，该批量就不参与选点。超限批量列在 `hbm_infeasible_batches`，其他失败列在 `failed_batches`。有达标点且存在其他失败时标记 `incomplete`。旧版精简结果若缺少恢复权重或跨层复用所需的数据，相关指标可能留空，需重新运行扫描。
+
 寿命模拟的常用选项：
 
 | 选项 | 含义 |
@@ -453,7 +457,7 @@ bash scripts/download_mooncake.sh
 python3 -m hbf lifetime --requests-csv .build/traces/mooncake/conversation_trace.jsonl --requests-retain-s 300 --stacks 4 --hours 24 --mode uniform_tokens --fraction 0.1 --rd-threshold 1e5
 ```
 
-评估复现脚本：[scripts/r7_mooncake_eval.py](scripts/r7_mooncake_eval.py)，结果在 [evidence/r7-mooncake-eval.csv](evidence/r7-mooncake-eval.csv)。
+[R7 评估脚本](scripts/r7_mooncake_eval.py) 先按会话分配请求，再对同一分片开关前缀。比较写入量时请使用[固定分片的 24 小时结果](evidence/replay-2026-12-12/r7-4stack-24h.csv)。[旧表](evidence/r7-mooncake-eval.csv) 中两组的路由策略不同。[本轮其他对照及复现说明](evidence/replay-2026-12-12/README.md)。
 
 **token 级（`access.csv`）**：表头为 `step,layer,kv_head,kind,op,token_start,token_end,bits`，用 `python3 -m hbf run --access-csv PATH` 导入。GPU 采集脚本预留在 `hbf/frontend/trace/capture/`。
 

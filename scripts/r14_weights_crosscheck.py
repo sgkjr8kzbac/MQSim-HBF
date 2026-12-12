@@ -240,7 +240,6 @@ def run_flint_and_analytic_checks() -> list[dict]:
     m70 = load_model("llama-3.1-70b")
     geo70, _ = geometry_for(m70, "bf16")
     # 1-token input (< tpp=16) + hbm_decode -> 0 KV pages written to HBF.
-    w_zero_kv = load_workload("long32k", concurrency=1, input="fixed:1", output="fixed:500000", seed=1)
 
     configs = [
         ("analytic_ocp_x1e5_50sps", 1024, 64, 16, 256, 1e5, 50.0, 1, 8, 512.0, 0.5),
@@ -250,6 +249,8 @@ def run_flint_and_analytic_checks() -> list[dict]:
     ]
     for cid, banks, dies, bpd, ppb, x, steps_s, batch, stacks, cap_gib, hours in configs:
         dev = Device(banks=banks, pages_per_block=ppb, capacity_gib=cap_gib, dies=dies, banks_per_die=bpd, host_channels=16)
+        # This is a prescribed cadence to isolate refresh, not a throughput prediction.
+        w_zero_kv = load_workload("long32k", concurrency=batch, input="fixed:1", output="fixed:500000", seed=1)
         clk = ConstantClock(tpot_ns=1e9 / steps_s, layers=m70.layers)
         sim = simulate(
             geo70, clk, w_zero_kv, dev,
@@ -277,7 +278,10 @@ def run_flint_and_analytic_checks() -> list[dict]:
             "x": f"{x:.0e}",
             "batch": batch,
             "steps_per_s": steps_s,
-            "tok_per_s": round(steps_s * batch, 2),
+            "clock": "fixed_cadence",
+            "mean_batch": res["mean_batch"],
+            "target_tok_per_s": round(steps_s * batch, 2),
+            "tok_per_s": round(res["tokens_per_s"], 2),
             "kv_write_gb_s": res["kv_write_gb_s"],
             "analytic_interval_s": round(analytic_interval_s, 3),
             "sim_interval_s": round(sim_interval_s, 3),

@@ -130,6 +130,11 @@ class Clock(StepClock):
         share = r.get("pages", 1.0)
         all_stacks = stack_policy is not None or req_stacks is not None
         multiplier = 1 if all_stacks else self.stacks
+        # Reads can be repeated across aliases or reduced by token selection.
+        # Strict capacity checks must instead use physical allocation, including in the cache key.
+        hbm_resident_bytes = None
+        if self.options.strict_hbm_fit:
+            hbm_resident_bytes = float(np.sum(geo.hbm_bytes(hbf_ctx, hbm_tokens=hbm_tokens)))
         has_link = self.ucie_grade is not None or self.shared_link_gb_s is not None
         scale = {"burst_bytes": "burst", "hbm_bytes": "hbm", "attended_tokens": "attended",
                  "attended_elements": "elements", "hbf_elements": "elements", "dequant_ops": "dequant"}
@@ -161,8 +166,7 @@ class Clock(StepClock):
                 {key: value * r.get(scale.get(key), 1.0) for key, value in ld.items()}
                 for ld in geo.layer_demand(hbf_ctx, None if hbm_tokens is None else hbm_tokens)
             ]
-            hbm_resident_bytes = None
-            if any("hbm_reuse_write_bytes" in ld for ld in layer_demands):
+            if hbm_resident_bytes is None and any("hbm_reuse_write_bytes" in ld for ld in layer_demands):
                 hbm_resident_bytes = float(np.sum(geo.hbm_bytes(hbf_ctx, hbm_tokens=hbm_tokens)))
             d_sig = tuple(
                 int(round(math.log1p(val) * 200))
@@ -226,7 +230,9 @@ class Clock(StepClock):
             rounds, _, pages = placed_loads[0]
             st_b, tot_b = max_stack_bytes[0], shared[0]
             link_sig = (pages, st_b, tot_b, physical[0])
-        key = (all_stacks, b, rounds) + tuple(int(round(math.log1p(d[k]) * 200)) for k in sorted(d)) + link_sig
+        key = (all_stacks, b, rounds, hbm_resident_bytes) + tuple(
+            int(round(math.log1p(d[k]) * 200)) for k in sorted(d)
+        ) + link_sig
         hit = self.cache.get(key)
         if hit is not None:
             return hit
@@ -241,7 +247,7 @@ class Clock(StepClock):
             d["kv_staging_bytes"] = physical[0]
         rows = [{"step": 0, "layer": layer, "est_ns": est, "bound_ns": rounds * self.read_ns} | d
                 for layer in range(self.model.layers)]
-        row, layers = self._evaluate(rows, b, all_stacks)
+        row, layers = self._evaluate(rows, b, all_stacks, hbm_resident_bytes=hbm_resident_bytes)
         h = [x["hbf_est_ns"] for x in layers] if self.weight_split.has_hbf_weights else [est] * len(layers)
         gaps, gap_layers = self._gaps(row)
         if self.weight_split.has_hbf_weights:

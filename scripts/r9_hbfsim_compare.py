@@ -7,7 +7,7 @@ Group A (Phase 2A — 15 confirmation points from evidence/scripts/mqsim_confirm
     3. HBFSim (raw-physical, both core-BW-matched and native speed-grade BW)
   Outputs: evidence/r9-phase2a-3way.csv
 
-Group B (R5.3 — 9 write-interference points from scripts/r5_write_interference.py):
+Group B (R5.3 — 10 write-interference points from scripts/r5_write_interference.py):
   Feeds the identical read-only and with-writes traces to:
     1. MQSim (T-HBFW1..4, write_order=fifo and read_first)
     2. HBFSim default (hbf-die-blocking=false, plane-level blocking)

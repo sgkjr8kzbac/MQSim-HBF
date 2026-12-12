@@ -147,13 +147,16 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
         ctx = h0 + n_in + (calls - 1) / 2 * (n_in + n_out) + n_out / 2
     else:
         ctx = w.prefix_share * prefix + n_in + n_out / 2
+    mean_tail = round(ctx) - round(ctx - n_out / 2) if hbm_out else 0
+    hbm_bytes = (geometry.hbm_bytes(round(ctx) - mean_tail, hbm_tokens=mean_tail) if hbm_out
+                 else geometry.hbm_bytes(round(ctx)))
     active = w.concurrency / stacks if w.arrival == "closed" else None
     b = max(1, math.ceil(active - 1e-9)) if active is not None else 1
 
     def step_of(batch):
         parts = (np.arange(batch) % device.parts) if device.parts > 1 else None
         return clock.step(np.full(batch, int(round(ctx))), parts, seg_banks if parts is not None else None,
-                          np.full(batch, int(n_out / 2)) if hbm_out else None)
+                          np.full(batch, mean_tail) if hbm_out else None)
 
     for _ in range(40):
         step = step_of(b)
@@ -250,7 +253,7 @@ def analytic(geometry, clock, workload, device=None, *, policy="packed", x_value
                "tokens_per_s": tokens_per_s, "pages_per_request": host_pages / calls,
                "dead_pages_per_request": dead_total / calls,
                "kv_bytes_per_token": geometry.hbf_token_bytes,
-               "hbm_bytes_per_request": float(geometry.hbm_bytes(np.array([int(round(ctx))]))[0]),
+               "hbm_bytes_per_request": float(hbm_bytes),
                "threshold_steps": threshold_steps(x, ppb, share, hot * read_mult),
                "refreshes_per_request": refreshes, "kv_write_gb_s": kv * page / 1e9}
         row |= {f"{cause}_gb_s": rates[cause] * page / 1e9 for cause in CAUSES}

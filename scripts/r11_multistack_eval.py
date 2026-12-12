@@ -91,6 +91,9 @@ def run_case(
     r = sim.result
     return {
         "regime": regime,
+        "horizon_s": opts.hours * 3600,
+        "warmup_s": opts.warmup_h * 3600,
+        "measured_s": r["measured_h"] * 3600,
         "case": label or f"{regime}_N{stacks}_{stack_policy}_{stack_assign}",
         "stacks": stacks,
         "stack_policy": stack_policy,

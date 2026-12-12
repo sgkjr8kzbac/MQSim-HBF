@@ -212,6 +212,18 @@ def _build_synthetic_tables(root: Path, *, gen_attn_scale: float = 1.0, gemm_uti
     return tdir
 
 
+def test_dense_aic_comparison_uses_attention_tables_when_supported(tmp_path, monkeypatch):
+    from scripts import r13_aic_compare as compare
+
+    for key, values in {"MODELS": (LLAMA8.name,), "FORMATS": ("bf16", "kivi2"),
+                        "CONTEXTS": (8192,), "BATCHES": (8,), "OVERLAPS": ("serial",)}.items():
+        monkeypatch.setattr(compare, key, values)
+    bf16, kivi = compare.run_compare(tmp_path / "results.csv", aic_tables_dir=_build_synthetic_tables(tmp_path))
+    assert bf16["read_unit"] == kivi["read_unit"] == "page"
+    assert "generation_attention" not in bf16["aic_fallbacks"]
+    assert "kv_format='kivi2' unsupported" in kivi["aic_fallbacks"]
+
+
 def test_synthetic_table_loading_and_interpolation_accuracy(tmp_path):
     """Constant-util synthetic GEMM recovers exact SOL/util on off-grid shapes & frontier LM head."""
     tdir = _build_synthetic_tables(tmp_path, gemm_util=0.5)

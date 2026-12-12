@@ -1,0 +1,7 @@
+case,model,config,hbm_stacks,hbf_stacks,batch,ctx,hbm_fits_weights_hbf,sl_hbf_gb,our_hbf_gb,sl_step_ms,our_step_ms,step_err_pct,sl_hbf_gb_s,our_hbf_gb_s,sl_hbf_util,our_hbf_util,hbf_bw_err_pct,serveloop_commit,hbfsim_commit
+70b_w8_6hbm_2hbf_b1,llama-3.1-70b-w8,6hbm-2hbf.cfg,6,2,1,1024,True,69.518,69.502,133.143,132.878,-0.2,522.1,523.1,0.996,0.998,0.18,7d5d7a4b767d,8ab183cc5117
+70b_w8_4hbm_4hbf_b1,llama-3.1-70b-w8,4hbm-4hbf.cfg,4,4,1,1024,True,69.518,69.502,66.856,66.612,-0.36,1039.8,1043.4,0.992,0.995,0.34,7d5d7a4b767d,8ab183cc5117
+70b_w8_2hbm_6hbf_b4,llama-3.1-70b-w8,2hbm-6hbf.cfg,2,6,4,2048,True,69.518,69.502,45.15,45.86,1.57,1539.7,1515.5,0.979,0.964,-1.57,7d5d7a4b767d,8ab183cc5117
+70b_bf16_4hbm_4hbf_b1,llama-3.1-70b-w16,4hbm-4hbf.cfg,4,4,1,1024,True,139.006,139.003,133.144,132.892,-0.19,1044.0,1046.0,0.996,0.998,0.19,7d5d7a4b767d,8ab183cc5117
+8b_bf16_4hbm_4hbf_b4,llama-3.1-8b-w16,4hbm-4hbf.cfg,4,4,4,2048,True,15.01,15.009,14.555,14.574,0.13,1031.3,1029.9,0.984,0.982,-0.14,7d5d7a4b767d,8ab183cc5117
+8b_bf16_2hbm_6hbf_b4,llama-3.1-8b-w16,2hbm-6hbf.cfg,2,6,4,2048,True,15.01,15.009,9.776,10.025,2.55,1535.4,1497.2,0.976,0.952,-2.49,7d5d7a4b767d,8ab183cc5117

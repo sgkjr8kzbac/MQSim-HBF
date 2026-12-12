@@ -42,7 +42,7 @@ class HbmObserver:
             geo = sim.geo
             contexts = np.arange(start, end + 1)
             if sim.hbm_out:
-                resident = float(geo.hbm_bytes(start)) + (end - start) * geo.hbf_token_bytes
+                resident = float(geo.hbm_bytes(start, hbm_tokens=contexts - start).max())
                 read = geo.per_request_burst_bytes(contexts[:1])[:, 0]
                 write = 0
             else:
@@ -82,28 +82,27 @@ class HbmObserver:
 
     def _footprints(self, sim, decoding, offsets):
         geo = sim.geo
-        admitted = np.flatnonzero(sim.sl_on)
+        waiting = sim.sl_on.copy()
+        waiting[decoding] = False
         decoder_ctx = sim.sl_ctx[decoding]
-        resident_ctx = sim.sl_ctx[admitted]
-        if sim.hbm_out:
-            decoder_ctx = decoder_ctx - sim.sl_gen[decoding]
-            resident_ctx = resident_ctx - sim.sl_gen[admitted]
-        decoder_kv = geo.hbm_bytes(decoder_ctx).sum()
-        pinned = geo.hbm_bytes(resident_ctx).sum()
-        write_pages = sim.sl_staged[admitted].sum() + len(admitted) * geo.partial_pages()
+        write_pages = sim.sl_staged[sim.sl_on].sum() + np.count_nonzero(sim.sl_on) * geo.partial_pages()
         batch = len(decoding) * self.stack_scale
         workspace = batch * self.workspace_per_request
-        held_tokens = sim.sl_gen[admitted].sum() if sim.hbm_out else 0
 
         if sim.hbm_out:
-            generated_per_step = len(decoding) * geo.hbf_token_bytes
-            resident_start = pinned + held_tokens * geo.hbf_token_bytes + (offsets - 1) * generated_per_step
-            resident_end = resident_start + generated_per_step
+            # The HBF read buffer covers the original prompts throughout decode.
+            decoder_ctx = decoder_ctx - sim.sl_gen[decoding]
+            held = sim.sl_gen[waiting]
+            pinned = geo.hbm_bytes(sim.sl_ctx[waiting] - held, hbm_tokens=held).sum()
+            generated = sim.sl_gen[decoding] + offsets[:, None]
+            resident_start = pinned + geo.hbm_bytes(decoder_ctx, hbm_tokens=generated - 1).sum(axis=1)
+            resident_end = pinned + geo.hbm_bytes(decoder_ctx, hbm_tokens=generated).sum(axis=1)
         else:
+            pinned = geo.hbm_bytes(sim.sl_ctx[waiting]).sum()
             contexts = decoder_ctx + offsets[:, None]
             read_ctx = contexts - 1
-            resident_start = pinned - decoder_kv + geo.hbm_bytes(read_ctx).sum(axis=1)
-            resident_end = pinned - decoder_kv + geo.hbm_bytes(contexts).sum(axis=1)
+            resident_start = pinned + geo.hbm_bytes(read_ctx).sum(axis=1)
+            resident_end = pinned + geo.hbm_bytes(contexts).sum(axis=1)
         resident_start = resident_start * self.stack_scale
         resident_end = resident_end * self.stack_scale
 

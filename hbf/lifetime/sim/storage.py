@@ -564,6 +564,71 @@ class _StorageMixin:
                 self._read_row(i, steps * scale)
             self.e_steps[e] = 0.0
 
+    def _window_prefix_pages(self, on, dead=None):
+        extents = self._prefix_extents(on)
+        if extents is None:
+            return ()
+        reader, entry, first, end = extents
+        ctx = self.sl_ctx[on[reader]]
+        pages = self.geo.live_prefix_pages(ctx, first, end)
+        if dead is not None:
+            # Sliding windows advance exactly one step at a time. A page leaving a
+            # reader's shared extent stays cached and must not retire a private page.
+            remaining = self.geo.live_prefix_pages(ctx + 1, first, end)
+            np.subtract.at(dead, reader, pages - remaining)
+        return zip(reader.tolist(), entry.tolist(), pages.tolist(), strict=True)
+
+    def _prefix_runs(self, entry, pages):
+        """Live spans under the entry's FIFO model, with each striped stack holding its share.
+
+        The allocator stores aggregate pages without tensor IDs. Assign earliest
+        expiry first, so even a mixed entry's full-history pages remain in the suffix.
+        """
+        if pages <= 0:
+            return
+        skip = max(0.0, self.e_pages[entry] - pages)
+        per_stack = skip / self.n_stacks if self.striped_stacks else skip
+        skipped = {}
+        for segment, i in self.e_rows[entry].items():
+            stack = self.stack_of[segment]
+            remaining = skipped.get(stack, per_stack)
+            for lo, hi in self.c_runs[i]:
+                if remaining < hi - lo - EPS:
+                    yield segment, lo + remaining, hi
+                    remaining = 0.0
+                else:
+                    remaining = max(0.0, remaining - (hi - lo))
+            skipped[stack] = remaining
+
+    def _add_window_reads(self, on, base, edges, dead=None):
+        """Apply active prefix spans to per-bank read rates or to a completed decode step."""
+        coalesced = self.opt.prefix_reads != "per_request"
+        cross_global = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
+        reads, forwarded = {}, {}
+        for reader, entry, pages in self._window_prefix_pages(on, dead):
+            if not pages:
+                continue
+            # Active portions of the same prefix are nested. The longest suffix
+            # covers every reader for a coalesced read, regardless of arrival order.
+            key = (entry, None if coalesced else reader)
+            reads[key] = max(reads.get(key, 0), pages)
+            if cross_global and dead is not None:
+                dest = self.sl_part[on[reader]] // self.intra_parts
+                if dest != self.e_part[entry] // self.intra_parts:
+                    forwarded[key, dest] = max(forwarded.get((key, dest), 0), pages)
+        if forwarded:
+            self.n["cross_stack_read_pages"] += sum(forwarded.values())
+        for (entry, _), pages in reads.items():
+            for s, lo, hi in self._prefix_runs(entry, pages):
+                base[s] += (int(hi // self.row) - int(lo // self.row)) * self.read_scale
+                edge = row_edges(lo, hi, self.row)
+                if edge is not None:
+                    if s not in edges:
+                        edges[s] = np.zeros(self.row)
+                    add_edges(edges[s], edge, self.read_scale)
+                if dead is not None:
+                    self.reads[s] = base[s] + (edges[s].max() if s in edges else 0.0)
+
     def _rates(self):
         """Block reads per decode step per segment for the current running set."""
         on = self._decode_slots()
@@ -571,6 +636,10 @@ class _StorageMixin:
         np.add.at(rate, self.sl_entry[on], 1.0)
         if self.weight_entries and len(on):
             rate[self.weight_entry_idx] = 1.0
+        if self.sliding:
+            base, edges = self._read_load(rate)
+            self._add_window_reads(on, base, edges)
+            return base, edges
         pre = self.sl_prefix[on]
         pre = pre[pre >= 0]
         if len(pre):
@@ -602,16 +671,25 @@ class _StorageMixin:
         sl_prefix = self.sl_prefix
         sl_prefix_blocks = self.sl_prefix_blocks
         readers = np.zeros((len(on), total_banks), dtype=bool)
+        if self.sliding:
+            for reader, entry, pages in self._window_prefix_pages(on):
+                for segment, lo, hi in self._prefix_runs(entry, pages):
+                    start = int(part_of[segment]) * row
+                    span = readers[reader, start:start + row]
+                    first, stop = int(lo) % row, math.ceil(hi) - (int(lo) // row) * row
+                    span[first:stop] = True
+                    if stop > row:
+                        span[:stop - row] = True
         for idx, slot in enumerate(on.tolist()):
             banks = readers[idx]
             entries = [int(sl_entry[slot])]
             pb = sl_prefix_blocks[slot]
-            if pb:
+            if pb and not self.sliding:
                 entries.extend(pb)
             if weight_entries:
                 entries.extend(weight_entries)
             pre = int(sl_prefix[slot])
-            if pre >= 0:
+            if pre >= 0 and not self.sliding:
                 entries.append(pre)
             full_parts = [False] * n_parts
             full_count = 0

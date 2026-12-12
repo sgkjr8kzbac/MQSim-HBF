@@ -18,7 +18,7 @@ from ...frontend.weights import (WeightOptions, resolve_weight_split, validate_w
                                  weight_pages_and_rounds)
 from ...lifetime.clock import stack_link_floor_ns
 from ...lifetime.geometry import F1
-from ...models import load_model
+from ...models import HbmCapacityError, load_model
 from ...util import _plain, parse_overlap, write_table
 from .aic import (DEFAULT_FRAMEWORK, DEFAULT_VERSION, clear_aic_cache, default_tables_dir, load_aic_tables,
                   model_hbm_decode_attn_ns, model_layer_post_ns, model_layer_pre_ns, model_lm_head_ns)
@@ -403,7 +403,7 @@ def check_hbm_capacity(
         message=message,
     )
     if strict_check and not report.fits:
-        raise ValueError(report.message)
+        raise HbmCapacityError(report.message)
     return report
 
 
@@ -1354,6 +1354,7 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
             "hbf_over_hbm_bound": _finite_ratio(tpot["bound"], hbm_tpot) if compare else None,
             "gpu_ns": work + extra,
             "hbf_kv_transfer_bytes": hbf_kv_transfer_bytes,
+            "hbf_weight_transfer_bytes": sum(weight_transfers[step]) + head_transfers[step],
             "hbm_read_bytes": total_hbm_reads, "hbm_staging_write_bytes": total_hbm_writes,
             "hbm_staging_read_bytes": (sum(term["hbm_staging_read_bytes"] for term in terms)
                                        + (weight_split.lm_head_hbf_bytes if stage_in_hbm else 0.0)),

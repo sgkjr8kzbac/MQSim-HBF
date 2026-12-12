@@ -2,12 +2,92 @@
 from __future__ import annotations
 
 import csv
+import json
 from pathlib import Path
 
 import pytest
 
 from hbf.sweep import sweep
 from scripts.knee_summary import format_markdown, main as knee_main, summarize_knee
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_strict_and_reporting_modes_keep_capacity_rejections(tmp_path, strict):
+    model = dict(name="one-layer", layers=1, hidden=256, q_heads=2, kv_heads=1,
+                 head_dim=128, intermediate=512, vocab=1024)
+    gpu = dict(name="cap-probe", tensor_flops=1e15, vector_ops=1e14,
+               hbm_bytes_s=1e12, hbm_capacity=2335392)
+    grid = {"base": dict(model=model, gpu=gpu, context=16, strict_hbm_fit=strict),
+            "vary": {"batch": [1, 64]}}
+    out = tmp_path / "out"
+    good, bad = sweep(grid, out, keep=False)
+    assert good["status"] == "ok" and bad["hbm_fits_hbf"] is False
+    assert (bad["status"] == "ok") == (not strict)
+    _, [row] = summarize_knee(out, 100)
+    assert row["knee_status"] == "knee" and row["knee_batch"] == 1
+    assert row["tested_batches"] == "1,64"
+    assert row["hbm_infeasible_batches"] == "64" and not row["failed_batches"]
+
+
+def test_legacy_rejections_and_incomplete_seeds(tmp_path):
+    (tmp_path / "summary.csv").write_text(
+        "run,batch,seed,status,tpot_hbf_est_ns,tokens_per_s_hbf\n"
+        "a,1,1,ok,10000000,200\n"
+        "b,2,1,ok,10000000,200\n"
+        "c,2,2,infeasible: HBM capacity exceeded,,\n"
+        "d,4,1,ok,10000000,400\n"
+        "e,4,2,error: other,,\n"
+        "f,8,1,ok,nan,0\n")
+    _, [row] = summarize_knee(tmp_path, 50)
+    assert row["knee_batch"] == 1 and row["throughput_tok_s"] == 100
+    assert row["knee_status"] == "incomplete"
+    assert row["hbm_infeasible_batches"] == "2" and row["failed_batches"] == "4,8"
+
+
+@pytest.mark.parametrize("options", [
+    {"weights": "hbf", "stacks": 4},
+    {"weights": "split", "weight_hbf_layers": 1, "read_unit": "wanted", "stacks": 4},
+    {"kv_spec": "cla:share=2,reuse=hbm"},
+])
+def test_weight_traffic_and_resident_kv_in_kept_compact_and_legacy_runs(tmp_path, options):
+    model = dict(name="tiny", layers=2, hidden=256, q_heads=4, kv_heads=2, head_dim=64,
+                 intermediate=512, vocab=1000)
+    grid = {"base": dict(model=model, context=128, **options), "vary": {"batch": [1, 5]}}
+    out = tmp_path / "out"
+    points = sweep(grid, out)
+    sweep(grid, tmp_path / "compact", keep=False)
+    expected = summarize_knee(out, 100)
+    assert summarize_knee(tmp_path / "compact", 100) == expected
+    for point in points:
+        assert point["status"] == "ok"
+        meta_path = out / "runs" / point["run"] / "meta.json"
+        meta = json.loads(meta_path.read_text())
+        weights = meta.get("weights")
+        # KV is per request. Decode weights span all stacks exactly once, excluding embeddings.
+        kv = point["batch"] * 128 * 2 * 64 * 2 * 2 * (1 if "kv_spec" in options else 2)
+        w = (weights["total_pages"] - weights["embed_pages"]) * 4096 if weights else 0
+        assert point["kv_bytes"] == point["hbf_kv_transfer_bytes"] == kv
+        assert point["hbf_weight_transfer_bytes"] == w
+        assert point["hbf_read_bytes"] == kv + w
+        meta["system"].pop("hbf_kv_resident_bytes")
+        meta_path.write_text(json.dumps(meta))
+    # Simulate the prior summary format with the retained layout config.
+    summary = out / "summary.csv"
+    with summary.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    for row in rows:
+        row["hbf_read_bytes"] = row.pop("hbf_kv_transfer_bytes")
+        row.pop("hbf_weight_transfer_bytes")
+        if "kv_spec" in options:
+            row["kv_bytes"] = "0"
+    with summary.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    assert summarize_knee(out, 100) == expected
+    (tmp_path / "compact" / "summary.csv").write_bytes(summary.read_bytes())
+    _, [incomplete] = summarize_knee(tmp_path / "compact", 100)
+    assert incomplete["kv_gib" if "kv_spec" in options else "hbf_bw_util"] is None
 
 
 def test_knee_summary_handwritten_csv(tmp_path):

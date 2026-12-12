@@ -531,9 +531,9 @@ class PageTableLayout(Layout):
                 hbm_stored += len(stored_layers) * size
         hbm_copies = int(_peak_copy_bytes(copy_sizes, self.shape.layers)) if copy_sizes else 0
         result = {"kv_bytes_per_request": round((hbf + hbm_stored) / count),
-                  "hbm_tier_bytes_per_request": round((hbm_stored + hbm_copies) / count)}
+                  "hbm_tier_bytes_per_request": round((hbm_stored + hbm_copies) / count),
+                  "hbm_resident_bytes": hbm_stored + hbm_copies}
         if copy_sizes:
-            result["hbm_resident_bytes"] = hbm_stored + hbm_copies
             result["hbm_reuse_write_bytes_by_layer"] = copy_writes
         return result
 

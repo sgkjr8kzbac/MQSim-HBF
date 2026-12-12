@@ -2,7 +2,7 @@
 import math
 from copy import copy
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import numpy as np
 
@@ -52,6 +52,28 @@ def row_burst_bytes(tokens, tpp, token_bytes, useful_token_bytes=None):
     return (full * bursts_per_page - (-(rem * token_bytes) // BURST_BYTES)) * BURST_BYTES
 
 
+def oldest_full_page(lo, hi, tpp):
+    """First of the full pages stored at the window's high edge.
+
+    The full-page count is floor((hi - lo) / tpp), as at admission. Using
+    floor(lo / tpp) can retire a partial page that was never written.
+    """
+    return hi // tpp - (hi - lo) // tpp
+
+
+def live_shared_pages(ctx, first, end, bounds, tpp, sliding):
+    """Full pages of a cached extent still needed at ctx, using the same cuts as written_pages."""
+    first_lo, first_hi = bounds(first)
+    end_lo, end_hi = bounds(end)
+    admitted = (end_hi - end_lo) // tpp
+    if not sliding:
+        return admitted - (first_hi - first_lo) // tpp
+    # A group writes its initial window. Later hash blocks append pages at the high edge.
+    written = np.where(np.asarray(first) == 0, admitted, end_hi // tpp - first_hi // tpp)
+    lo, hi = bounds(ctx)
+    return np.maximum(0, np.minimum(written, end_hi // tpp - oldest_full_page(lo, hi, tpp)))
+
+
 def shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, token_bytes, useful_token_bytes=None):
     """Media pages and host burst bytes read from the completed pages of a shared extent."""
     start_page = np.maximum(np.maximum(stored_lo // tpp, first // tpp), lo // tpp)
@@ -72,6 +94,23 @@ def shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, token_bytes, usef
     bursts_per_page = -(-(tpp * token_bytes) // BURST_BYTES)
     bursts = (pages - 1) * bursts_per_page + last_used - first_skipped
     return pages, np.where(pages > 0, bursts * BURST_BYTES, 0)
+
+
+def union_interval_lengths(intervals):
+    """Total union length across a list of ``(lo, hi)`` int64 arrays (elementwise over requests)."""
+    if not intervals:
+        return None
+    if len(intervals) == 1:
+        return intervals[0][1] - intervals[0][0]
+    if len(intervals) == 2:
+        (lo0, hi0), (lo1, hi1) = intervals
+        overlap = np.maximum(0, np.minimum(hi0, hi1) - np.maximum(lo0, lo1))
+        return hi0 - lo0 + hi1 - lo1 - overlap
+    # A gap exists only when the kth end precedes the (k + 1)th start.
+    starts = np.sort([lo for lo, _ in intervals], axis=0)
+    ends = np.sort([hi for _, hi in intervals], axis=0)
+    gaps = np.maximum(0, starts[1:] - ends[:-1])
+    return ends[-1] - starts[0] - gaps.sum(axis=0)
 
 
 class Geometry:
@@ -179,10 +218,18 @@ class Geometry:
         total = np.zeros(np.broadcast_shapes(c0.shape, c1.shape), dtype=np.int64)
         for spec, tpp in zip(self.hbf, self.tpp):
             if self._slides(spec.window):
-                lo0, _ = self._raw_bounds(spec, c0)
-                lo1, _ = self._raw_bounds(spec, c1)
-                died = np.maximum(0, lo1 // tpp - lo0 // tpp)
+                lo0, hi0 = self._raw_bounds(spec, c0)
+                lo1, hi1 = self._raw_bounds(spec, c1)
+                died = np.maximum(0, oldest_full_page(lo1, hi1, tpp) - oldest_full_page(lo0, hi0, tpp))
                 total += np.where(c0 <= 0, 0, died)
+        return self.layers * self.heads * total
+
+    def live_prefix_pages(self, ctx, first, end):
+        """Physical pages shared by this reader and a group or block prefix."""
+        total = 0
+        for spec, tpp in zip(self.hbf, self.tpp):
+            bounds = partial(self._raw_bounds, spec)
+            total = total + live_shared_pages(ctx, first, end, bounds, tpp, self._slides(spec.window))
         return self.layers * self.heads * total
 
     def per_request_row_pages(self, ctx, role_share=None):
@@ -211,18 +258,26 @@ class Geometry:
         for spec, tpp in zip(self.hbf, self.tpp):
             lo, hi = self.window(spec, ctx)
             stored_lo, stored_hi = self.window(spec, end)
-            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, first, tpp, spec.token_bytes,
+            start = first
+            if self._slides(spec.window):
+                live = live_shared_pages(ctx, first, end, partial(self._raw_bounds, spec), tpp, True)
+                start = stored_hi - live * tpp
+            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, start, tpp, spec.token_bytes,
                                             spec.useful_token_bytes)
             pages += self.heads * sensed
             bursts += self.heads * wire
         return pages[None, :], bursts[None, :]
 
-    def hbm_bytes(self, ctx):
-        """HBM-tier KV bytes of one request with ``ctx`` tokens (e.g. KIVI's full-precision residual)."""
+    def hbm_bytes(self, ctx, *, hbm_tokens=None):
+        """HBM KV per request. For hbm_decode, ctx is the prompt and hbm_tokens the generated tail."""
         ctx = np.asarray(ctx, dtype=np.int64)
-        total = np.zeros_like(ctx)
+        current = ctx if hbm_tokens is None else ctx + np.asarray(hbm_tokens, dtype=np.int64)
+        total = np.zeros_like(current)
         for spec in self.hbm:
-            total += self._tokens(spec, ctx) * spec.token_bytes
+            total += self._tokens(spec, current) * spec.token_bytes
+        if hbm_tokens is not None:
+            for spec in self.hbf:
+                total += (self._tokens(spec, current) - self._tokens(spec, ctx)) * spec.token_bytes
         return self.layers * self.heads * total
 
     def partial_pages(self):
@@ -242,25 +297,29 @@ class Geometry:
     def demand(self, ctx, hbm_tokens=None):
         """Per-layer demand of one dense step over requests with ``ctx`` tokens (phase A columns)."""
         ctx = np.asarray(ctx, dtype=np.int64)
-        extra = 0.0 if hbm_tokens is None else float(np.sum(hbm_tokens))
+        current = ctx if hbm_tokens is None else ctx + np.asarray(hbm_tokens, dtype=np.int64)
         burst = hbm = elements = hbf_elements = dequant = 0.0
         for spec in self.tensors:
-            tokens = self._tokens(spec, ctx)
-            tok_sum = float(np.sum(tokens))
+            tokens = self._tokens(spec, current)
+            logical = float(np.sum(tokens))
             if spec.tier == "hbf":
+                # The original HBF rows stay on flash. Only growth within this tensor's
+                # window contributes new HBM rows, even if other tensors keep growing.
+                stored = tokens if hbm_tokens is None else self._tokens(spec, ctx)
+                on_flash = float(np.sum(stored))
                 tpp = self.page_bytes // spec.token_bytes
-                burst += float(np.sum(row_burst_bytes(tokens, tpp, spec.token_bytes, spec.useful_token_bytes)))
-                hbm += extra * spec.token_bytes
+                burst += float(np.sum(row_burst_bytes(stored, tpp, spec.token_bytes, spec.useful_token_bytes)))
+                hbm += (logical - on_flash) * spec.token_bytes
+                if spec.role == "data":
+                    hbf_elements += on_flash * spec.logical
             else:
-                hbm += tok_sum * spec.token_bytes
+                hbm += logical * spec.token_bytes
             if spec.attended_dims:
-                elements += (tok_sum + (extra if spec.tier == "hbf" else 0)) * spec.attended_dims
-            if spec.role == "data" and spec.tier == "hbf":
-                hbf_elements += tok_sum * spec.logical
+                elements += logical * spec.attended_dims
             if spec.dequant_ops:
-                dequant += (tok_sum + (extra if spec.tier == "hbf" else 0)) * spec.logical * spec.dequant_ops
-        los, his = zip(*(self.window(spec, ctx) for spec in self.data)) if self.data else ((ctx * 0,), (ctx,))
-        attended = float(np.sum(np.max(his, axis=0) - np.min(los, axis=0))) + extra
+                dequant += logical * spec.logical * spec.dequant_ops
+        windows = [self.window(spec, current) for spec in self.data]
+        attended = float(np.sum(union_interval_lengths(windows))) if windows else 0.0
         h = self.heads
         return {"burst_bytes": h * burst, "hbm_bytes": h * hbm, "attended_tokens": h * attended,
                 "attended_elements": h * elements, "hbf_elements": h * hbf_elements, "dequant_ops": h * dequant}

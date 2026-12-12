@@ -235,7 +235,9 @@ def test_observed_hbm_peak_and_overflow_preserve_scheduled_decode(stacks, stack_
     write_buffer = batch * geo.partial_pages() * device.page_bytes
     read_buffer = 2 * batch * 32 * geo.hbf_token_bytes   # double buffer, one HBF layer
     pinned = batch * 32 * model.kv_heads * 64 * 2        # V tensor in HBM
-    capacity = model.weights_bytes + workspace + write_buffer + read_buffer + pinned + batch * geo.hbf_token_bytes
+    # Decode keeps both the new K and V in HBM. Set the limit to exactly one generated token.
+    generated = batch * model.kv_heads * 2 * 64 * 2
+    capacity = model.weights_bytes + workspace + write_buffer + read_buffer + pinned + generated
     gpu = replace(B200, hbm_capacity=capacity)
     options = SimOptions(policy="hbm_decode", m5="off", align="none", stacks=stacks, stack_policy=stack_policy,
                          hours=.35 / 3600, warmup_h=.15 / 3600, quantum_s=1.0)
@@ -249,10 +251,10 @@ def test_observed_hbm_peak_and_overflow_preserve_scheduled_decode(stacks, stack_
     }
     row = observed.result
     assert row["hbm_capacity_gb"] * 1e9 == pytest.approx(capacity)
-    assert row["hbm_required_peak_gb"] * 1e9 == pytest.approx(capacity + batch * geo.hbf_token_bytes)
+    assert row["hbm_required_peak_gb"] * 1e9 == pytest.approx(capacity + generated)
     assert row["hbm_peak_t_s"] == pytest.approx(.2)
     assert row["hbm_peak_batch"] == batch
-    assert row["hbm_peak_kv_gb"] * 1e9 == pytest.approx(pinned + 2 * batch * geo.hbf_token_bytes)
+    assert row["hbm_peak_kv_gb"] * 1e9 == pytest.approx(pinned + 2 * generated)
     assert row["hbm_peak_read_staging_gb"] * 1e9 == pytest.approx(read_buffer)
     assert row["hbm_peak_write_staging_gb"] * 1e9 == pytest.approx(write_buffer)
     assert row["hbm_peak_fits"] is False

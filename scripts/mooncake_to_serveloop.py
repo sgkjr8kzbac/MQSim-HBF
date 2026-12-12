@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert Mooncake request traces (JSONL or unified requests.csv) to ServeLoop request_trace JSON.
+"""Convert Mooncake request traces (Mooncake JSONL) to ServeLoop request_trace JSON.
 
 Preserves exact arrival timestamps, prompt/output lengths, and (when ``--with-prefix`` is set)
 maps Mooncake's 512-token ``hash_ids`` deterministically onto ServeLoop's ``token_ids`` so that
@@ -9,6 +9,7 @@ blocks in ``serveloop.prefix.block_keys`` with zero false hits on unshared block
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -22,9 +23,7 @@ if str(ROOT) not in sys.path:
 from hbf.frontend.trace.requests import (
     RequestRecord,
     import_mooncake_jsonl,
-    per_stack,
-    read_requests_csv,
-    workload_from_requests,
+    _mooncake_rows,
 )
 
 REQUEST_TRACE_SCHEMA = {"name": "serveloop.request_trace", "version": 1}
@@ -104,14 +103,10 @@ def select_mooncake_slice(
     Returns ``(raw_selected_rows, r7_records, summary)`` where both lists describe the exact same
     requests in identical order with arrivals shifted to start at ``0.0 s``.
     """
-    raw_rows: list[dict[str, Any]] = []
-    with jsonl_path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                raw_rows.append(json.loads(line))
+    # Match the importer's stable ordering even for tied and out-of-order arrivals.
+    indexed = sorted(enumerate(_mooncake_rows(jsonl_path)), key=lambda item: item[1][0])
     recs = import_mooncake_jsonl(jsonl_path, prefix_mode="conversation")
-    assert len(raw_rows) == len(recs)
+    assert len(indexed) == len(recs)
 
     if stacks > 1:
         # Mirror hbf.frontend.trace.requests.per_stack sharding: conversation/branch groups route
@@ -145,18 +140,11 @@ def select_mooncake_slice(
         rec = recs[idx]
         arr_s = round(rec.arrival_s - t0_s, 6)
         sel_raw.append({
-            **raw_rows[idx],
+            **indexed[idx][1][1],
             "arrival_s": arr_s,
-            "orig_index": idx,
+            "orig_index": indexed[idx][0],
         })
-        sel_recs.append(RequestRecord(
-            arrival_s=arr_s,
-            prompt_tokens=rec.prompt_tokens,
-            output_tokens=rec.output_tokens,
-            prefix_id=rec.prefix_id,
-            prefix_tokens=rec.prefix_tokens,
-        ))
-
+        sel_recs.append(replace(rec, arrival_s=arr_s))
     dur_s = sel_recs[-1].arrival_s if len(sel_recs) > 1 else 0.0
     summary = {
         "source": str(jsonl_path),

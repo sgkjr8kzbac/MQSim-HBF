@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from hbf.sweep import METRICS
+from hbf.sweep import METRICS, decoded_weight_bytes, resident_kv_bytes
 
 BATCH_KEYS = ("batch", "placement.batch")
 STACKS_KEYS = ("stacks", "placement.stacks")
@@ -59,7 +59,7 @@ def _float_or_none(val) -> float | None:
 
 def _int_or_none(val) -> int | None:
     f = _float_or_none(val)
-    if f is None:
+    if f is None or not math.isfinite(f):
         return None
     return int(round(f))
 
@@ -156,7 +156,25 @@ def _resolve_hw_and_kv(
 
     pages = _float_or_none(row.get("pages"))
     hbf_read_bytes = _float_or_none(row.get("hbf_read_bytes"))
-    if hbf_read_bytes is None and pages is not None:
+    legacy = "hbf_weight_transfer_bytes" not in row
+    weights = _first_present(row, ("weights", "kv.weights", "placement.weights")) or _first_present(
+        grid_base, ("weights", "kv.weights", "placement.weights"))
+    if legacy and not meta and weights in ("hbf", "split"):
+        # A compact old run discarded the weight layout. Don't report KV alone as total traffic.
+        hbf_read_bytes = None
+    elif legacy and meta.get("weights"):
+        # The first compact summary format recorded KV alone under hbf_read_bytes.
+        weight_bytes = decoded_weight_bytes(meta)
+        if hbf_read_bytes is None:
+            steps = sweep_dir / "runs" / row["run"] / "system_steps.csv"
+            if steps.is_file():
+                with steps.open(newline="", encoding="utf-8") as stream:
+                    reads = [_float_or_none(s.get("hbf_kv_transfer_bytes")) for s in csv.DictReader(stream)]
+                if reads and None not in reads:
+                    hbf_read_bytes = sum(reads) / len(reads)
+        if hbf_read_bytes is not None:
+            hbf_read_bytes = None if weight_bytes is None else hbf_read_bytes + weight_bytes
+    elif legacy and hbf_read_bytes is None and pages is not None:
         hbf_read_bytes = pages * page_bytes * scale
 
     kv_bytes = _float_or_none(row.get("kv_bytes"))
@@ -164,13 +182,27 @@ def _resolve_hw_and_kv(
         kv_gib_cell = _float_or_none(row.get("kv_gib"))
         if kv_gib_cell is not None:
             kv_bytes = kv_gib_cell * GIB
-    if kv_bytes is None and "kv_bytes_per_request" in sys_meta:
-        hbm_tier = float(sys_meta.get("hbm_tier_bytes_per_request") or 0.0)
-        kv_bytes = batch * max(0.0, float(sys_meta["kv_bytes_per_request"]) - hbm_tier)
-    if kv_bytes is None and "kv_bytes" not in row and hbf_read_bytes is not None:
+    spec_keys = ("kv_spec", "ext.kv_terms.kv_spec")
+    spec = _first_present(row, spec_keys) or _first_present(grid_base, spec_keys)
+    if legacy and not meta and "reuse=hbm" in str(spec):
+        kv_bytes = None
+    elif kv_bytes is None or (legacy and "hbm_reuse_write_bytes_by_layer" in sys_meta):
+        kv_bytes = resident_kv_bytes({"batch": batch, "analysis_batch": per_stack} | sys_meta, cfg)
+    elif not math.isfinite(kv_bytes):
+        kv_bytes = None
+    if kv_bytes is None and "kv_bytes" not in row and not sys_meta and not spec and not weights:
         kv_bytes = hbf_read_bytes
 
     return stacks, stack_gib, agg_gb_s, page_bytes, kv_bytes, hbf_read_bytes
+
+
+def _capacity_rejected(row: dict) -> bool:
+    if str(row.get("hbm_fits_hbf", "")).strip().lower() in ("false", "0"):
+        return True
+    # Older strict sweeps saved only the exception text.
+    return (row.get("status") or "").strip().startswith(
+        ("infeasible: HBM capacity exceeded", "infeasible: Base-die SRAM capacity exceeded")
+    )
 
 
 def summarize_knee(
@@ -186,7 +218,7 @@ def summarize_knee(
 
     Returns ``(group_cols, rows)``.
     """
-    if slo_ms <= 0:
+    if not math.isfinite(slo_ms) or slo_ms <= 0:
         raise ValueError(f"--slo must be positive (ms), got {slo_ms}")
     sweep_dir = Path(sweep_dir)
     csv_path = sweep_dir if sweep_dir.is_file() else (sweep_dir / "summary.csv")
@@ -213,29 +245,31 @@ def summarize_knee(
         if gkey not in grouped:
             grouped[gkey] = defaultdict(list)
             group_order.append(gkey)
-        status = (row.get("status") or "ok").strip()
-        if status != "ok":
-            continue
         batch = _int_or_none(row.get(batch_col))
-        tpot_ns = _float_or_none(row.get("tpot_hbf_est_ns"))
-        if batch is None or tpot_ns is None or tpot_ns <= 0:
-            continue
-        grouped[gkey][batch].append(row)
+        if batch is not None and batch > 0:
+            grouped[gkey][batch].append(row)
 
     slo_ns = slo_ms * 1e6
     out_rows: list[dict] = []
     for gkey in group_order:
         by_batch = grouped[gkey]
         entries = []
+        over_capacity = []
+        failed = []
         for batch in sorted(by_batch):
             items = by_batch[batch]
-            tpots = [_float_or_none(r["tpot_hbf_est_ns"]) for r in items]
+            # A failed seed must not disappear into the mean of the successful ones.
+            if any(_capacity_rejected(item) for item in items):
+                over_capacity.append(batch)
+                continue
+            tpots = [_float_or_none(r.get("tpot_hbf_est_ns")) for r in items]
+            if (any((r.get("status") or "ok").strip() != "ok" for r in items)
+                    or any(t is None or not math.isfinite(t) or t <= 0 for t in tpots)):
+                failed.append(batch)
+                continue
             tpot_ns = sum(tpots) / len(tpots)
-            tpss = [_float_or_none(r.get("tokens_per_s_hbf")) for r in items]
-            if all(v is not None for v in tpss):
-                tok_s = sum(tpss) / len(tpss)
-            else:
-                tok_s = batch / (tpot_ns * 1e-9)
+            # Each seed has equal weight. Its rate uses total elapsed time, even on legacy CSVs.
+            tok_s = sum(batch * 1e9 / t for t in tpots) / len(tpots)
 
             hw = [
                 _resolve_hw_and_kv(
@@ -250,12 +284,11 @@ def summarize_knee(
             stacks, stack_gib, agg_gb_s, _ = hw[0][:4]
             kvs = [x[4] for x in hw if x[4] is not None]
             reads = [x[5] for x in hw if x[5] is not None]
-            kv_bytes = (sum(kvs) / len(kvs)) if kvs else None
-            read_bytes = (sum(reads) / len(reads)) if reads else None
+            kv_bytes = sum(kvs) / len(hw) if len(kvs) == len(hw) else None
+            read_bytes = sum(reads) / len(hw) if len(reads) == len(hw) else None
 
             entries.append({
                 "batch": batch,
-                "fits": all(str(item.get("hbm_fits_hbf", "")).strip().lower() != "false" for item in items),
                 "tpot_ns": tpot_ns,
                 "tok_s": tok_s,
                 "stacks": stacks,
@@ -265,16 +298,23 @@ def summarize_knee(
                 "read_bytes": read_bytes,
             })
 
-        base_record = {col: val for col, val in zip(group_cols, gkey)}
-        meeting = [e for e in entries if e["fits"] and e["tpot_ns"] <= slo_ns]
-        if not entries:
+        base_record = dict(zip(group_cols, gkey))
+        base_record.update(slo_ms=slo_ms, coverage_complete=bool(by_batch) and not failed,
+                           tested_batches=",".join(map(str, sorted(by_batch))),
+                           hbm_infeasible_batches=",".join(map(str, over_capacity)),
+                           failed_batches=",".join(map(str, failed)))
+        meeting = [e for e in entries if e["tpot_ns"] <= slo_ns]
+        if not entries and not over_capacity:
             knee_status = "no_valid_rows"
             chosen = None
         elif not meeting:
             knee_status = "none_meet"
             chosen = None
-        elif len(meeting) == len(entries):
+        elif len(meeting) == len(by_batch):
             knee_status = "all_meet"
+            chosen = meeting[-1]
+        elif failed:
+            knee_status = "incomplete"
             chosen = meeting[-1]
         else:
             knee_status = "knee"
@@ -282,9 +322,7 @@ def summarize_knee(
 
         if chosen is None:
             record = base_record | {
-                "slo_ms": slo_ms,
                 "knee_status": knee_status,
-                "tested_batches": ",".join(str(e["batch"]) for e in entries),
                 "knee_batch": None,
                 "tpot_ms": None,
                 "throughput_tok_s": None,
@@ -304,9 +342,7 @@ def summarize_knee(
                 else None
             )
             record = base_record | {
-                "slo_ms": slo_ms,
                 "knee_status": knee_status,
-                "tested_batches": ",".join(str(e["batch"]) for e in entries),
                 "knee_batch": chosen["batch"],
                 "tpot_ms": round(chosen["tpot_ns"] / 1e6, 4),
                 "throughput_tok_s": round(chosen["tok_s"], 2),
@@ -315,7 +351,6 @@ def summarize_knee(
                 "capacity_util": round(cap_util, 6) if cap_util is not None else None,
                 "hbf_bw_util": round(bw_util, 6) if bw_util is not None else None,
             }
-        record["hbm_infeasible_batches"] = ",".join(str(e["batch"]) for e in entries if not e["fits"])
         out_rows.append(record)
     return group_cols, out_rows
 
@@ -325,8 +360,10 @@ def format_markdown(group_cols: list[str], rows: list[dict]) -> str:
     headers = [
         *group_cols,
         "status",
+        "Coverage",
         "B*",
         "HBM-infeasible B",
+        "Failed B",
         "TPOT (ms)",
         "tok/s",
         "KV (GiB)",
@@ -336,7 +373,7 @@ def format_markdown(group_cols: list[str], rows: list[dict]) -> str:
     lines = [
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join("---" for _ in group_cols) + (" | " if group_cols else "")
-        + "--- | ---: | --- | ---: | ---: | ---: | ---: | ---: |",
+        + "--- | --- | ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |",
     ]
     for r in rows:
         b_cell = "—" if r["knee_batch"] is None else str(r["knee_batch"])
@@ -350,7 +387,9 @@ def format_markdown(group_cols: list[str], rows: list[dict]) -> str:
         cu = "—" if r["capacity_util"] is None else f"{r['capacity_util'] * 100:.2f}%"
         bu = "—" if r["hbf_bw_util"] is None else f"{r['hbf_bw_util'] * 100:.2f}%"
         infeasible = r.get("hbm_infeasible_batches") or "—"
-        vals = [*(str(r[c]) for c in group_cols), r["knee_status"], b_cell, infeasible, tpot, tps, kv, cu, bu]
+        failed = r.get("failed_batches") or "—"
+        coverage = "complete" if r["coverage_complete"] else "incomplete"
+        vals = [*(str(r[c]) for c in group_cols), r["knee_status"], coverage, b_cell, infeasible, failed, tpot, tps, kv, cu, bu]
         lines.append("| " + " | ".join(vals) + " |")
     return "\n".join(lines)
 
@@ -376,9 +415,9 @@ def main(argv: list[str] | None = None) -> None:
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         fieldnames = list(rows[0].keys()) if rows else [
-            *group_cols, "slo_ms", "knee_status", "tested_batches", "knee_batch",
+            *group_cols, "slo_ms", "coverage_complete", "knee_status", "tested_batches", "knee_batch",
             "tpot_ms", "throughput_tok_s", "kv_gib", "hbf_capacity_gib", "capacity_util", "hbf_bw_util",
-            "hbm_infeasible_batches",
+            "hbm_infeasible_batches", "failed_batches",
         ]
         with args.output.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.DictWriter(stream, fieldnames=fieldnames)

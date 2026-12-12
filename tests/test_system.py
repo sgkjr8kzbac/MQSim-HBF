@@ -198,6 +198,25 @@ def test_hbm_fits_boundary():
 
 
 @pytest.mark.parametrize("batch", [1, 2])
+def test_shared_hbm_residual_is_resident_once_even_with_repeated_reads(tmp_path, batch):
+    from hbf.cli import main as run
+
+    model = ModelSpec("shared", 2, 256, 4, 2, 64, 512, 1000)
+    out = tmp_path / "shared"
+    run(["run", "--analysis-only", "--model", json.dumps(vars(model)), "--context", "128", "--batch", str(batch),
+         "--format", "kivi2:residual=32", "--kv-spec", "cla:share=2,reuse=hbf", "--output", str(out)])
+    meta = json.loads((out / "meta.json").read_text())["system"]
+    analysis = read_layers(out / "analysis_layers.csv")
+    resident = batch * meta["hbm_tier_bytes_per_request"]
+    assert sum(row["hbm_bytes"] for row in analysis) == 2 * resident > 0
+    limit = model.weights_bytes + decode_activation_workspace_bytes(model, batch) + resident
+    strict = SystemOptions(strict_hbm_fit=True)
+    assert evaluate(analysis, model, gpu(hbm_capacity=limit), strict, meta).steps[0]["hbm_fits_hbf"]
+    with pytest.raises(ValueError, match="HBM capacity exceeded"):
+        evaluate(analysis, model, gpu(hbm_capacity=limit - 1), strict, meta)
+
+
+@pytest.mark.parametrize("batch", [1, 2])
 def test_cross_layer_reuse_capacity_and_write_traffic(tmp_path, batch):
     from hbf.cli import main as run
 

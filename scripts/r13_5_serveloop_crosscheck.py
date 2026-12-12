@@ -37,22 +37,6 @@ from hbf.ext.system.gpu import GpuSpec
 from hbf.lifetime.geometry import geometry_for
 from hbf.models import load_model
 
-from hbfsim_client.simulation_session import ResolvedSystemConfig, SimulationSession
-from hbfsim_client.transaction_protocol import Transaction, TransactionBatch
-from serveloop.catalog import load_model_any
-from serveloop.compiler import ServeLoopCompiler
-from serveloop.contracts import (
-    RequestSpec,
-    RequestTrace,
-    RooflineTimingProvider,
-    SchedulerPolicy,
-    TraceProvenance,
-)
-from serveloop.engine import ServeLoopEngine
-from serveloop.hbfsim import HbfSimExecutor
-from serveloop.placement import ServeLoopPlacement
-from serveloop.run import derive_placement, hbm_stripe_bytes
-
 OUT_CSV = ROOT / "evidence/r13-5-serveloop-crosscheck.csv"
 
 # Matched HBM4 GPU specification corresponding to ServeLoop's JEDEC HBM4 system configs:
@@ -88,11 +72,26 @@ def make_bf16_serveloop_model(model_name: str, tmpdir: Path):
     raw["precision"]["scale_bytes"] = 0
     out = tmpdir / f"{model_name}-bf16.json"
     out.write_text(json.dumps(raw), encoding="utf-8")
+    from serveloop.catalog import load_model_any
     return load_model_any(out)
 
 
 def run_serveloop_all_hbm(sim_bin: Path, cfg_path: Path, sl_model, *, batch: int, ctx: int) -> dict:
     """Run native ServeLoop + HBFSim ``all-hbm`` for 1 prefill + 2 decode steps; return steady decode step metrics."""
+    from hbfsim_client.simulation_session import ResolvedSystemConfig
+    from serveloop.compiler import ServeLoopCompiler
+    from serveloop.contracts import (
+        RequestSpec,
+        RequestTrace,
+        RooflineTimingProvider,
+        SchedulerPolicy,
+        TraceProvenance,
+    )
+    from serveloop.engine import ServeLoopEngine
+    from serveloop.hbfsim import HbfSimExecutor
+    from serveloop.placement import ServeLoopPlacement
+    from serveloop.run import derive_placement, hbm_stripe_bytes
+
     sys_cfg = ResolvedSystemConfig.load([cfg_path]).resolve(sim_bin, enable_hbf=False)
     pspec = derive_placement(system=sys_cfg, models={sl_model.model_id: sl_model}, preset="all-hbm")
     placement = ServeLoopPlacement(
@@ -153,6 +152,9 @@ def run_hbfsim_hybrid_decode_step(
     cascade shared-link validation), submitting per-layer HBM weight reads, striped HBF KV page
     reads, and optional base-die-link transfers with serial per-layer barriers.
     """
+    from hbfsim_client.simulation_session import ResolvedSystemConfig, SimulationSession
+    from hbfsim_client.transaction_protocol import Transaction, TransactionBatch
+
     cfg_paths = [cfg_path]
     if shared_link_gb_s is not None:
         # Per-stack link BW so aggregate across hbf_stacks equals shared_link_gb_s.
@@ -321,8 +323,14 @@ def run_our_clock(
         hbm_stacks=hbm_stacks if attach == "cascade" else None,
         shared_link_gb_s=shared_link_gb_s if attach == "cascade" else None,
     )
+    # The built-in all-HBM reference uses the input GPU, even for replacement
+    # packages. Select the physical reference GPU before evaluating that case.
+    gpu = HBM4_GPU
+    if all_hbm:
+        gpu = gpu.with_hbm_stacks(hbm_stacks)
+        opts = SystemOptions()
     clock = Clock(
-        model, HBM4_GPU, geo,
+        model, gpu, geo,
         options=opts,
         read_ns=SL_HBF_READ_NS,
         banks=SL_HBF_BANKS_PER_STACK,
@@ -333,11 +341,11 @@ def run_our_clock(
         shared_link_gb_s=shared_link_gb_s if attach == "cascade" else None,
     )
     st = clock.step([ctx] * batch, stack_policy="striped")
-    cap = check_hbm_capacity(
-        model, HBM4_GPU, batch=batch, context=ctx, kv_format="bf16",
-        options=opts, hbf_stacks=hbf_stacks,
-    )
     kv_bytes = float(geo.stored_pages([ctx])[0]) * 4096 * batch
+    cap = check_hbm_capacity(
+        model, gpu, batch=batch, options=opts, hbf_stacks=hbf_stacks,
+        hbm_kv_bytes=kv_bytes if all_hbm else 0, strict=False,
+    )
     # Decode reads all layer weights + LM head (not input embedding table).
     w_decode_bytes = float((model.total_params - model.vocab * model.hidden) * model.weight_bytes)
     if all_hbm:
@@ -368,9 +376,19 @@ def run_our_clock(
     }
 
 
+def checks_pass(rows, errors):
+    """Apply the threshold before CSV rounding. Each point needs a feasible baseline."""
+    identities = {(r["suite"], r["model"], r["hbm_stacks"], r["hbf_stacks"],
+                   r["shared_link_gb_s"], r["batch"], r["context"]) for r in rows}
+    return (len(identities) == len(rows) == len(errors) == 14
+            and all(r["hbm_fits"] for r in rows)
+            and all(math.isfinite(e) and abs(e) <= 15 for e in errors))
+
+
 def main() -> int:
     sim_bin = build_hbfsim(target="hbfsim")
     rows = []
+    errors = []
 
     with tempfile.TemporaryDirectory() as td:
         tmpdir = Path(td)
@@ -418,6 +436,8 @@ def main() -> int:
                     "serveloop_commit": SL_COMMIT,
                     "hbfsim_commit": HBFSIM_COMMIT,
                 }
+                errors.append(abs(err_pct))
+                row["hbm_fits"] = ours["hbm_fits_hbm4"]
                 rows.append(row)
                 print(
                     f"[all-hbm  ] {model_name:14s} {attach:7s} {hbm_s}HBM+{hbf_s}HBF B={batch} ctx={ctx} | "
@@ -473,6 +493,8 @@ def main() -> int:
                     "serveloop_commit": SL_COMMIT,
                     "hbfsim_commit": HBFSIM_COMMIT,
                 }
+                errors.append(abs(err_pct))
+                row["hbm_fits"] = ours["hbm_fits_hbm4"]
                 rows.append(row)
                 link_s = f"link={int(link_cap)}" if link_cap else "nolink"
                 print(
@@ -489,9 +511,9 @@ def main() -> int:
         w.writeheader()
         w.writerows(rows)
     print(f"\nWrote {OUT_CSV} ({len(rows)} rows)")
-    max_err = max(abs(r["step_err_pct"]) for r in rows)
+    max_err = max(errors, default=math.inf)
     print(f"Max absolute step-time error across all {len(rows)} cases: {max_err:.2f}% (target <= 15%)")
-    return 0
+    return 0 if checks_pass(rows, errors) else 1
 
 
 if __name__ == "__main__":

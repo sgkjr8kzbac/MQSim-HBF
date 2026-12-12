@@ -32,11 +32,14 @@ import argparse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
+from dataclasses import replace
+import hashlib
 import heapq
 import json
 import math
 from pathlib import Path
 import subprocess
+import tempfile
 import sys
 import time
 from typing import Any
@@ -52,7 +55,7 @@ from scripts.mooncake_to_serveloop import (
     select_mooncake_slice,
 )
 
-from hbf.frontend.trace.requests import RequestRecord, scripted
+from hbf.frontend.trace.requests import RequestRecord, scripted, workload_from_requests
 from hbf.lifetime.geometry import CAUSES, GIB, Device, geometry_for, resolve_prefill_tok_s
 from hbf.lifetime.sim.engine import Simulator
 from hbf.lifetime.sim.options import ACTIVE, CAUSE, EPS, IDLE, PREFIX, PRIVATE, SimOptions
@@ -99,6 +102,28 @@ def ensure_external_tools() -> tuple[Path, Path]:
     return sl_dir, sim_bin
 
 
+def _cache_path(name, sl_dir, inputs, binary=None):
+    """Bind cached results to the actual slice, settings, and executable sources."""
+    digest = hashlib.sha256(json.dumps(inputs, sort_keys=True, default=str).encode())
+    paths = [Path(__file__), ROOT / "scripts/mooncake_to_serveloop.py",
+             ROOT / "hbf/serveloop.commit", ROOT / "hbf/hbfsim.commit"]
+    for directory in (ROOT / "hbf", sl_dir / "serveloop", sl_dir / "models", sl_dir / "configs"):
+        paths.extend(sorted(p for p in directory.rglob("*") if p.suffix in (".py", ".json", ".cfg")))
+    if binary is not None:
+        paths.append(binary)
+    for path in paths:
+        digest.update(path.name.encode())
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    return CACHE_DIR / f"{name}-{digest.hexdigest()}.json"
+
+
+def _save_cache(path, data):
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
+        json.dump(data, stream, indent=2)
+    Path(stream.name).replace(path)
+
+
 def _pct(values: list[float] | np.ndarray, q: float) -> float:
     if len(values) == 0:
         return 0.0
@@ -131,28 +156,29 @@ def _write_rate_stats_intervals(
     """Bin interval writes ``(t_start_s, t_end_s, n_bytes)`` uniformly into ``bin_s``-second bins."""
     if not write_events or span_s <= 0:
         return 0.0, 0.0, 0.0
-    n_bins = max(1, int(math.ceil(span_s / bin_s)))
+    if not math.isfinite(bin_s) or bin_s <= 0:
+        raise ValueError("bin_s must be positive and finite")
+    n_bins = max(1, math.ceil(span_s / bin_s - 1e-12))
     bins = np.zeros(n_bins, dtype=np.float64)
     for t0, t1, n_bytes in write_events:
-        if n_bytes <= 0:
+        if n_bytes <= 0 or t1 < 0 or t0 > span_s:
             continue
         if t1 <= t0 + 1e-12:
-            idx = min(n_bins - 1, max(0, int(t0 // bin_s)))
+            idx = min(n_bins - 1, max(0, math.floor(t0 / bin_s)))
             bins[idx] += n_bytes
             continue
         dur = t1 - t0
-        b0 = max(0, int(t0 // bin_s))
-        b1 = min(n_bins - 1, int(t1 // bin_s))
+        b0 = max(0, math.floor(t0 / bin_s))
+        b1 = min(n_bins - 1, math.floor(t1 / bin_s))
         for b in range(b0, b1 + 1):
             lo = max(t0, b * bin_s)
-            hi = min(t1, (b + 1) * bin_s)
+            hi = min(t1, span_s, (b + 1) * bin_s)
             if hi > lo:
                 bins[b] += n_bytes * ((hi - lo) / dur)
-        # Attribute any tiny tail beyond span_s to the final bin so total bytes are conserved.
-        if t1 > n_bins * bin_s:
-            bins[n_bins - 1] += n_bytes * ((t1 - max(t0, n_bins * bin_s)) / dur)
-    rates_gb_s = bins / (bin_s * 1e9)
-    mean_r = float(rates_gb_s.mean())
+    durations = np.full(n_bins, bin_s, dtype=float)
+    durations[-1] = span_s - (n_bins - 1) * bin_s
+    rates_gb_s = bins / (durations * 1e9)
+    mean_r = float(bins.sum() / (span_s * 1e9))
     peak_r = float(rates_gb_s.max())
     p2m = peak_r / mean_r if mean_r > 0 else 0.0
     return mean_r, peak_r, p2m
@@ -166,16 +192,7 @@ def scale_slice_arrivals(
         return sel_raw, sel_recs
     inv = 1.0 / load_scale
     raw_out = [{**r, "arrival_s": round(float(r["arrival_s"]) * inv, 6)} for r in sel_raw]
-    recs_out = [
-        RequestRecord(
-            arrival_s=round(r.arrival_s * inv, 6),
-            prompt_tokens=r.prompt_tokens,
-            output_tokens=r.output_tokens,
-            prefix_id=r.prefix_id,
-            prefix_tokens=r.prefix_tokens,
-        )
-        for r in sel_recs
-    ]
+    recs_out = [replace(r, arrival_s=round(r.arrival_s * inv, 6)) for r in sel_recs]
     return raw_out, recs_out
 
 
@@ -399,8 +416,8 @@ def verify_serveloop_prefix_equivalence(
     sl_dir: Path, sel_raw_200: list[dict[str, Any]], mc_sha: str, ours_clock, ours_model, ours_gpu, usable_cap_gib: float
 ) -> dict[str, Any]:
     """Verify bit-for-bit identical per-iteration schedule on 200 prefix requests: upstream vs patched."""
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_path = CACHE_DIR / "equiv_200.json"
+    cache_path = _cache_path("equiv_200", sl_dir, (mc_sha, sel_raw_200, usable_cap_gib,
+                                                  ours_clock.describe(), ours_model, ours_gpu))
     if cache_path.is_file():
         return json.loads(cache_path.read_text(encoding="utf-8"))
 
@@ -511,7 +528,7 @@ def verify_serveloop_prefix_equivalence(
         "speedup_x": round(t_up / max(t_pa, 1e-6), 2),
         "prefix_receipt": r_up,
     }
-    cache_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    _save_cache(cache_path, res)
     return res
 
 
@@ -520,8 +537,7 @@ def verify_serveloop_prefix_equivalence(
 # ---------------------------------------------------------------------------
 
 def calibrate_serveloop_hbfsim(sl_dir: Path, sim_bin: Path, sel_raw: list[dict], mc_sha: str) -> dict[str, Any]:
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_path = CACHE_DIR / "hbfsim_calib.json"
+    cache_path = _cache_path("hbfsim_calib", sl_dir, (mc_sha, sel_raw[:6]), sim_bin)
     if cache_path.is_file():
         return json.loads(cache_path.read_text(encoding="utf-8"))
 
@@ -581,7 +597,7 @@ def calibrate_serveloop_hbfsim(sl_dir: Path, sim_bin: Path, sel_raw: list[dict],
             "analytic_mean_ms": round(me / 1e6, 3),
             "rel_err_pct": round(100.0 * (me - ma) / ma, 2),
         }
-    cache_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    _save_cache(cache_path, summary)
     return summary
 
 
@@ -633,12 +649,14 @@ class HbfWearReplayer(Simulator):
         whole = math.floor(total / self.row + 1e-9) * self.row
         if whole <= 0:
             return
-        share = whole / total
-        for rid in list(self.req_staged):
+        for rid in self.req_staged:
+            if whole <= EPS:
+                break
             st = self.req_staged[rid]
             if st <= EPS:
                 continue
-            pages = st * share
+            pages = min(st, whole)
+            whole -= pages
             self.req_staged[rid] = st - pages
             e = self.req_entries.get(rid)
             if e is not None:
@@ -651,12 +669,12 @@ class HbfWearReplayer(Simulator):
             if kind == "t":
                 self.t = float(ev[1])
             elif kind == "admit_space":
-                # (kind, need_pages, pre_need_pages, protected_pf_keys)
-                _, need_p, pre_p, prot_pks = ev
+                # (kind, pending and planned writes, decode pages, protected prefix keys)
+                _, writes, decode, prot_pks = ev
                 prot_es = [self.pf_entries[pk] for pk in prot_pks if pk in self.pf_entries]
                 self.protected.update(prot_es)
                 try:
-                    self._space(0, need_p, pre_p)
+                    self._space(0, writes, decode)
                 finally:
                     self.protected.difference_update(prot_es)
             elif kind == "pf_create":
@@ -757,6 +775,12 @@ class HbfWearReplayer(Simulator):
                 if e is not None:
                     self._entry_reads(e)
                     self._kill(e)
+            elif kind == "storage_tick":
+                # Native observer already exports each actual decode flush.
+                self.t = float(ev[1])
+                self._flush_reads()
+                self._housekeeping()
+                self._track_peak()
             elif kind == "housekeeping":
                 # (kind, t_s)
                 self.t = float(ev[1])
@@ -821,100 +845,75 @@ class ObservedSimulator(Simulator):
         self.obs_total_prompt_tokens: int = 0
         self.obs_span_end_s: float = 0.0
         self.obs_peak_live_pages: float = 0.0
-        self._last_prefill_end: float = 0.0
-        self._active_prefill_span: tuple[float, float] | None = None
-        self._req_first_token_s: dict[int, float] = {}
-        self._rid_seq: int = 0
-        self._slot_rid: dict[int, int] = {}
+        self._prefill_spans = {}
+        self._entry_rid = {}
+        self._entry_pid = {}
 
     def _track_peak(self):
-        cur = float(self.live.sum())
-        if cur > self.obs_peak_live_pages:
-            self.obs_peak_live_pages = cur
+        self.obs_peak_live_pages = max(self.obs_peak_live_pages, float(self.live.sum()))
 
-    def _admit(self, req):
-        pre_tok = (req.prefix_tokens or self.workload.prefix_tokens) if req.prefix >= 0 else 0
-        start_ctx = pre_tok + req.history + req.input
-        pre_exists = req.prefix >= 0 and (req.prefix, pre_tok) in self.prefix_entry
-        sess_exists = (req.session >= 0 and req.session in self.session_entry)
-        pf_toks = req.input + (0 if pre_exists else pre_tok) + (0 if sess_exists else req.history)
-
-        dt_est = 0.0
-        if self.opt.prefill == "colocated" and pf_toks > 0:
-            cached = start_ctx - pf_toks
-            dt_est = self.opt.stacks * pf_toks / resolve_prefill_tok_s(
-                self.model, self.gpu, cached + start_ctx, prefill_rate=self.opt.prefill_rate
-            )
-        pf_start = max(self.t, self._last_prefill_end)
-        pf_end = pf_start + dt_est
-        self._active_prefill_span = (pf_start, pf_end)
-        pf_dt_before = self.prefill_dt
-
-        # Capture exact admission pages & outstanding for calibration event export
+    def _reserve(self, part, writes, decode, end, keep):
         if self.record_events:
-            have = pre_tok
-            own_p = min(self._written(have, start_ctx), self.pages(start_ctx)) if have > 0 else self._written(0, start_ctx)
-            pre_p = self.pages(pre_tok) if (req.prefix >= 0 and not pre_exists) else 0.0
-            dec_p = self._written(start_ctx, start_ctx + req.output) if self.writes_decode else 0.0
-            need_total = own_p + dec_p + pre_p + self._outstanding(0)
+            # This calibration uses one packed frontier. Include all queued appends
+            # and future decode pages, even for an attempt that triggers reclaim.
+            pending = tuple(w for job in self.prefill_queue.pending for w in job.writes)
+            remaining = sum(n for _, n in self._outstanding(part))
+            protected = [self._entry_pid[e] for e in keep if e in self._entry_pid]
+            self.exported_events.append(("t", self.t))
+            self.exported_events.append(("admit_space", pending + tuple(writes), decode + remaining, protected))
+        return super()._reserve(part, writes, decode, end, keep)
 
-        ok = super()._admit(req)
-        self._active_prefill_span = None
-        if not ok:
-            return False
-
-        if self.opt.prefill == "colocated":
-            assert abs((self.prefill_dt - pf_dt_before) - dt_est) <= 1e-9
-            if dt_est > 0:
-                self.obs_batch_time_sizes.append(int(self.n_running))
-                self.obs_batch_time_weights.append(float(dt_est))
-        self._last_prefill_end = pf_end
-        self._req_first_token_s[id(req)] = pf_end
-        self.obs_total_prompt_tokens += pre_tok + req.input
-        if pre_exists:
-            self.obs_prefix_hit_tokens += pre_tok
+    def _time_prefill(self, slot, uncached, context, writes, cached, retire):
+        start = max(self.t, self.prefill_queue.busy_until)
+        super()._time_prefill(slot, uncached, context, writes, cached, retire)
+        job = self.prefill_queue.pending[-1]
+        req = self.sl_req[slot]
+        pre = int(self.sl_prefix[slot])
+        prompt = int(self.sl_ctx[slot])
+        self.obs_total_prompt_tokens += prompt
+        self.obs_prefix_hit_tokens += prompt - uncached
         self.obs_prefill_iters += 1
-        self.obs_prefill_toks.append(pf_toks)
-        self.obs_batch_sizes.append(self.n_running)
+        self.obs_prefill_toks.append(uncached)
+        self.obs_batch_sizes.append(self.n_running + 1)
         self.obs_batch_weights.append(1)
-        self._track_peak()
-
+        if job.ready > start and self.opt.prefill == "colocated":
+            self.obs_batch_time_sizes.append(self.n_running + 1)
+            self.obs_batch_time_weights.append(job.ready - start)
+        for write in job.writes:
+            self._prefill_spans[write.entry] = (start, job.ready)
         if self.record_events:
-            self._rid_seq += 1
-            rid = self._rid_seq
-            # Find which slot received req
-            for sl_idx in np.flatnonzero(self.sl_on).tolist():
-                if self.sl_req[sl_idx] is req:
-                    self._slot_rid[sl_idx] = rid
-                    break
-            ev = self.exported_events
-            ev.append(("t", self.t))
-            prot = [req.prefix] if (req.prefix >= 0 and pre_exists) else []
-            ev.append(("admit_space", need_total, 0.0, prot))
-            if req.prefix >= 0:
-                if pre_exists:
-                    ev.append(("pf_hit", req.prefix))
-                else:
-                    ev.append(("pf_create", req.prefix, self.pages(pre_tok), True))
-            ev.append(("req_write", rid, own_p, "prefill", True))
-        return True
+            # Allocate identities now. Data and cached reads become visible
+            # only when the FIFO actually commits the corresponding job.
+            if pre >= 0:
+                self._entry_pid[pre] = req.prefix
+                self.exported_events.append(("pf_create", req.prefix, 0, False))
+            self._entry_rid[int(self.sl_entry[slot])] = req.id
+            self.exported_events.append(("req_write", req.id, 0, "prefill", False))
 
-    def _write(self, e, pages, cause, align=False):
-        if pages > 0 and cause == "prefill":
-            if self._active_prefill_span is not None:
-                t0, t1 = self._active_prefill_span
-            else:
-                t0 = t1 = self.t
-            self.obs_write_events.append((t0, t1, float(pages) * self.dev.page_bytes))
+    def _read_once(self, e):
+        if self.record_events and e in self._entry_pid:
+            self.exported_events.append(("t", self.t))
+            self.exported_events.append(("pf_hit", self._entry_pid[e]))
+        return super()._read_once(e)
+
+    def _write(self, e, pages, cause, align=False, *, target_part=None):
+        span = self._prefill_spans.pop(e) if cause == "prefill" else (self.t, self.t)
+        if pages > EPS and cause in ("prefill", "decode"):
+            self.obs_write_events.append((*span, float(pages) * self.dev.page_bytes))
             self.obs_alloc_events += 1
-        elif pages > 0 and cause == "decode":
-            self.obs_write_events.append((self.t, self.t, float(pages) * self.dev.page_bytes))
-            self.obs_alloc_events += 1
-        res = super()._write(e, pages, cause, align=align)
+            if self.record_events:
+                self.exported_events.append(("t", self.t))
+                if e in self._entry_pid:
+                    self.exported_events.append(("pf_create", self._entry_pid[e], pages, align))
+                else:
+                    self.exported_events.append(("req_write", self._entry_rid[e], pages, cause, align))
+        res = super()._write(e, pages, cause, align=align, target_part=target_part)
         self._track_peak()
         return res
 
     def _kill(self, e, evicted=False):
+        self._entry_pid.pop(e, None)
+        self._entry_rid.pop(e, None)
         self.obs_release_events += 1
         return super()._kill(e, evicted=evicted)
 
@@ -922,15 +921,15 @@ class ObservedSimulator(Simulator):
         req = self.sl_req[slot]
         self.obs_e2e_s.append(self.t - req.arrival)
         if req.output > 1:
-            ft = self._req_first_token_s.get(id(req), req.arrival)
+            ft = self.request_times[req.id]["first_token_s"]
             self.obs_req_tpot_ms.append((self.t - ft) / (req.output - 1) * 1000.0)
         self.obs_span_end_s = max(self.obs_span_end_s, self.t)
         pre_e = int(self.sl_prefix[slot])
         pre_pid = req.prefix if pre_e >= 0 else -1
         pre_will_idle = (pre_e >= 0 and self.e_readers[pre_e] <= 1.0 + EPS)
-        rid = self._slot_rid.pop(slot, None)
+        rid = req.id
         res = super()._complete(slot)
-        if self.record_events and rid is not None:
+        if self.record_events:
             ev = self.exported_events
             ev.append(("t", self.t))
             ev.append(("req_complete", rid, float(req.retain_s)))
@@ -941,7 +940,7 @@ class ObservedSimulator(Simulator):
                     ev.append(("pf_kill", pre_pid, False))
         return res
 
-    def _advance(self, on, k, T):
+    def _advance(self, on, k, T, start):
         if k > 0 and len(on) > 0:
             self.obs_decode_iters += int(k)
             self.obs_batch_sizes.append(int(len(on)))
@@ -951,14 +950,7 @@ class ObservedSimulator(Simulator):
             self.obs_step_decode_ms.append(float(T) * 1000.0)
             self.obs_step_decode_weights.append(int(k))
             if self.record_events:
-                ctx0 = self.sl_ctx[on]
-                ctx1 = ctx0 + k
-                added = (
-                    self.geo.written_pages(ctx0, ctx1)
-                    if hasattr(self.geo, "written_pages")
-                    else (self.geo.stored_pages(ctx1) - self.geo.stored_pages(ctx0))
-                )
-                rids = [self._slot_rid[int(sl)] for sl in on.tolist()]
+                rids = [self.sl_req[sl].id for sl in on.tolist()]
                 pf_counts: dict[int, int] = defaultdict(int)
                 for sl in on.tolist():
                     if self.sl_prefix[sl] >= 0:
@@ -966,16 +958,13 @@ class ObservedSimulator(Simulator):
                         pf_counts[pid] += int(k)
                 ev = self.exported_events
                 ev.append(("step_reads", int(k), rids, dict(pf_counts)))
-                for rid, pg in zip(rids, added.tolist()):
-                    if pg > EPS:
-                        ev.append(("stage_decode", rid, float(pg)))
-        return super()._advance(on, k, T)
+        return super()._advance(on, k, T, start)
 
     def _housekeeping(self):
         res = super()._housekeeping()
         self._track_peak()
         if self.record_events:
-            self.exported_events.append(("housekeeping", self.t))
+            self.exported_events.append(("storage_tick", self.t))
         return res
 
 
@@ -991,33 +980,12 @@ def run_ours(
     record_events: bool = False,
 ) -> tuple[dict[str, Any], list[tuple], list[tuple]]:
     """Run our unmodified Simulator logic via ObservedSimulator at X=1e5 and X=1e6."""
-    if with_prefix:
-        script_items = []
-        pids = set()
-        for r in sel_recs:
-            pt = r.prefix_tokens if (r.prefix_id is not None and r.prefix_id >= 0) else 0
-            pid = r.prefix_id if (r.prefix_id is not None and r.prefix_id >= 0) else -1
-            if pid >= 0:
-                pids.add(pid)
-            script_items.append({
-                "arrival": r.arrival_s,
-                "input": max(1, r.prompt_tokens - pt),
-                "output": r.output_tokens,
-                "prefix": pid,
-                "prefix_tokens": pt,
-            })
-        wl = scripted(
-            script_items, name="mc_prefix", retain_s=PREFIX_TTL_S, max_batch=MAX_BATCH_SLOTS,
-            prefix_groups=max(pids) + 1 if pids else 0,
-            prefix_tokens=512 if pids else 0,
-            prefix_share=1.0 if pids else 0.0,
-        )
-    else:
-        script_items = [
-            {"arrival": r.arrival_s, "input": r.prompt_tokens, "output": r.output_tokens}
-            for r in sel_recs
-        ]
-        wl = scripted(script_items, name="mc_noprefix", retain_s=0.0, max_batch=MAX_BATCH_SLOTS)
+    records = sel_recs if with_prefix else [
+        replace(r, prefix_id=None, prefix_tokens=None, prefix_hashes=()) for r in sel_recs
+    ]
+    wl = workload_from_requests(records, name="mc_prefix" if with_prefix else "mc_noprefix",
+                                retain_s=PREFIX_TTL_S if with_prefix else 0.0,
+                                loop=False, max_batch=MAX_BATCH_SLOTS)
 
     dur_s = sel_recs[-1].arrival_s
     horizon_h = (dur_s + 1200.0) / 3600.0
@@ -1037,6 +1005,9 @@ def run_ours(
     sim_1e6 = ObservedSimulator(geo, clock, wl, dev, opt_1e6, model=model, gpu=gpu, record_events=record_events)
     res_1e6 = sim_1e6.run()
 
+    for result in (res_1e5, res_1e6):
+        if result["completed"] != len(sel_recs):
+            raise RuntimeError(f"Incomplete replay: {result['completed']} of {len(sel_recs)}")
     span_s = sim_1e5.obs_span_end_s if sim_1e5.obs_span_end_s > 0 else sim_1e5.t
     page = dev.page_bytes
     host_1e5 = float(sim_1e5.programs[CAUSE["prefill"]] + sim_1e5.programs[CAUSE["decode"]])
@@ -1046,6 +1017,7 @@ def run_ours(
     ref_1e5 = float(sim_1e5.programs[CAUSE["refresh_rd"]] + sim_1e5.programs[CAUSE["refresh_ret"]] + sim_1e5.programs[CAUSE["replay"]])
     ref_1e6 = float(sim_1e6.programs[CAUSE["refresh_rd"]] + sim_1e6.programs[CAUSE["refresh_ret"]] + sim_1e6.programs[CAUSE["replay"]])
     kv_write_gb = host_1e5 * page / 1e9
+    kv_write_gb_1e6 = host_1e6 * page / 1e9
     avg_pec_1e5 = float(sim_1e5.pec.mean())
     avg_pec_1e6 = float(sim_1e6.pec.mean())
 
@@ -1106,8 +1078,9 @@ def run_ours(
         "refresh_gb_x1e5": ref_1e5 * page / 1e9,
         "refresh_to_kv_x1e5": ref_1e5 / host_1e5 if host_1e5 > 0 else 0.0,
         "compaction_to_kv_x1e5": comp_1e5 / host_1e5 if host_1e5 > 0 else 0.0,
+        "kv_write_gb_x1e6": kv_write_gb_1e6,
         "avg_pec_total_x1e6": avg_pec_1e6,
-        "pec_per_tb_kv_x1e6": avg_pec_1e6 / (kv_write_gb / 1000.0) if kv_write_gb > 0 else 0.0,
+        "pec_per_tb_kv_x1e6": avg_pec_1e6 / (kv_write_gb_1e6 / 1000.0) if kv_write_gb_1e6 > 0 else 0.0,
         "refresh_gb_x1e6": ref_1e6 * page / 1e9,
         "refresh_to_kv_x1e6": ref_1e6 / host_1e6 if host_1e6 > 0 else 0.0,
         "compaction_to_kv_x1e6": comp_1e6 / host_1e6 if host_1e6 > 0 else 0.0,
@@ -1120,41 +1093,51 @@ def run_ours(
     return row, sim_1e5.exported_events, sim_1e6.exported_events
 
 
-def calibrate_wear_replayer(
-    sel_recs: list[RequestRecord], model, geo, clock, gpu
-) -> list[dict[str, Any]]:
-    """Fix 4: Export our own Simulator schedule to iter_events and verify <= 3% error on HbfWearReplayer."""
+def _calibrate_case(task):
+    sel_recs, model, geo, clock, gpu, cap_gib, wp = task
+    low_wm = compute_low_watermark(geo, sel_recs, cap_gib)
+    wp_label = "prefix_300s" if wp else "no_prefix"
     rows = []
-    for cap_gib in (AMPLE_CAP_GIB, TIGHT_CAP_GIB):
-        low_wm = compute_low_watermark(geo, sel_recs, cap_gib)
-        for wp_label, wp in (("no_prefix", False), ("prefix_300s", True)):
-            ours_row, ev_1e5, ev_1e6 = run_ours(
-                sel_recs, with_prefix=wp, cap_gib=cap_gib, model=model, geo=geo, clock=clock, gpu=gpu,
-                record_events=True,
-            )
-            for x_label, x_val, evs in (("1e5", 1e5, ev_1e5), ("1e6", 1e6, ev_1e6)):
-                rep = HbfWearReplayer(geo, clock, cap_gib=cap_gib, x_threshold=x_val, low_wm=low_wm, model=model, gpu=gpu)
-                r = rep.replay(evs)
-                sim_pec = ours_row[f"avg_pec_total_x{x_label}"]
-                sim_ref = ours_row[f"refresh_gb_x{x_label}"]
-                pec_err_pct = 100.0 * (r["avg_pec_total"] - sim_pec) / sim_pec if sim_pec > 0 else 0.0
-                ref_err_pct = (
-                    100.0 * (r["refresh_gb"] - sim_ref) / sim_ref
-                    if sim_ref > 1e-6 else (0.0 if r["refresh_gb"] <= 1e-6 else 100.0)
-                )
-                assert abs(pec_err_pct) <= 3.0, f"Calibration PEC err {pec_err_pct:.2f}% > 3% ({cap_gib}G {wp_label} X={x_label})"
-                assert abs(ref_err_pct) <= 3.0, f"Calibration refresh err {ref_err_pct:.2f}% > 3% ({cap_gib}G {wp_label} X={x_label})"
-                rows.append({
-                    "cap_gib": cap_gib,
-                    "prefix": wp_label,
-                    "x": x_label,
-                    "sim_pec": round(sim_pec, 4),
-                    "replay_pec": round(r["avg_pec_total"], 4),
-                    "pec_err_pct": round(pec_err_pct, 3),
-                    "sim_refresh_gb": round(sim_ref, 3),
-                    "replay_refresh_gb": round(r["refresh_gb"], 3),
-                    "refresh_err_pct": round(ref_err_pct, 3),
-                })
+    ours_row, ev_1e5, ev_1e6 = run_ours(
+        sel_recs, with_prefix=wp, cap_gib=cap_gib, model=model, geo=geo, clock=clock, gpu=gpu,
+        record_events=True,
+    )
+    for x_label, x_val, evs in (("1e5", 1e5, ev_1e5), ("1e6", 1e6, ev_1e6)):
+        rep = HbfWearReplayer(geo, clock, cap_gib=cap_gib, x_threshold=x_val, low_wm=low_wm, model=model, gpu=gpu)
+        r = rep.replay(evs)
+        sim_pec = ours_row[f"avg_pec_total_x{x_label}"]
+        sim_ref = ours_row[f"refresh_gb_x{x_label}"]
+        pec_err_pct = 100.0 * (r["avg_pec_total"] - sim_pec) / sim_pec if sim_pec > 0 else (0.0 if not r["avg_pec_total"] else 100.0)
+        ref_err_pct = (
+            100.0 * (r["refresh_gb"] - sim_ref) / sim_ref
+            if sim_ref > 1e-6 else (0.0 if r["refresh_gb"] <= 1e-6 else 100.0)
+        )
+        assert abs(pec_err_pct) <= 3.0, f"Calibration PEC err {pec_err_pct:.2f}% > 3% ({cap_gib}G {wp_label} X={x_label})"
+        assert abs(ref_err_pct) <= 3.0, f"Calibration refresh err {ref_err_pct:.2f}% > 3% ({cap_gib}G {wp_label} X={x_label})"
+        rows.append({
+            "cap_gib": cap_gib,
+            "prefix": wp_label,
+            "x": x_label,
+            "sim_pec": round(sim_pec, 4),
+            "replay_pec": round(r["avg_pec_total"], 4),
+            "pec_err_pct": round(pec_err_pct, 3),
+            "sim_refresh_gb": round(sim_ref, 3),
+            "replay_refresh_gb": round(r["refresh_gb"], 3),
+            "refresh_err_pct": round(ref_err_pct, 3),
+        })
+    return rows, ours_row
+
+
+def calibrate_wear_replayer(sel_recs, model, geo, clock, gpu, *, ours_cache=None):
+    """Verify each actual schedule and reuse only its in-memory observations."""
+    tasks = [(sel_recs, model, geo, clock, gpu, cap, wp)
+             for cap in (AMPLE_CAP_GIB, TIGHT_CAP_GIB) for wp in (False, True)]
+    rows = []
+    with ProcessPoolExecutor(max_workers=len(tasks)) as pool:
+        for task, (checks, observed) in zip(tasks, pool.map(_calibrate_case, tasks)):
+            rows.extend(checks)
+            if ours_cache is not None:
+                ours_cache[task[-2], task[-1], 1.0] = observed
     return rows
 
 
@@ -1605,6 +1588,7 @@ def run_serveloop_scenario(
         "refresh_gb_x1e5": w_1e5["refresh_gb"],
         "refresh_to_kv_x1e5": w_1e5["refresh_to_kv"],
         "compaction_to_kv_x1e5": w_1e5["compaction_to_kv"],
+        "kv_write_gb_x1e6": w_1e6["kv_host_gb"],
         "avg_pec_total_x1e6": w_1e6["avg_pec_total"],
         "pec_per_tb_kv_x1e6": w_1e6["pec_per_tb_kv"],
         "refresh_gb_x1e6": w_1e6["refresh_gb"],
@@ -1621,8 +1605,7 @@ def run_serveloop_scenario(
 def _worker_serveloop(task_args):
     (sl_dir_str, sim_bin_str, sel_raw_base, mc_sha, section, scen_id,
      cap_label, hbf_cap_gib, kv_pool_gib, low_wm, pref_label, wp, tmode, load_scale, cold_hbf) = task_args
-    CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_file = CACHE_DIR / f"{scen_id}.json"
+    cache_file = _cache_path(scen_id, Path(sl_dir_str), task_args[2:], Path(sim_bin_str))
     if cache_file.is_file():
         return (scen_id, json.loads(cache_file.read_text(encoding="utf-8")))
     sl_dir = Path(sl_dir_str)
@@ -1644,7 +1627,7 @@ def _worker_serveloop(task_args):
         timing_mode=tmode, ours_geo=ours_geo, ours_clock=ours_clock, ours_model=ours_model, ours_gpu=ours_gpu,
         cold_hbf_gib=cold_hbf, sim_bin=Path(sim_bin_str),
     )
-    cache_file.write_text(json.dumps(sl_res), encoding="utf-8")
+    _save_cache(cache_file, sl_res)
     return (scen_id, sl_res)
 
 
@@ -1662,6 +1645,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--skip-equiv", action="store_true", help="Skip 200-req upstream equiv check if running separately")
     args = parser.parse_args(argv)
 
+    if not __debug__:
+        parser.error("verification requires Python assertions enabled")
     load_extensions()
     sl_dir, sim_bin = ensure_external_tools()
     if not MOONCAKE_JSONL.is_file():
@@ -1704,7 +1689,8 @@ def main(argv: list[str] | None = None) -> int:
 
     # --- Verification 3: Wear replayer calibration vs Simulator <= 3% (Fix 4) ---
     print("\n--- Verify 3: HbfWearReplayer calibration vs direct Simulator (<= 3%) ---", flush=True)
-    calib_wear = calibrate_wear_replayer(sel_recs, model, geo, ours_clock, gpu)
+    ours_cache = {}
+    calib_wear = calibrate_wear_replayer(sel_recs, model, geo, ours_clock, gpu, ours_cache=ours_cache)
     for r in calib_wear:
         print(
             f"  Calib [{r['cap_gib']:5.0f}G | {r['prefix']:11s} | X={r['x']}]: "
@@ -1722,7 +1708,7 @@ def main(argv: list[str] | None = None) -> int:
         print("200-req equivalence:", json.dumps(equiv_200), flush=True)
 
     if args.verify_only:
-        print("\nAll 4 verification checks PASSED!", flush=True)
+        print("3 checks passed, equivalence skipped" if args.skip_equiv else "4 checks passed", flush=True)
         return 0
 
     # Save converted ServeLoop request files under .build/serveloop/
@@ -1752,8 +1738,9 @@ def main(argv: list[str] | None = None) -> int:
         ("ample_512g", AMPLE_CAP_GIB, "no_prefix", False, 0.75),
         ("ample_512g", AMPLE_CAP_GIB, "prefix_300s", True, 0.75),
     ]
-    ours_cache: dict[tuple[float, bool, float], dict[str, Any]] = {}
     for cap_label, cap_gib, pref_label, wp, lscale in ours_keys:
+        if (cap_gib, wp, lscale) in ours_cache:
+            continue
         _, recs_s = scale_slice_arrivals(sel_raw, sel_recs, lscale)
         res, _, _ = run_ours(recs_s, with_prefix=wp, cap_gib=cap_gib, model=model, geo=geo, clock=ours_clock, gpu=gpu)
         ours_cache[(cap_gib, wp, lscale)] = res
@@ -1828,6 +1815,7 @@ def main(argv: list[str] | None = None) -> int:
             "load_scale": lscale,
             "prefix_mode": pref_label,
             "timing_mode": tmode,
+            "prefix_policy": "block" if wp else "none",
             "scheduler": "serveloop" if cold_hbf == 0 else "serveloop_hbf_cold",
             **sl_res,
         })
@@ -1841,6 +1829,7 @@ def main(argv: list[str] | None = None) -> int:
                 "load_scale": lscale,
                 "prefix_mode": pref_label,
                 "timing_mode": tmode,
+                "prefix_policy": "group" if wp else "none",
                 "scheduler": "ours",
                 **o_res,
             })
@@ -1868,7 +1857,7 @@ def main(argv: list[str] | None = None) -> int:
             })
 
     OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
-    fieldnames = list(csv_rows[0].keys())
+    fieldnames = list(dict.fromkeys(key for row in csv_rows for key in row))
     with OUT_CSV.open("w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=fieldnames)
         w.writeheader()

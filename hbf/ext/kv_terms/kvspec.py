@@ -21,11 +21,13 @@ request. A budget is modelled as a compacted window [0, budget), so pages and ro
 the kept tokens' positions are not.
 """
 from dataclasses import dataclass, field, replace
+from functools import partial
 
 from ...frontend.kv.layouts import Layout, decode_region
 from ...frontend.kv.placement import _clamp_window, _copy_spans, _peak_copy_bytes, _striped_gap
 from ...frontend.kv.tensors import TensorSpec
-from ...lifetime.geometry import row_burst_bytes, shared_read_load
+from ...lifetime.geometry import (live_shared_pages, oldest_full_page, row_burst_bytes, shared_read_load,
+                                  union_interval_lengths)
 
 PRESETS = ("hybrid", "ssm", "cla", "yoco", "duo", "pyramid")
 DEFAULTS = {
@@ -462,7 +464,8 @@ class GroupedLayout(Layout):
                 hbm_stored += len(stored) * size
         hbm_copies = int(_peak_copy_bytes(copy_sizes, self.shape.layers)) if copy_sizes else 0
         result = {"kv_bytes_per_request": round((hbf + hbm_stored) / self.requests),
-                  "hbm_tier_bytes_per_request": round((hbm_stored + hbm_copies) / self.requests)}
+                  "hbm_tier_bytes_per_request": round((hbm_stored + hbm_copies) / self.requests),
+                  "hbm_resident_bytes": hbm_stored + hbm_copies}
         if copy_sizes:
             copy_writes = [0] * self.shape.layers
             for name, producers in self.copy_layers.items():
@@ -470,7 +473,7 @@ class GroupedLayout(Layout):
                 size = len(self.read_map[name][2]) * (hi - lo) * self.specs[name].useful_token_bytes
                 for layer in producers:
                     copy_writes[layer] += size
-            result.update(hbm_resident_bytes=hbm_stored + hbm_copies, hbm_reuse_write_bytes_by_layer=copy_writes)
+            result["hbm_reuse_write_bytes_by_layer"] = copy_writes
         return result
 
 
@@ -588,31 +591,6 @@ def _combined_bounds(spec_window, group_window, ctx):
 def _is_sliding(spec_window, group_window):
     """True when either window's lower bound slides forward with context (negative offset)."""
     return any(w is not None and w[0] is not None and w[0] < 0 for w in (spec_window, group_window))
-
-
-def _union_interval_lengths(intervals):
-    """Total union length across a list of ``(lo, hi)`` int64 arrays (elementwise over requests)."""
-    np = __import__("numpy")
-    if not intervals:
-        return None
-    if len(intervals) == 1:
-        return intervals[0][1] - intervals[0][0]
-    n = len(intervals[0][0])
-    total = np.zeros(n, dtype=np.int64)
-    for idx in range(n):
-        spans = sorted((int(lo[idx]), int(hi[idx])) for lo, hi in intervals if hi[idx] > lo[idx])
-        if not spans:
-            continue
-        cur_lo, cur_hi = spans[0]
-        acc = 0
-        for lo, hi in spans[1:]:
-            if lo <= cur_hi:
-                cur_hi = max(cur_hi, hi)
-            else:
-                acc += cur_hi - cur_lo
-                cur_lo, cur_hi = lo, hi
-        total[idx] = acc + (cur_hi - cur_lo)
-    return total
 
 
 @dataclass(frozen=True)
@@ -918,10 +896,20 @@ class KVGeometry:
         for e in self._hbf_entries:
             if not e.sliding:
                 continue
-            lo0, _ = _combined_bounds(e.spec.window, e.group_window, c0)
-            lo1, _ = _combined_bounds(e.spec.window, e.group_window, c1)
-            died = np.where(c0 <= 0, 0, np.maximum(0, lo1 // e.tpp - lo0 // e.tpp))
+            lo0, hi0 = _combined_bounds(e.spec.window, e.group_window, c0)
+            lo1, hi1 = _combined_bounds(e.spec.window, e.group_window, c1)
+            expired = oldest_full_page(lo1, hi1, e.tpp) - oldest_full_page(lo0, hi0, e.tpp)
+            died = np.where(c0 <= 0, 0, np.maximum(0, expired))
             total += len(e.stored_layers) * e.heads * died
+        return total
+
+    def live_prefix_pages(self, ctx, first, end):
+        """Count physical prefix pages once per owner, independent of the number of consuming layers."""
+        total = 0
+        for e in self._hbf_entries:
+            bounds = partial(_combined_bounds, e.spec.window, e.group_window)
+            pages = live_shared_pages(ctx, first, end, bounds, e.tpp, e.sliding)
+            total = total + len(e.stored_layers) * e.heads * pages
         return total
 
     def per_request_layer_row_pages(self, ctx, role_share=None):
@@ -964,7 +952,12 @@ class KVGeometry:
         for entry in self._hbf_entries:
             lo, hi = _combined_bounds(entry.spec.window, entry.group_window, ctx)
             stored_lo, stored_hi = _combined_bounds(entry.spec.window, entry.group_window, end)
-            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, first, entry.tpp, entry.spec.token_bytes,
+            start = first
+            if entry.sliding:
+                bounds = partial(_combined_bounds, entry.spec.window, entry.group_window)
+                live = live_shared_pages(ctx, first, end, bounds, entry.tpp, True)
+                start = stored_hi - live * entry.tpp
+            sensed, wire = shared_read_load(lo, hi, stored_lo, stored_hi, start, entry.tpp, entry.spec.token_bytes,
                                             entry.spec.useful_token_bytes)
             for layer in entry.layers if entry.reuse == "hbf" else entry.stored_layers:
                 pages[layer] += entry.heads * sensed
@@ -980,21 +973,25 @@ class KVGeometry:
         return float(self.per_request_row_pages(ctx, role_share).sum())
 
     def hbm_bytes(self, ctx, *, hbm_tokens=None):
-        """HBM-tier KV bytes per request (permanent HBM tensors plus peak live ``reuse="hbm"`` copies)."""
+        """Resident HBM tensors, windowed decode tails and peak live HBF copies per request."""
         np = __import__("numpy")
         ctx = np.asarray(ctx, dtype=np.int64)
-        total = np.zeros_like(ctx)
+        current = ctx if hbm_tokens is None else ctx + np.asarray(hbm_tokens, dtype=np.int64)
+        total = np.zeros_like(current)
+        for e in self._hbm_entries:
+            lo, hi = _combined_bounds(e.spec.window, e.group_window, current)
+            total += len(e.stored_layers) * e.heads * (hi - lo) * e.spec.token_bytes
         copies = []
-        for e in self._entries:
-            if e.tier == "hbm":
-                lo, hi = _combined_bounds(e.spec.window, e.group_window, ctx)
-                total += len(e.stored_layers) * e.heads * (hi - lo) * e.spec.token_bytes
-            else:
-                if hbm_tokens is not None:
-                    total += len(e.stored_layers) * e.heads * np.asarray(hbm_tokens) * e.spec.token_bytes
-                if e.copy_spans:
-                    lo, hi = _combined_bounds(e.spec.window, e.group_window, ctx)
-                    copies.append((e.copy_spans, e.heads * (hi - lo) * e.spec.token_bytes))
+        for e in self._hbf_entries:
+            if hbm_tokens is None and not e.copy_spans:
+                continue
+            lo, hi = _combined_bounds(e.spec.window, e.group_window, ctx)
+            on_flash = hi - lo
+            if e.copy_spans:
+                copies.append((e.copy_spans, e.heads * on_flash * e.spec.token_bytes))
+            if hbm_tokens is not None:
+                lo, hi = _combined_bounds(e.spec.window, e.group_window, current)
+                total += len(e.stored_layers) * e.heads * (hi - lo - on_flash) * e.spec.token_bytes
         if copies:
             total += _peak_copy_bytes(copies, self.layers)
         return total
@@ -1022,7 +1019,7 @@ class KVGeometry:
             burst = hbm = elements = hbf_elements = dequant = copy_writes = 0.0
             by_heads = {}
             for e in self._layer_entries[l]:
-                lo, hi = bounds_of(e)
+                lo, hi = bounds_of(e, with_tail=extended is not None and e.tier == "hbm")
                 tokens = hi - lo
                 tok_sum = float(np.sum(tokens))
                 attention_lo, attention_hi = lo, hi
@@ -1049,7 +1046,7 @@ class KVGeometry:
                     by_heads.setdefault(e.head_range, []).append((attention_lo, attention_hi))
             attended = 0.0
             for (lo_h, hi_h), intervals in by_heads.items():
-                union = _union_interval_lengths(intervals)
+                union = union_interval_lengths(intervals)
                 if union is not None:
                     attended += (hi_h - lo_h) * float(np.sum(union))
             out.append({"burst_bytes": burst, "hbm_bytes": hbm, "attended_tokens": attended,

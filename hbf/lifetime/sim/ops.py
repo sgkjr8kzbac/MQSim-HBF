@@ -74,6 +74,10 @@ class _OpsMixin:
             hit_tokens = hit_n * self.opt.prefix_block_tokens
             chain_tokens = len(chain) * self.opt.prefix_block_tokens
             own = min(self._written(chain_tokens, start), self.pages(start)) if chain_tokens else self._written(0, start)
+            if self.sliding and chain:
+                boundaries = np.arange(0, chain_tokens + 1, self.opt.prefix_block_tokens)
+                shared = self.geo.live_prefix_pages(start, boundaries[:-1], boundaries[1:])
+                own = max(0, self.pages(start) - shared.sum())
             prefixes = [PrefillWrite(-1, self._written(lo, hi), lo, hi, k == 0 and hit_n == 0,
                                      True, pre_bucket, pre_epoch)
                         for k, (_, lo, hi) in enumerate(miss_chain)]
@@ -111,6 +115,14 @@ class _OpsMixin:
         # it is written with this call's prompt); an evicted history is recomputed and rewritten.
         have = int(self.e_stored[sess]) if sess >= 0 else pre_tokens
         own = min(self._written(have, start), self.pages(start)) if have > 0 else self._written(0, start)
+        retire = self._dead(have, start) if sess >= 0 and have > 0 else 0.0
+        if self.sliding and pre_tokens:
+            shared = self.geo.live_prefix_pages(start, 0, pre_tokens)
+            private_pages = max(0, self.pages(start) - shared)
+            own = min(own, private_pages) if sess >= 0 else private_pages
+            if sess >= 0:
+                expired = self.geo.live_prefix_pages(have, 0, pre_tokens) - shared
+                retire = max(0, retire - expired)
         prefixes = ([PrefillWrite(-1, self.pages(pre_tokens), 0, pre_tokens, True,
                                   True, pre_bucket, pre_epoch)] if new_prefix else [])
         private = PrefillWrite(sess, own, have, start, sess < 0, False,
@@ -141,7 +153,6 @@ class _OpsMixin:
         self.e_tokens[e], self.e_stored[e] = start - pre_tokens, start
         uncached = req.input + (pre_tokens if new_prefix else 0) + (req.history if sess < 0 else 0)
         writes = (*prefixes, replace(private, entry=e))
-        retire = self._dead(have, start) if sess >= 0 and have > 0 else 0.0
         return self._occupy_slot(req, e, pre, part, [], own, start, end, uncached, 2 * start - uncached,
                                  writes, cached, retire)
 

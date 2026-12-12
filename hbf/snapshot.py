@@ -143,24 +143,22 @@ def has_selection_realism(generation, mode):
                 or mode == "channel_select")
 
 
-def _layout_and_accesses(cfg, shape, layout_name, mode, generation, input_csv, tensors, requests, kv_spec,
-                         kvspec_hook):
-    """The run's KV layout and logical accesses: a placed batch (``BatchSpec``), layer and head groups
-    (``kv_spec``, hbf.ext.kv_terms), or a plain layout with generated or imported accesses."""
-    from .frontend.kv.placement import BatchSpec, PageTableLayout, generate_batch
-    grouped_keys = ("steps", "seed", "fraction", "count", "select_tokens")
+def build_layout(cfg, shape, layout_name, tensors, requests, kv_spec):
+    """Build the resident layout independently of the selected reads."""
+    from .frontend.kv.placement import BatchSpec, PageTableLayout
     if isinstance(requests, BatchSpec):
         per_request = Shape(shape.layers, shape.kv_heads // len(requests.requests), shape.head_dim, shape.context)
         batch_req = replace(requests, kv_spec=kv_spec) if kv_spec is not None and requests.kv_spec is None else requests
-        layout = PageTableLayout(cfg, per_request, batch_req, tensors=tensors)
-        return layout, list(generate_batch(cfg, layout, mode, **{key: generation[key] for key in grouped_keys}))
+        return PageTableLayout(cfg, per_request, batch_req, tensors=tensors)
     if kv_spec is not None:
-        layout = kvspec_hook.GroupedLayout(cfg, shape, kv_spec, tensors or default_tensors(shape),
-                                           requests=requests[0] if isinstance(requests, tuple) else 1,
-                                           intra="striped" if layout_name == "striped_contiguous" else "contiguous")
-        return layout, list(generate(cfg, layout, mode, **{key: generation[key] for key in grouped_keys}))
-    layout = LAYOUTS[layout_name](cfg, shape, tensors=tensors)
-    return layout, list(generate(cfg, layout, mode, **generation) if input_csv is None else read_access(input_csv))
+        from .registry import REGISTRY
+        kvspec_hook = REGISTRY.get_hook("kvspec", required=True)
+        return kvspec_hook.GroupedLayout(
+            cfg, shape, kv_spec, tensors or default_tensors(shape),
+            requests=requests[0] if isinstance(requests, tuple) else 1,
+            intra="striped" if layout_name == "striped_contiguous" else "contiguous",
+        )
+    return LAYOUTS[layout_name](cfg, shape, tensors=tensors)
 
 
 def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", generation=None,
@@ -224,12 +222,14 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
     if (kv_spec is not None or placed or check_writes) and has_density:
         raise ValueError("Tensor density < 1 is not yet supported with --kv-spec (or a hybrid/SSM model), "
                          "request placement or --check-writes")
-    kvspec_hook = None
-    if kv_spec is not None:
-        from .registry import REGISTRY
-        kvspec_hook = REGISTRY.get_hook("kvspec", required=True)
-    layout, accesses = _layout_and_accesses(cfg, shape, layout_name, mode, generation, input_csv, tensors,
-                                            requests, kv_spec, kvspec_hook)
+    layout = build_layout(cfg, shape, layout_name, tensors, requests, kv_spec)
+    if placed or kv_spec is not None:
+        from .frontend.kv.placement import generate_batch
+        keys = ("steps", "seed", "fraction", "count", "select_tokens")
+        generator = generate_batch if placed else generate
+        accesses = list(generator(cfg, layout, mode, **{key: generation[key] for key in keys}))
+    else:
+        accesses = list(generate(cfg, layout, mode, **generation) if input_csv is None else read_access(input_csv))
     if has_density and any(access.op == "W" for access in accesses):
         raise ValueError("Tensor density < 1 does not support write accesses")
     write_check = None
@@ -272,6 +272,7 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
             "model_spec": asdict(system["model"]), "gpu_spec": asdict(system["gpu"]),
             "batch": system["batch"],
             "stacks": system["stacks"], "analysis_batch": system["analysis_batch"], "selection": system["selection"],
+            "hbf_kv_resident_bytes": layout.pages * cfg.page_bytes,
             "attention_dense": bool(input_csv is None and mode == "dense" and not has_density and stock_windows),
             "kv_format": kv_format.name if kv_format else "tensors" if tensors else "bf16",
             "read_unit": read_unit, "hbf_read_ns": cfg.read_ns, "hbf_banks": cfg.units,
@@ -380,7 +381,8 @@ def pipeline(cfg, shape, layout_name, directory, binary, *, mode="dense", genera
         "argv": sys.argv,
     }
     if kv_spec is not None:
-        meta_doc["kv_spec"] = kvspec_hook.spec_meta(kv_spec)
+        from .registry import REGISTRY
+        meta_doc["kv_spec"] = REGISTRY.get_hook("kvspec", required=True).spec_meta(kv_spec)
     if weight_meta is not None:
         meta_doc["weights"] = weight_meta
     dump(directory / "meta.json", meta_doc)

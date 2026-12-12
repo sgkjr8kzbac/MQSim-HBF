@@ -1,5 +1,7 @@
 # 请求调度对比报告：简化调度器 vs ServeLoop（vLLM 0.26 FCFS，修订版）
 
+> 2026-12-12 更新。下文保留历史实验记录。当前 FIFO 预填充、首 token 和磨损计时请使用[重放结果及口径说明](../../evidence/replay-2026-12-12/README.md)。开启前缀时两端使用不同缓存粒度，差异中也包含共享策略的影响。
+
 > **目的**：在同一批真实 Mooncake 请求上，对比本仓库简化调度器（[`hbf/lifetime/sim/engine.py`](../../hbf/lifetime/sim/engine.py)、[`ops.py`](../../hbf/lifetime/sim/ops.py) 与 [`hbf/verify/timeline.py`](../../hbf/verify/timeline.py)）与 [ServeLoop](https://github.com/FlashLabAE/ServeLoop)（固定提交 `7d5d7a4`，MIT 许可）的调度与磨损差异，判断简化调度是否够用。
 > **版本与 R10 补注**：主表基线（27 行 [`evidence/sched-compare.csv`](../../evidence/sched-compare.csv)）采集于 R10.1 修改 `ops.py:73` 之前；R10.5 补充了**按时间加权的批大小分布**（[`scripts/sched_compare.py`](../../scripts/sched_compare.py) 同步输出 `batch_tw_*` 列），并明确标注了 `1.00×` 近饱和拐点的步长敏感性与 `120 GiB` 紧容量组驻留上限未对齐问题。R10.1 修复 `ops.py:73` 后我方有前缀组的变化已在正文中注明。  
 > **复现与产物**：请求转换器 [`scripts/mooncake_to_serveloop.py`](../../scripts/mooncake_to_serveloop.py)、对比与校准脚本 [`scripts/sched_compare.py`](../../scripts/sched_compare.py)、完整指标表 [`evidence/sched-compare.csv`](../../evidence/sched-compare.csv)（27 行）、ServeLoop 固定提交 [`hbf/serveloop.commit`](../../hbf/serveloop.commit) 与拉取脚本 [`scripts/serveloop_build.sh`](../../scripts/serveloop_build.sh)。

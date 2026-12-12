@@ -118,9 +118,14 @@ def test_summary_equals_run_csv_values(tmp_path):
         layers = read_csv(run / "analysis_layers.csv")
         assert row["bottleneck"] == Counter(layer["bottleneck"] for layer in layers).most_common(1)[0][0]
         system = read_csv(run / "system_steps.csv")
-        for key in ("tpot_hbf_est_ns", "tpot_hbf_bound_ns", "tpot_hbm_ns", "tokens_per_s_hbf", "tokens_per_s_hbm",
-                    "hbf_over_hbm", "hbf_wait_share"):
+        for key in ("tpot_hbf_est_ns", "tpot_hbf_bound_ns", "tpot_hbm_ns", "hbf_over_hbm", "hbf_wait_share"):
             assert number(row[key]) == pytest.approx(sum(float(step[key]) for step in system) / 2), key
+        for tier, duration in (("hbf", "tpot_hbf_est_ns"), ("hbm", "tpot_hbm_ns")):
+            rate = f"tokens_per_s_{tier}"
+            elapsed = sum(float(step[duration]) for step in system)
+            assert number(row[rate]) == pytest.approx(int(row["batch"]) * len(system) * 1e9 / elapsed)
+            assert number(row[f"mean_step_{rate}"]) == pytest.approx(
+                sum(float(step[rate]) for step in system) / len(system))
         for key in ("hbm_fits", "hbm_fits_hbf"):
             assert row[key] == str(all(step[key] == "True" for step in system))
         assert number(row["effective_gb_s"]) == pytest.approx(

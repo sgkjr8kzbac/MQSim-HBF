@@ -106,7 +106,7 @@ def build_timeline(cfg, geometry, workload, *, steps, step_s, policy="packed",
 
     ``geometry`` supplies ``layers`` and ``stored_pages(np.ndarray)`` (e.g.
     ``hbf.lifetime.geometry.Geometry``). A sliding HBF geometry also supplies ``written_pages``
-    and ``dead_pages``. ``step_s`` is the physical duration (seconds) of one
+    and ``dead_pages``, plus ``live_prefix_pages`` for shared prefixes. ``step_s`` is the physical duration (seconds) of one
     decode step used to advance request arrivals, session think times, and retention timers.
     ``duration_s`` includes the final step's completion events. A half-open simulator window
     comparing instant-prefill counts must end after that boundary and before the next step
@@ -617,6 +617,13 @@ class _Timeline:
         own = min(self._written_pages(have, start), stored_pages(start)) if have > 0 else stored_pages(start)
         pre_need = stored_pages(pre_tokens) if new_prefix else 0
         retire = min(self._dead_pages(have, start), sess.total_pages()) if sess is not None and self.sliding else 0
+        if self.sliding and pre_tokens:
+            shared = int(self.geometry.live_prefix_pages(start, 0, pre_tokens))
+            private_pages = max(0, stored_pages(start) - shared)
+            own = min(own, private_pages) if sess is not None else private_pages
+            if sess is not None:
+                expired = int(self.geometry.live_prefix_pages(have, 0, pre_tokens)) - shared
+                retire = min(max(0, self._dead_pages(have, start) - expired), sess.total_pages())
         keep = [e.eid for e in (sess, pre) if e is not None]
         self.protected.update(keep)
         try:
@@ -912,15 +919,32 @@ class _Timeline:
 
         # Collect active LPAs for this decode step, partitioned evenly across layers (idx % layers).
         per_layer_reads = [[] for _ in range(layers)]
-        seen_prefix = set()
+        seen_prefix = {}
+        shared_deaths = {}
         for sl in self.active_slots:
             for lpa in sl.entry.all_lpas():
                 per_layer_reads[lpa % layers].append(("R", "kv", lpa))
             if sl.prefix is not None:
-                if self.prefix_reads == "per_request" or sl.prefix.eid not in seen_prefix:
-                    seen_prefix.add(sl.prefix.eid)
-                    for lpa in sl.prefix.all_lpas():
-                        per_layer_reads[lpa % layers].append(("R", "kv", lpa))
+                pre = sl.prefix
+                if self.sliding:
+                    current, following = self.geometry.live_prefix_pages(
+                        np.array([sl.ctx, sl.ctx + 1]), 0, pre.stored_tokens)
+                    shared_deaths[sl.entry.eid] = int(current - following)
+                    # Readers share nested suffixes. Emit only pages missing from
+                    # previously processed readers, preserving segment insertion order.
+                    seen = seen_prefix.get(pre.eid, 0)
+                    if current <= seen:
+                        continue
+                    lpas = [lpa for segment in pre.seg_lpas.values() for lpa in segment]
+                    lpas = lpas[len(lpas) - int(current):len(lpas) - seen]
+                else:
+                    if pre.eid in seen_prefix:
+                        continue
+                    lpas = pre.all_lpas()
+                if self.prefix_reads != "per_request":
+                    seen_prefix[pre.eid] = seen_prefix.get(pre.eid, 0) + len(lpas)
+                for lpa in lpas:
+                    per_layer_reads[lpa % layers].append(("R", "kv", lpa))
 
         for lyr in range(layers):
             self._record_reads([lpa for _, _, lpa in per_layer_reads[lyr]])
@@ -932,7 +956,7 @@ class _Timeline:
         for sl in self.active_slots:
             new_ctx = sl.ctx + 1
             sl.staged += self._written_pages(sl.ctx, new_ctx)
-            dead = self._dead_pages(sl.ctx, new_ctx)
+            dead = self._dead_pages(sl.ctx, new_ctx) - shared_deaths.get(sl.entry.eid, 0)
             if dead:
                 deaths.append((sl, dead))
             sl.ctx = new_ctx

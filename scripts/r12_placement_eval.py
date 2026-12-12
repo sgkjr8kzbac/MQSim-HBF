@@ -42,7 +42,9 @@ def lifetime_row(item, case, geo, workload, clock, capacity_gib, hours, *, norma
     result = sim.result
     row = {
         "item": item, "case": case, "stacks": opts.stacks, "capacity_gib_per_stack": capacity_gib,
-        "horizon_s": hours * 3600.0, "final_resident_gib": float(sim.live.sum()) * device.page_bytes / GIB,
+        "horizon_s": hours * 3600.0, "warmup_s": opts.warmup_h * 3600,
+        "measured_s": result["measured_h"] * 3600,
+        "final_resident_gib": float(sim.live.sum()) * device.page_bytes / GIB,
     } | {key: result[key] for key in LIFETIME_METRICS}
     if normalize:
         row.update(output_tokens=round(result["tokens_per_s"] * result["measured_h"] * 3600),
@@ -148,6 +150,7 @@ def prefill_controls():
             "gaps", 100_000, 1_000_000, dies=1, banks_per_die=cfg.units, bg_programs_per_step=48,
         )
         yield {"item": "R12.5", "case": mode, "horizon_s": stats["duration_s"],
+               "warmup_s": 0, "measured_s": stats["duration_s"],
                "completed": stats["completed"], "trace_prefill_pages": stats["programs_by_cause"]["prefill"],
                "prefill_duration_ms": (stats["prefill_events"][0][1] - stats["prefill_events"][0][0]) * 1e3,
                "step_ms": step_s * 1e3} | m5

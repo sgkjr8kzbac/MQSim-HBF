@@ -43,6 +43,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.refresh = "relocate" if o.refresh == "auto" else o.refresh
         self.writes_decode = o.policy in ("packed", "dedicated", "vllm_pool")
         self.hbm_out = o.policy == "hbm_decode"
+        self.sliding = getattr(self.geo, "has_hbf_sliding_window", False)
         self.multi_stack = o.stack_policy is not None and o.stacks > 1
         self.n_stacks = o.stacks if o.stack_policy is not None else 1
         self.striped_stacks = self.multi_stack and o.stack_policy == "striped"
@@ -153,7 +154,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         self.stack_kv_programs = np.zeros(self.n_stacks)
         self.stack_completed = np.zeros(self.n_stacks)
         self.stack_erases = np.zeros(self.n_stacks, dtype=np.int64)
-        self.acc = dict.fromkeys(("steps", "tokens", "batch_s", "ctx_s", "decode_s", "tpot_s", "m5_s",
+        self.acc = dict.fromkeys(("steps", "tokens", "batch_s", "ctx_s", "prompt_s", "decode_s", "tpot_s", "m5_s",
                                   "m5_die_s", "m5_bank_s", "m5_affected_s", "m5_active_s",
                                   "stranded_s", "prefill_s", "prefill_busy_s"), 0.0)
         self.n = dict.fromkeys(("completed", "admitted", "refresh_rd", "refresh_ret", "compaction", "evicted_pages",
@@ -289,10 +290,9 @@ class Simulator(_StorageMixin, _OpsMixin):
     def _decode_slots(self):
         return np.flatnonzero(self.sl_on & self.sl_ready)
 
-    def _prefix_read_placement(self, on, ctx=None):
-        coalesced = self.opt.prefix_reads != "per_request"
-        cross_stack = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
-        if not (coalesced or cross_stack or self.intra_parts > 1):
+    def _prefix_extents(self, on):
+        """Reader index, shared entry and absolute token interval of each shared extent."""
+        if self.opt.prefix_mode != "block" and not (self.sl_prefix[on] >= 0).any():
             return None
         reads = []
         for reader, slot in enumerate(on):
@@ -304,7 +304,17 @@ class Simulator(_StorageMixin, _OpsMixin):
                 reads.append((reader, entry, end - self.opt.prefix_block_tokens, end))
         if not reads:
             return None
-        reader, entry, first, end = np.array(reads, dtype=np.int64).T
+        return np.array(reads, dtype=np.int64).T
+
+    def _prefix_read_placement(self, on, ctx=None):
+        coalesced = self.opt.prefix_reads != "per_request"
+        cross_stack = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
+        if not (coalesced or cross_stack or self.intra_parts > 1):
+            return None
+        extents = self._prefix_extents(on)
+        if extents is None:
+            return None
+        reader, entry, first, end = extents
         parts = self.sl_part[on]
         source = self.e_part[entry]
         if ctx is None:
@@ -417,7 +427,7 @@ class Simulator(_StorageMixin, _OpsMixin):
         """Find the first context that changes the HBF read rounds or link load."""
         if n <= 1:
             return n
-        if getattr(self.geo, "has_hbf_sliding_window", False):
+        if self.sliding:
             return 1
         if type(self.clock) is ConstantClock:
             return n
@@ -463,23 +473,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                 hi = mid
         return lo
 
-    def _advance(self, on, k, T, start):
-        ctx0 = self.sl_ctx[on]
-        ctx1 = ctx0 + k
-        if self.request_times is not None:
-            for slot in on[self.sl_gen[on] == 0].tolist():
-                self.request_times[self.sl_req[slot].id]["first_token_s"] = self.t if k == 1 else start + T
-        if self.writes_decode:
-            if hasattr(self.geo, "written_pages"):
-                self.sl_staged[on] += self.geo.written_pages(ctx0, ctx1)
-            else:
-                self.sl_staged[on] += self.geo.stored_pages(ctx1) - self.geo.stored_pages(ctx0)
-        if self.vllm is not None:
-            for idx, slot in enumerate(on.tolist()):
-                self._vllm_write(int(self.sl_entry[slot]), int(ctx0[idx]), int(ctx1[idx]))
-        np.add.at(self.e_steps, self.sl_entry[on], k)
-        if self.weight_entries:
-            self.e_steps[self.weight_entry_idx] += k
+    def _add_prefix_steps(self, on, k):
         cross_global = self.multi_stack and not self.striped_stacks and self.opt.prefix_scope == "global"
         pre = self.sl_prefix[on]
         pre_mask = pre >= 0
@@ -516,13 +510,35 @@ class Simulator(_StorageMixin, _OpsMixin):
                         if req_st != pre_st and (self.opt.prefix_reads == "per_request" or (be, req_st) not in seen_cs):
                             seen_cs.add((be, req_st))
                             self.n["cross_stack_read_pages"] += k * float(self.e_pages[be])
+
+    def _advance(self, on, k, T, start):
+        ctx0 = self.sl_ctx[on]
+        ctx1 = ctx0 + k
+        if self.request_times is not None:
+            for slot in on[self.sl_gen[on] == 0].tolist():
+                self.request_times[self.sl_req[slot].id]["first_token_s"] = self.t if k == 1 else start + T
+        if self.writes_decode:
+            if hasattr(self.geo, "written_pages"):
+                self.sl_staged[on] += self.geo.written_pages(ctx0, ctx1)
+            else:
+                self.sl_staged[on] += self.geo.stored_pages(ctx1) - self.geo.stored_pages(ctx0)
+        if self.vllm is not None:
+            for idx, slot in enumerate(on.tolist()):
+                self._vllm_write(int(self.sl_entry[slot]), int(ctx0[idx]), int(ctx1[idx]))
+        np.add.at(self.e_steps, self.sl_entry[on], k)
+        if self.weight_entries:
+            self.e_steps[self.weight_entry_idx] += k
+        dead = self.geo.dead_pages(ctx0, ctx1) if self.sliding else None
+        if self.sliding:
+            self._add_window_reads(on, self.read_base, self.read_edges, dead)
+        else:
+            self._add_prefix_steps(on, k)
         self.pending_reads = True
         max_scale = max(self.read_scale, self.weight_read_scale if self.weight_entries else 0.0)
         mult = 2 if self.opt.prefix_mode != "none" else 1
         self.pending_read_upper += k * (len(on) * mult + len(self.weight_entries)) * max_scale * self.dev.pages_per_block
-        if hasattr(self.geo, "dead_pages"):
+        if dead is not None:
             # Retiring rows flushes the reads of the step that used them.
-            dead = self.geo.dead_pages(ctx0, ctx1)
             for idx in np.flatnonzero(dead).tolist():
                 slot = int(on[idx])
                 rem = self._retire_dead(int(self.sl_entry[slot]), float(dead[idx]))
@@ -533,6 +549,8 @@ class Simulator(_StorageMixin, _OpsMixin):
         observed = max(0.0, self.t - max(self.warmup, start))
         self.acc["batch_s"] += len(on) * observed
         self.acc["ctx_s"] += (float(ctx1.sum()) - len(on) * observed / (2 * T)) * observed
+        if self.hbm_out:
+            self.acc["prompt_s"] += float((ctx1 - self.sl_gen[on]).sum()) * observed
         self.acc["tokens"] += len(on) * k
 
     def _flush_decode(self, *, partial=False):
@@ -761,6 +779,8 @@ class Simulator(_StorageMixin, _OpsMixin):
             observed = max(0.0, wall_end - max(self.warmup, start))
             self.acc["batch_s"] += len(on) * observed
             self.acc["ctx_s"] += float(self.sl_ctx[on].sum()) * observed
+            if self.hbm_out:
+                self.acc["prompt_s"] += float((self.sl_ctx[on] - self.sl_gen[on]).sum()) * observed
             return None
         self._advance(on, n, scheduled, start)
         self._staging()
@@ -873,6 +893,11 @@ class Simulator(_StorageMixin, _OpsMixin):
         n = {key: self.n[key] - w0["n"][key] for key in self.n}
         steps, tokens = acc["steps"], acc["tokens"]
         mean_ctx = acc["ctx_s"] / acc["batch_s"] if acc["batch_s"] else 0.0
+        if self.hbm_out and acc["batch_s"]:
+            prompt = round(acc["prompt_s"] / acc["batch_s"])
+            hbm_bytes = self.geo.hbm_bytes(prompt, hbm_tokens=round(mean_ctx) - prompt)
+        else:
+            hbm_bytes = self.geo.hbm_bytes(round(mean_ctx))
         tpot = acc["tpot_s"] / steps if steps else None
         refresh = prog[CAUSE["refresh_rd"]] + prog[CAUSE["refresh_ret"]] + prog[CAUSE["replay"]]
         vllm = ({key: self.vllm.counts[key] - w0["vllm"].get(key, 0) for key in self.vllm.counts}
@@ -891,7 +916,7 @@ class Simulator(_StorageMixin, _OpsMixin):
                "tokens_per_s": tokens / span, "pages_per_request": host / n["completed"] if n["completed"] else None,
                "dead_pages_per_request": n["dead_pages"] / n["completed"] if n["completed"] else None,
                "kv_bytes_per_token": self.geo.hbf_token_bytes,
-               "hbm_bytes_per_request": float(self.geo.hbm_bytes(np.array([int(round(mean_ctx))]))[0]),
+               "hbm_bytes_per_request": float(hbm_bytes),
                "threshold_steps": threshold_steps(o.x, ppb, o.share, o.hot * self.read_mult),
                "refreshes_per_request": (prog[CAUSE["refresh_rd"]] + prog[CAUSE["replay"]]) / host if host else None,
                "kv_write_gb_s": host * page / span / 1e9}

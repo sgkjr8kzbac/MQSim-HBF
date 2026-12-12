@@ -1,6 +1,8 @@
 """R7 end-to-end Mooncake evaluation: trace stats, small-topology MQSim + rounds check,
 and full-scale 24h lifetime extrapolation vs synthetic presets and sparse token selection."""
+import argparse
 import csv
+from dataclasses import replace
 import json
 import sys
 import tempfile
@@ -154,7 +156,20 @@ def run_scaled_window_verification(binary, records):
     return summary
 
 
-def run_full_scale_eval(recs_conv, recs_none):
+def without_prefix(shard):
+    """Disable sharing only after routing, retaining the exact request order and cycle."""
+    script = []
+    for request in shard.script:
+        item = dict(request)
+        item["input"] += item.pop("prefix_tokens", 0)
+        for key in ("prefix", "prefix_hashes", "prefix_hash_block_tokens"):
+            item.pop(key, None)
+        script.append(item)
+    return replace(shard, script=tuple(script), name="mooncake_no_prefix", retain_s=0.0,
+                   prefix_tokens=0, prefix_groups=0, prefix_share=0.0)
+
+
+def run_full_scale_eval(recs_conv, *, scenario=None, horizon_s=None, warmup_s=None, thresholds=(1e5, 1e6)):
     """Full-scale 24h lifetime extrapolation on 512 GiB OCP stack, Llama-3.1-8B BF16, packed,
     comparing Mooncake (with/without prefix sharing + sparse token selection) vs synthetic presets."""
     ensure_loaded()
@@ -185,17 +200,18 @@ def run_full_scale_eval(recs_conv, recs_none):
             context=16384, device=[], policy="packed", partition="none",
         )
 
-    def make_clk(calib, selection="static"):
+    def make_clk(calib, stacks, selection="static"):
         return tpot_factory(
             model, b200, geo,
             layer_ns=calib["layer_ns"], round_ns=calib["round_ns"],
             balance=calib["balance"], ratios=calib["ratios"],
-            selection=selection, kv_format="bf16", options=sys_opts,
+            selection=selection, kv_format="bf16", options=sys_opts, stacks=stacks,
         )
 
     mc_conv_full = workload_from_requests(recs_conv, name="mooncake_prefix_300s", retain_s=300.0, loop=True)
-    mc_conv_60 = workload_from_requests(recs_conv, name="mooncake_prefix_60s", retain_s=60.0, loop=True)
-    mc_none_full = workload_from_requests(recs_none, name="mooncake_no_prefix", retain_s=0.0, loop=True)
+    shard = per_stack(mc_conv_full, 4)
+    mc_conv_60 = replace(shard, name="mooncake_prefix_60s", retain_s=60.0)
+    mc_none = without_prefix(shard)
 
     # Note: Mooncake conversation_trace.jsonl arrives at 3.401 req/s (cluster-level trace, 12K mean prompt).
     # A single dense BF16 HBF stack (1,024 banks, B200) saturates around ~1.47 req/s; sharding across
@@ -206,23 +222,23 @@ def run_full_scale_eval(recs_conv, recs_none):
         # (label, source, stacks, prefix_mode, retain_s, token_mode, calib, selection, wl, hours, warmup_h)
         (
             "mooncake_4stack_prefix_300s", "mooncake", 4, "conversation", 300.0, "dense",
-            calib_dense, "static", per_stack(mc_conv_full, 4), 24.0, 1.0,
+            calib_dense, "static", shard, 24.0, 1.0,
         ),
         (
             "mooncake_4stack_prefix_60s", "mooncake", 4, "conversation", 60.0, "dense",
-            calib_dense, "static", per_stack(mc_conv_60, 4), 24.0, 1.0,
+            calib_dense, "static", mc_conv_60, 24.0, 1.0,
         ),
         (
             "mooncake_4stack_no_prefix", "mooncake", 4, "none", 0.0, "dense",
-            calib_dense, "static", per_stack(mc_none_full, 4), 24.0, 1.0,
+            calib_dense, "static", mc_none, 24.0, 1.0,
         ),
         (
             "mooncake_4stack_prefix_300s_uniform10", "mooncake", 4, "conversation", 300.0, "uniform_tokens:0.1",
-            calib_unif, "dynamic", per_stack(mc_conv_full, 4), 24.0, 1.0,
+            calib_unif, "dynamic", shard, 24.0, 1.0,
         ),
         (
             "mooncake_4stack_prefix_300s_sink10", "mooncake", 4, "conversation", 300.0, "sink_recent:0.1",
-            calib_sink, "static", per_stack(mc_conv_full, 4), 24.0, 1.0,
+            calib_sink, "static", shard, 24.0, 1.0,
         ),
         (
             "mooncake_1stack_prefix_300s_uniform10", "mooncake", 1, "conversation", 300.0, "uniform_tokens:0.1",
@@ -253,9 +269,15 @@ def run_full_scale_eval(recs_conv, recs_none):
     rows = []
     for (label, source_kind, stacks, prefix_mode, retain_s, token_mode,
          calib, selection, wl, hours, warmup_h) in scenarios:
-        clk = make_clk(calib, selection=selection)
+        if scenario is not None and scenario != label:
+            continue
+        if horizon_s is not None:
+            hours = horizon_s / 3600
+        if warmup_s is not None:
+            warmup_h = warmup_s / 3600
+        clk = make_clk(calib, stacks, selection=selection)
         share = float(calib["read_share"])
-        for x_val in (1e5, 1e6):
+        for x_val in thresholds:
             opts = SimOptions(
                 policy="packed", x=x_val, share=share, hours=hours, warmup_h=warmup_h,
                 stacks=stacks, m5="gaps",
@@ -272,6 +294,14 @@ def run_full_scale_eval(recs_conv, recs_none):
                 "read_share": round(share, 4),
                 "x": f"{x_val:.0e}",
                 "hours": hours,
+                "warmup_s": warmup_h * 3600,
+                "measured_s": sr["measured_h"] * 3600,
+                "scope": "stack_0" if stacks > 1 else "single_stack",
+                "cycle_requests": len(wl.script) if wl.script else None,
+                "cycle_prompt_tokens": sum(q["input"] + q.get("prefix_tokens", 0) for q in wl.script) if wl.script else None,
+                "cycle_output_tokens": sum(q["output"] for q in wl.script) if wl.script else None,
+                "output_tokens": round(sr["tokens_per_s"] * sr["measured_h"] * 3600),
+                "kv_gb_per_mtok": sr["kv_write_gb_s"] * 1e6 / sr["tokens_per_s"] if sr["tokens_per_s"] else None,
                 "mean_batch": round(sr["mean_batch"], 2),
                 "mean_context": round(sr["mean_context"], 1),
                 "req_per_s": round(sr["req_per_s"], 3),
@@ -300,35 +330,45 @@ def run_full_scale_eval(recs_conv, recs_none):
                 f"PEC/d={row['avg_pec_per_day']:6.1f} d@1e5={row['days_to_1e5']:7.1f} st={row['stalls']}",
                 flush=True,
             )
+    if not rows:
+        raise ValueError(f"Unknown scenario: {scenario}")
     return rows
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--scenario", help="run only the named scenario")
+    parser.add_argument("--horizon-s", type=float)
+    parser.add_argument("--warmup-s", type=float)
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    if not args.out and any(x is not None for x in (args.scenario, args.horizon_s, args.warmup_s)):
+        parser.error("use --out to keep partial results separate from the reference sweep")
+    output = args.out or EVAL_CSV
     if not MOONCAKE_JSONL.is_file():
         raise SystemExit(
             f"Missing {MOONCAKE_JSONL}; run scripts/download_mooncake.sh first"
         )
     recs_conv = import_mooncake_jsonl(MOONCAKE_JSONL, prefix_mode="conversation")
-    recs_none = import_mooncake_jsonl(MOONCAKE_JSONL, prefix_mode="none")
     stats_conv = summarize_requests(recs_conv)
     print("[R7 Mooncake stats]", json.dumps(stats_conv, indent=2))
 
     # Verify full 12,031-row unified CSV round-trip
     write_requests_csv(CSV_EXPORT, recs_conv)
     rt = read_requests_csv(CSV_EXPORT)
-    assert len(rt) == len(recs_conv) and rt[0] == recs_conv[0] and rt[-1] == recs_conv[-1]
+    assert len(rt) == len(recs_conv) and rt == recs_conv
     print(f"[R7 CSV round-trip ok] {len(rt)} rows -> {CSV_EXPORT.relative_to(ROOT)}")
 
     binary = build()
     run_scaled_window_verification(binary, recs_conv)
 
-    rows = run_full_scale_eval(recs_conv, recs_none)
-    EVAL_CSV.parent.mkdir(parents=True, exist_ok=True)
-    with EVAL_CSV.open("w", newline="", encoding="utf-8") as stream:
+    rows = run_full_scale_eval(recs_conv, scenario=args.scenario, horizon_s=args.horizon_s, warmup_s=args.warmup_s)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    print(f"Wrote {EVAL_CSV} ({len(rows)} rows)")
+    print(f"Wrote {output} ({len(rows)} rows)")
 
 
 if __name__ == "__main__":
