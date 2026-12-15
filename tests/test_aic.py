@@ -25,9 +25,8 @@ from hbf.lifetime.geometry import geometry_for
 from hbf.models import load_model
 from hbf.registry import REGISTRY
 
-ROOT = Path(__file__).resolve().parent.parent
 REAL_TABLES = default_tables_dir()
-VALIDATION_CSV = ROOT / "evidence" / "r13-aic-validation.csv"
+VALIDATION_CSV = Path(__file__).parent / "fixtures" / "r13-aic-validation.csv"
 
 LLAMA8 = load_model("llama-3.1-8b")
 LLAMA70 = load_model("llama-3.1-70b")
@@ -222,6 +221,16 @@ def test_dense_aic_comparison_uses_attention_tables_when_supported(tmp_path, mon
     assert bf16["read_unit"] == kivi["read_unit"] == "page"
     assert "generation_attention" not in bf16["aic_fallbacks"]
     assert "kv_format='kivi2' unsupported" in kivi["aic_fallbacks"]
+
+
+def test_dense_attention_table_selection_for_page_reads(tmp_path):
+    opts = SystemOptions(timing="aic", aic_tables_dir=_build_synthetic_tables(tmp_path))
+    meta = META | {"read_unit": "page"}
+    bf16 = evaluate(_make_rows(), LLAMA8, B200, opts, meta).context
+    kivi = evaluate(_make_rows(), LLAMA8, B200, opts, meta | {"kv_format": "kivi2"}).context
+    assert bf16["read_unit"] == kivi["read_unit"] == "page"
+    assert not any("generation_attention" in reason for reason in bf16["aic_fallbacks"])
+    assert any("kv_format='kivi2' unsupported" in reason for reason in kivi["aic_fallbacks"])
 
 
 def test_synthetic_table_loading_and_interpolation_accuracy(tmp_path):
@@ -551,9 +560,8 @@ def test_real_extracted_tables_integration():
         assert aic_prefill_tok_s(model, B200, 4096) > 0
 
 
-@pytest.mark.skipif(not VALIDATION_CSV.is_file(), reason="Validation CSV not present")
 def test_validation_csv_meets_5pct_threshold():
-    """Every point in evidence/r13-aic-validation.csv must match aiconfigurator-core==0.12.0 within <= 5%."""
+    """Every point in tests/fixtures/r13-aic-validation.csv must match aiconfigurator-core==0.12.0 within <= 5%."""
     with VALIDATION_CSV.open(newline="") as fh:
         rows = list(csv.DictReader(fh))
     assert len(rows) >= 100

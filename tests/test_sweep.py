@@ -249,17 +249,17 @@ def test_workload_length_validation_and_describe():
     assert "初始历史 fixed:512" in with_hist.describe()
 
 
-def test_config_key_grids_and_evidence_grids(tmp_path):
-    """R3.6: sweep accepts dotted config keys and all evidence/grids/*.json load and expand cleanly."""
+def test_config_key_grids_and_fixture_grids(tmp_path):
+    """R3.6: sweep accepts dotted config keys and all tests/fixtures/grids/*.json load and expand cleanly."""
     from pathlib import Path
-    grids_dir = Path(__file__).resolve().parent.parent / "evidence" / "grids"
+    grids_dir = Path(__file__).resolve().parent / "fixtures" / "grids"
     grid_files = sorted(grids_dir.glob("*.json"))
     assert len(grid_files) >= 5
     for path in grid_files:
         loaded = load_grid(str(path))
         runs = expand(loaded)
         assert runs, f"{path.name} expanded to zero runs"
-        # Every base/vary/zip key in evidence/grids should be a dotted config key.
+        # Every base/vary/zip key in tests/fixtures/grids should be a dotted config key.
         all_keys = set(loaded["base"]) | set(loaded["vary"]) | {k for e in loaded["zip"] for k in e}
         assert all("." in k for k in all_keys), f"non-dotted key in {path.name}: {all_keys}"
 

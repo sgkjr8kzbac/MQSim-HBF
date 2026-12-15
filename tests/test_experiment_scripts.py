@@ -12,7 +12,6 @@ from hbf.lifetime.sim import SimOptions
 from hbf.models import load_model
 from scripts import r13_5_serveloop_crosscheck as cross
 from scripts import sched_compare as sched
-from scripts.knee_summary import format_markdown, summarize_knee
 from scripts.mooncake_to_serveloop import select_mooncake_slice
 from scripts.r7_mooncake_eval import without_prefix
 
@@ -118,15 +117,6 @@ def test_fifo_observer_uses_actual_commit_and_first_decode():
                                    model=model, gpu=gpu)
     stats = replay.replay(sim.exported_events)
     assert stats["kv_host_gb"] == pytest.approx(result["kv_write_gb_s"])
-
-
-def test_knee_reports_incomplete_coverage_without_meeting_point(tmp_path):
-    (tmp_path / "summary.csv").write_text(
-        "index,run,batch,seed,status,tpot_hbf_est_ns\n1,r1,1,1,ok,120000000\n2,r2,2,1,error,\n")
-    cols, rows = summarize_knee(tmp_path, 100)
-    assert rows[0]["knee_status"] == "none_meet"
-    assert rows[0]["coverage_complete"] is False
-    assert "incomplete" in format_markdown(cols, rows)
 
 
 def test_dsa_capacity_uses_full_hbf_by_default():

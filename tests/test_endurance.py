@@ -673,7 +673,7 @@ def test_simulation_refresh_with_decode_writes_is_below_analytic():
     analytic() gives floor(2,048 x 256 / 1e5) = 5 refreshes of every page, counting generated pages as if
     present from the first step. The simulation writes them as they are produced and refreshes relocated
     data when its (partly filled) destination segment reaches X, so it lands between 4 and 5 (4.49 measured
-    over 2.5 h, see docs/design/phase2b-sim-plan.md)."""
+    over 2.5 h)."""
     geometry, _ = geometry_for(LLAMA8, "bf16")
     w = Workload(input="fixed:32768", output="fixed:2048", concurrency=8)
     clock = ConstantClock(40e6)

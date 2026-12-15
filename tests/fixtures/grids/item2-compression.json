@@ -1,0 +1,21 @@
+{
+  "base": {
+    "device.topology": "ocp",
+    "kv.model": "llama-3.1-8b",
+    "ext.system.gpu": "b200"
+  },
+  "vary": {
+    "kv.context": [32768, 131072],
+    "placement.batch": [1, 8],
+    "kv.layout": ["striped_contiguous", "layer_contiguous"],
+    "kv.format": ["bf16", "fp8", "int4", "kivi4", "kivi2", "think", "kivi2:think=0.5", "quest"]
+  },
+  "zip": [
+    {"trace.mode": "dense"},
+    {"trace.mode": "sink_recent", "trace.fraction": 0.05, "trace.count": 4},
+    {"trace.mode": "uniform_tokens", "trace.fraction": 0.01, "trace.select_tokens": 16},
+    {"trace.mode": "uniform_tokens", "trace.fraction": 0.05, "trace.select_tokens": 16},
+    {"trace.mode": "uniform_tokens", "trace.fraction": 0.05, "trace.select_tokens": 128}
+  ],
+  "seeds": [11, 12, 13]
+}

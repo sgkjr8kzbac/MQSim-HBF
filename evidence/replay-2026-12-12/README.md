@@ -4,20 +4,20 @@
 
 ## 结果目录
 
-本次提交包含 12 张已完成的结果表。标有“待汇总”的实验仍在运行。
+本目录包含 15 张结果表。调度对照的参数和汇总指标见 [sched-compare.json](sched-compare.json)。
 
 | 文件 | 使用范围 |
 |---|---|
-| [r6-mqsim-verify.csv](r6-mqsim-verify.csv) | 三个缩尺例的 MQSim 逐块验证。12 组长期外推单列在 `r6-extrapolation.csv`（待汇总） |
+| [r6-mqsim-verify.csv](r6-mqsim-verify.csv) | 三个缩尺例的 MQSim 逐块验证。12 组长期外推单列在 [r6-extrapolation.csv](r6-extrapolation.csv) |
 | [r7-4stack-24h.csv](r7-4stack-24h.csv) | 四栈分片下第 0 栈的五种配置、两档阈值。24 小时含 1 小时预热。共享关闭时沿用原始请求分片。单栈与合成负载另见 [r7-single-stack.csv](r7-single-stack.csv) |
 | [r9-phase2a-3way.csv](r9-phase2a-3way.csv) 和 [r9-write-interference-3way.csv](r9-write-interference-3way.csv) | 15 组读取和 10 组写干扰。速度等级由当前主机通道数推导，384 和 3,072 GB/s 两点均使用 Grade 2 |
 | [r11-multistack-eval.csv](r11-multistack-eval.csv) | 多栈调度 25 组。每组 1,800 s，预热 360 s |
 | [r12-placement-eval.csv](r12-placement-eval.csv) | 放置和回收 22 组。累计写入、跨栈读取和完成量应按 measured_s 折算 |
 | [r13-5-serveloop-crosscheck.csv](r13-5-serveloop-crosscheck.csv) | 14 组匹配封装。全 HBM 对照的栈数与计时、利用率分母一致 |
 | [r14-weights-crosscheck.csv](r14-weights-crosscheck.csv) 和 [r14-flint-sanity.csv](r14-flint-sanity.csv) | 权重时延与刷新校验。FLINT 使用固定节拍，B=16 的实际平均批量为 16 |
-| `sched-compare.csv`（待汇总） | 1,200 条请求的调度对照。两端输入长度和时间对齐。开启前缀时内部使用整组缓存，ServeLoop 使用块缓存 |
+| [sched-compare.csv](sched-compare.csv) | 1,200 条请求的调度对照。两端输入长度和时间对齐。开启前缀时内部使用整组缓存，ServeLoop 使用块缓存 |
 | [405b-boundaries.csv](405b-boundaries.csv) | 405B TP8，128K，BF16，8+4 独立链路。用 layers_sampled 区分 4 层抽样和 126 层重放。另附 1K、4+4 权重溢出测试和 512 GB/s 带宽测试 |
-| `endurance.csv`（待汇总） | 405B TP8，4+4，36 层权重放 HBF，每栈可用 476 GiB。固定 100 ms 步长。原速采用 1、4 和 24 轮请求，2 倍和 4 倍到达率各跑 1 轮，末尾排空 240 s。INT2 采用 group=128、fused=1，作为候选配置 |
+| [endurance.csv](endurance.csv) | 405B TP8，4+4，36 层权重放 HBF，每栈可用 476 GiB。固定 100 ms 步长。原速采用 1、4 和 24 轮请求，2 倍和 4 倍到达率各跑 1 轮，末尾排空 240 s。INT2 采用 group=128、fused=1，作为候选配置 |
 | [dsa-capacity.csv](dsa-capacity.csv) | V3 配置外挂 DSA，EP16 只分片路由专家，其余 BF16 权重复制。全局 top-2048 在 128K 中均匀无放回选取。仅读量期望值与每卡容量，未计额外索引器权重、跨卡通信和时延 |
 
 **容量与写入量口径。** HBF 的 2,048 GiB 为四栈标称容量，本次历史重放预留 7%，可寻址 1,904.64 GiB。驻留地址跨度还含页间对齐。寿命脚本的 host_tb 是本轮宿主 KV 写入。host_tb_per_day 用含排空的观察时长折算，host_tb_per_arrival_day 仅用请求到达时长。nand_tb 包括介质刷新等额外写入。短窗口最热段 P/E 对单次擦除敏感，不能直接推断真实服役年数。

@@ -14,7 +14,7 @@ from hbf.cli import main
 from hbf.device.config import load
 
 HBF_COMMANDS = {"read_plane_ns": 0, "coalesce_ns": 1, "cache_read": True}
-EVIDENCE = Path(__file__).parents[1] / "evidence" / "time-calibration.csv"
+EVIDENCE = Path(__file__).parent / "fixtures" / "time-calibration.csv"
 
 
 def rows(cfg, shape, mode="dense", groups=(1,), protocol=None, layout="layer_contiguous", **generation):

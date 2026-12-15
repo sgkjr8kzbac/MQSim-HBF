@@ -1,6 +1,6 @@
 """Address trace: the sole interface between the Python frontend and all backends (MQSim and rounds).
 
-An address trace has three parts (docs/design/restructure.md section 3.1):
+An address trace has three parts (docs/architecture.md):
 - ``addr.npz``: per-page records (step, layer, subbatch, request, op, lpa, useful_bytes,
   burst_bytes, burst_runs, cls). No arrival timestamps (backends assign arrival times in
   (step, layer, subbatch) order). Within the same (step, layer), writes precede reads.

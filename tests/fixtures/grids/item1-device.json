@@ -1,0 +1,19 @@
+{
+  "base": {
+    "device.topology": "ocp",
+    "kv.layout": "striped_contiguous",
+    "trace.mode": "dense",
+    "ext.system.gpu": "b200"
+  },
+  "vary": {
+    "kv.model": ["llama-3.1-8b", "llama-3.1-70b"],
+    "kv.context": [8192, 32768, 131072],
+    "placement.batch": [1, 4, 16, 32]
+  },
+  "zip": [
+    {"device.read_ns": 8192, "device.aggregate_gb_s": 1024},
+    {"device.read_ns": 4096, "device.aggregate_gb_s": 1024},
+    {"device.read_ns": 4096, "device.aggregate_gb_s": 3072},
+    {"device.read_ns": 2048, "device.aggregate_gb_s": 3072}
+  ]
+}
