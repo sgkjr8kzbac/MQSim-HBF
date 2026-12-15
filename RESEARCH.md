@@ -174,7 +174,8 @@ LPA（主机地址）
 **三者差异**：OCP HBF v0.7.0 规定主机到 base die 为全双工 UCIe 总线（§4、§4.3），而 base die 到 core die 只说明经 TSV 由 base die 控制器调度（§4.3–§4.4），未规定半双工还是全双工。MQSim（ONFI 半双工）偏保守，HBFSim（命令与数据独立流水）偏乐观，rounds 在两者之间（例如稠密 128K：MQSim 1.32 ms、rounds 1.26 ms、HBFSim 1.20 ms）；实验报告把三者的差距作为误差带给出。
 
 **选择后端与编译 HBFSim**：
-- `hbf run` 和 `hbf check` 用 `--backend {rounds,mqsim,hbfsim}` 选择后端（配置键 `[backend] name`）；`--analysis-only` 保留为 `--backend rounds` 的别名；省略 `--backend` 时默认保持 MQSim。
+- `hbf run` 可用 `--backend rounds`、`mqsim` 或 `hbfsim` 指定后端。`--analysis-only` 是 `--backend rounds` 的别名。
+- `hbf check` 始终计算 `rounds` 估值，用 `--backend mqsim` 或 `--backend hbfsim` 选择对照后端。两条命令在配置文件和参数均未指定后端时默认使用 MQSim。
 - HBFSim 需先编译一次：`bash scripts/hbfsim_build.sh`（拉取锁定提交 `hbf/hbfsim.commit`、打入 `hbf/patches/hbfsim/` 补丁并编译到 `.build/hbfsim/`，约 30 s）。只对 MQSim 有意义的选项（如 `--cache-read`、`--read-plane-ns`、`--coalesce-ns`、`--plane-rule`、`--hbf-write`、ONFI 覆盖）在 `--backend hbfsim` 下会显式报错拒绝。
 
 ```bash
@@ -201,7 +202,7 @@ python3 -m hbf run --backend hbfsim --hbfsim-event-timing --hbfsim-speed-grade 2
 | 后端与机制 | 做法 | 来源 |
 |---|---|---|
 | **rounds** | 同一个 plane 上的读要排队，按需要几轮才读完来估算时间；包含主机协议约束（MOCS、64 B 读突发、UCIe 档位、发射顺序） | 【本项目】方法；协议约束来自【规范】§5.1.2.1 等 |
-| **HBFSim** | 外部 C++ 事件模拟器，`raw-physical` 按列转换，默认按完成补发（可选逐子批整批等待）；原生建模 base die TSV/SRAM、ECC、64 B 突发与多 stack；导出 `block_counts.csv`；含 `0001-die-blocking`（默认开）与 `0002-relax-geometry-limits` 两个补丁及主机侧 `read_first` | 【借鉴】FlashLabAE/HBFSim（MIT） |
+| **HBFSim** | 外部 C++ 事件模拟器，`raw-physical` 按列转换，默认按完成补发（可选逐子批整批等待）；原生建模 base die TSV/SRAM、ECC、64 B 突发与多 stack；导出 `block_counts.csv`；支持主机侧 `read_first`，设备侧修改见 [HBFSim 补丁清单](hbf/patches/hbfsim/series) | 【借鉴】FlashLabAE/HBFSim（MIT） |
 | **MQSim-HBF** | CMU SAFARI 的 SSD 模拟器，ONFI 半双工逐命令事件模拟；共 14 个补丁，见 `hbf/patches/series` | 【借鉴】MQSim（FAST 2018） |
 | `T-PLANE` | 扩展到每 die 64 个 plane；Python 侧的多 plane 读规则为 `independent`（任意块和页）；写和擦除始终要求同块号、同页号 | 写和擦除的同页约束来自【规范】§11.2.2；历史对照的 `lockstep` 仍保留在 C++ 补丁中 |
 | `T-CMD` | 多 plane 读命令的开销为单 plane 命令加 (n−1)·δ，而不是按 ONFI 逐页累加；同一时间窗内到达的读合并成一条命令 | 【本项目】；δ 没有公开数据，是【假设】，按敏感性参数扫描 |
@@ -329,7 +330,7 @@ python3 -m pytest -q -m 'not scale'
 python3 -m pytest -q
 ```
 
-前者是快速回归，约 2 分钟；后者含规模测试和 MQSim，约 8–10 分钟。
+常规回归会使用 MQSim 和 HBFSim，首次构建需准备编译工具和网络。第二条命令还包含规模测试。
 
 > **内存提示**：1,024 plane（每 plane 512 块）的 MQSim 进程峰值内存约 4.2 GB，同一时间只运行一个。rounds 和 HBFSim（约 0.4 GB）可以并行。
 
@@ -346,6 +347,7 @@ pages_per_block = 256         # 假设值，见 hbf/configs/parameters.json
 
 [trace]
 mode = "uniform_tokens"
+select_tokens = 16
 fraction = 0.05
 seed = 1
 
@@ -364,16 +366,20 @@ name = "rounds"               # "rounds"、"mqsim" 或 "hbfsim"
 
 [ext.system]
 gpu = "b200"
+attach = "cascade"
+kv_consume = "staged"
 overlap = "serial"
 ```
 
+下表中的 `item2-compression.json` 是历史实验网格，使用其原有数据路径。使用级联和 HBM 暂存的六组扫描见 [当前示例](examples/sweep.json)。
+
 | 子命令 | 用途 | 示例 |
 |---|---|---|
-| `hbf run` | 一次完整模拟或 rounds 分析 | `python3 -m hbf run run.toml --set kv.format=fp8` |
+| `hbf run` | 一次完整模拟或 rounds 分析 | `python3 -m hbf run examples/run.toml --set kv.format=fp8` |
 | `hbf check` | 同一份地址轨迹同时跑 rounds 和事件级后端（默认 MQSim，`--backend hbfsim` 换成 HBFSim），输出 `check.json` | `python3 -m hbf check --backend hbfsim --layers 2 --context 4096` |
-| `hbf sweep` | 按 JSON 网格扫描配置，汇总 `summary.csv` | `python3 -m hbf sweep evidence/grids/item2-compression.json` |
+| `hbf sweep` | 按 JSON 网格扫描配置，汇总 `summary.csv` | `python3 -m hbf sweep evidence/grids/item2-compression.json --output runs/sweep` |
 | `hbf lifetime` | 解析稳态（`--analytic`）或事件模拟（`--hours N`）寿命评估 | `python3 -m hbf lifetime --hours 24 --workload long32k` |
-| `hbf system` | 对已有运行目录重算不同 GPU、重叠策略下的 TPOT（需要 `ext/system`） | `python3 -m hbf system RUN_DIR --overlap prefetch:1` |
+| `hbf system` | 对已有运行目录重算不同 GPU、重叠策略下的 TPOT（需要 `ext/system`） | `python3 -m hbf system RUN_DIR --overlap prefetch:1 --kv-release query` |
 | `hbf interference` | 对已有运行目录计算写入与刷新干扰的解析近似 | `python3 -m hbf interference RUN_DIR --write-gb-s 2.5` |
 
 第 1、2 项的拐点汇总：`python3 scripts/knee_summary.py SWEEP_DIR --slo 50`。它读 `hbf sweep` 的输出，按除批大小以外的参数分组，给出每组的拐点批大小 B*、TPOT、吞吐、KV 占用、容量利用率和 HBF 带宽利用率。

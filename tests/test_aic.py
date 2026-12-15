@@ -26,7 +26,6 @@ from hbf.models import load_model
 from hbf.registry import REGISTRY
 
 REAL_TABLES = default_tables_dir()
-VALIDATION_CSV = Path(__file__).parent / "fixtures" / "r13-aic-validation.csv"
 
 LLAMA8 = load_model("llama-3.1-8b")
 LLAMA70 = load_model("llama-3.1-70b")
@@ -560,9 +559,11 @@ def test_real_extracted_tables_integration():
         assert aic_prefill_tok_s(model, B200, 4096) > 0
 
 
-def test_validation_csv_meets_5pct_threshold():
-    """Every point in tests/fixtures/r13-aic-validation.csv must match aiconfigurator-core==0.12.0 within <= 5%."""
-    with VALIDATION_CSV.open(newline="") as fh:
+@pytest.mark.parametrize("data_dir", ["tests/fixtures", "evidence"])
+def test_validation_csv_meets_5pct_threshold(data_dir):
+    """Every point must match aiconfigurator-core==0.12.0 within 5%."""
+    path = Path(__file__).resolve().parents[1] / data_dir / "r13-aic-validation.csv"
+    with path.open(newline="") as fh:
         rows = list(csv.DictReader(fh))
     assert len(rows) >= 100
     ops = {r["op"] for r in rows}

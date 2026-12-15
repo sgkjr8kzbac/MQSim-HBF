@@ -3,6 +3,7 @@ import csv
 import io
 import json
 from collections import Counter
+from pathlib import Path
 
 import pytest
 
@@ -249,20 +250,22 @@ def test_workload_length_validation_and_describe():
     assert "初始历史 fixed:512" in with_hist.describe()
 
 
-def test_config_key_grids_and_fixture_grids(tmp_path):
-    """R3.6: sweep accepts dotted config keys and all tests/fixtures/grids/*.json load and expand cleanly."""
-    from pathlib import Path
-    grids_dir = Path(__file__).resolve().parent / "fixtures" / "grids"
+@pytest.mark.parametrize("data_dir", ["tests/fixtures", "evidence"])
+def test_grid_files_expand(data_dir):
+    root = Path(__file__).resolve().parents[1]
+    grids_dir = root / data_dir / "grids"
     grid_files = sorted(grids_dir.glob("*.json"))
-    assert len(grid_files) >= 5
+    expected = {path.name for path in (root / "tests/fixtures/grids").glob("*.json")}
+    assert len(expected) >= 5
+    assert expected <= {path.name for path in grid_files}
     for path in grid_files:
         loaded = load_grid(str(path))
-        runs = expand(loaded)
-        assert runs, f"{path.name} expanded to zero runs"
-        # Every base/vary/zip key in tests/fixtures/grids should be a dotted config key.
+        assert expand(loaded), f"{path.name} expanded to zero runs"
         all_keys = set(loaded["base"]) | set(loaded["vary"]) | {k for e in loaded["zip"] for k in e}
         assert all("." in k for k in all_keys), f"non-dotted key in {path.name}: {all_keys}"
 
+
+def test_sweep_accepts_dotted_config_keys(tmp_path):
     tiny = {
         "base": {"device.topology": "ocp", "kv.layers": 1, "kv.heads": 2, "kv.context": 512},
         "vary": {"kv.format": ["bf16", "fp8"], "kv.layout": ["layer_contiguous", "striped_contiguous"]},

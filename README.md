@@ -39,27 +39,31 @@ python3 -m pip install -e . -r requirements-dev.txt
 
 ### 模拟一次解码
 
-[示例配置](examples/run.toml) 使用 `rounds` 解析后端，模拟 Llama 3.1 8B 在 B200 上的一个解码步。批量为 8，每个请求的上下文长度为 8192，KV 格式为 `kivi2`，按 Token 均匀选取 5% 的历史位置。下面显式选择级联接入，让 KV 从 HBF 读出后先写入 HBM，再供 GPU 读取。
+[示例配置](examples/run.toml) 使用 `rounds` 解析后端，模拟 Llama 3.1 8B 在 B200 上的一个解码步。批量为 8，每个请求的上下文长度为 8192，KV 格式为 `kivi2`。配置文件指定级联接入和 HBM 暂存（`cascade` + `staged`），KV 从 HBF 读出后先写入 HBM，再供 GPU 读取。
+
+`uniform_tokens` 按块抽样。这里每块 16 个 Token，5% 的目标比例向上取整后，每层每个 KV 头从 512 块中均匀抽取 26 块。KIVI2 还会完整读取 HBM 中最近 128 个 Token 的残差窗口，和抽样范围重叠的位置只计一次。
 
 ```bash
-python3 -m hbf run examples/run.toml --attach cascade --kv-consume staged --output runs/demo
+python3 -m hbf run examples/run.toml --output runs/demo
 ```
 
-先打开 `runs/demo/report.md` 查看汇总。选取 5% 的 Token 时，实际读页比例取决于这些 Token 在物理页上的分布。可以沿以下文件查看从读页到解码的开销。
+先打开 `runs/demo/report.md` 查看汇总。实际读页数取决于选中数据在物理页上的分布。`run` 要求输出目录尚未创建，重复运行时请更换 `--output` 路径，并同步调整后续命令的输入路径。
 
 | `runs/demo/` 下的文件 | 关注的指标 |
 |---|---|
 | `analysis_layers.csv` | 各层读取页数 `pages`、读放大 `read_amplification`、估算读时延 `est_ns` |
-| `system_layers.csv` | 各层反量化时间 `dequant_ns`、等待 HBF 的时间 `wait_est_ns` |
-| `system_steps.csv` | 单步解码时间 `tpot_hbf_est_ns`、吞吐量 `tokens_per_s_hbf`、等待占比 `hbf_wait_share` |
+| `system_layers.csv` | 各层反量化时间 `dequant_ns`、等待数据就绪的时间 `wait_est_ns` |
+| `system_steps.csv` | HBF 读时延 `hbf_read_est_ns`、单步解码时间 `tpot_hbf_est_ns`、吞吐量 `tokens_per_s_hbf`、层内等待占比 `hbf_wait_share` |
 | `config.json`、`meta.json` | 本次运行的完整配置与运行信息 |
+
+本例采用串行调度，各层的 `wait_est_ns` 包含 HBF 读取和 HBM 暂存写入。`hbf_wait_share` 等于各层等待时间之和除以各层执行时间之和。若要计算等待占完整解码步的比例，请将各层等待时间之和除以同一步的 `tpot_hbf_est_ns`，后者还计入输出头等开销。
 
 ### 调整参数
 
-用 `--set section.key=value` 覆盖 TOML 或 JSON 配置。以下命令将同一场景的 KV 格式改为 FP8，输出到单独的目录。
+用 `--set section.key=value` 覆盖 TOML 或 JSON 配置。以下命令演示如何将 KV 格式改为 FP8。FP8 与 KIVI2 的残差窗口策略不同，即使抽样种子相同，实际参与注意力计算的 Token 集合也可能不同。单独比较位宽影响时应固定访问集合。
 
 ```bash
-python3 -m hbf run examples/run.toml --attach cascade --kv-consume staged --set kv.format=fp8 --output runs/demo-fp8
+python3 -m hbf run examples/run.toml --set kv.format=fp8 --output runs/demo-fp8
 ```
 
 第一条命令比较 Plane 独立工作与 16 个 Plane 联动的差异。第二条命令设置主机协议约束，使用 UCIe 档位 2，每通道 MOCS 为 256，按到达顺序发射。
@@ -96,7 +100,7 @@ python3 -m hbf check --layers 1 --heads 2 --context 512 --blocks-per-plane 32 --
 
 ## 参数扫描与结果分析
 
-[扫描示例](examples/sweep.json) 组合了 BF16、FP8 两种 KV 格式和 1、2、4 三个批量。每次扫描使用新的输出目录。第二条命令读取 `summary.csv`，按格式汇总满足 50 ms 单步时延约束的最大已测批量。
+[扫描示例](examples/sweep.json) 同样采用 `cascade` + `staged`，使用上下文长度为 1024 的稠密负载，组合了 BF16、FP8 两种 KV 格式和 1、2、4 三个批量。每次扫描使用新的输出目录。第二条命令读取 `summary.csv`，按格式汇总满足 50 ms 单步时延约束的最大已测批量。
 
 ```bash
 python3 -m hbf sweep examples/sweep.json --output runs/sweep
@@ -116,7 +120,7 @@ python3 -m hbf check --backend hbfsim --layers 2 --context 4096
 ## 建模约定
 
 - **容量**　默认 OCP 预设每栈 512 GiB，页大小 4 KiB，`op_ratio=0`，使用全部建模容量。部分历史实验使用 7% 预留空间，复现时以对应实验记录为准。[设备参数](hbf/configs/parameters.json)
-- **数据路径**　`--attach` 指定接入方式，`--kv-consume` 指定 KV 的消费方式。默认组合为 `cascade` 和 `stream`，即级联接入、流式消费。快速开始显式选用 `staged`，计入 HBM 暂存的写入和后续读取。
+- **数据路径**　`--attach` 指定接入方式，`--kv-consume` 指定 KV 的消费方式。默认组合为 `cascade` 和 `stream`，即级联接入、流式消费。单次运行和参数扫描的示例配置均显式选用 `staged`，计入 HBM 暂存的写入和后续读取。
 - **预取**　`--overlap prefetch:1` 通过 HBM 暂存，最多提前一层发起读取。动态选读时，`--kv-release previous`、`current`、`query` 分别假设在上一层开始、当前层开始或当前层 QKV 投影完成时获知准确目标。筛选成本和预测误差需另行评估。
 - **GPU 计时**　默认使用 `roofline` 估算。`--gpu` 接受 [GPU 预设](hbf/ext/system/gpus.json) 或自定义 JSON。使用 AIConfigurator 性能表时，先执行 `bash scripts/aic_fetch.sh`，再指定 `--timing aic`。输出会记录未命中的算子及回退原因。
 
@@ -125,12 +129,14 @@ python3 -m hbf check --backend hbfsim --layers 2 --context 4096
 - [架构与地址映射](docs/architecture.md) · [输入轨迹](docs/traces.md) · [命令迁移](docs/cli-migration.md)
 - [硬件参数依据](docs/research/params.md) · [建模范围](docs/spec-unmodeled.md)
 
+常规回归也会调用 MQSim 和 HBFSim。请先准备上表中两个后端的构建依赖，首次获取 HBFSim 源码需要网络。
+
 ```bash
 python3 -m pytest -q -m 'not scale'
 python3 -m pytest -q
 ```
 
-第一条命令运行常规回归，第二条还会运行大规模 MQSim 测试。HBFSim 和真实 GPU 性能表的集成用例需要对应的可选依赖。
+第一条命令运行常规回归，第二条还会运行大规模 MQSim 测试。使用真实 GPU 性能表的集成用例还需准备 AIConfigurator 数据。
 
 ## 致谢与许可
 

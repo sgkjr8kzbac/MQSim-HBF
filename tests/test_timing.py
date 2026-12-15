@@ -14,7 +14,6 @@ from hbf.cli import main
 from hbf.device.config import load
 
 HBF_COMMANDS = {"read_plane_ns": 0, "coalesce_ns": 1, "cache_read": True}
-EVIDENCE = Path(__file__).parent / "fixtures" / "time-calibration.csv"
 
 
 def rows(cfg, shape, mode="dense", groups=(1,), protocol=None, layout="layer_contiguous", **generation):
@@ -141,8 +140,11 @@ def test_ocp_default_enables_hbf_command_model(tmp_path):
     assert int(row["est_ns"]) > 0 and "未经验证" not in (tmp_path / "def" / "report.md").read_text()
 
 
-def test_calibration_evidence_within_five_percent():
-    measured = list(csv.DictReader(EVIDENCE.open()))
+@pytest.mark.parametrize("data_dir", ["tests/fixtures", "evidence"])
+def test_calibration_evidence_within_five_percent(data_dir):
+    path = Path(__file__).resolve().parents[1] / data_dir / "time-calibration.csv"
+    with path.open(newline="") as stream:
+        measured = list(csv.DictReader(stream))
     validated = [row for row in measured if row["hbf_command_model"] == "True"]
     assert len(validated) >= 40
     assert max(abs(float(row["error"])) for row in validated) < .05

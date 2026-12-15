@@ -9,6 +9,7 @@ pages_per_block = 256         # 假设值，见 hbf/configs/parameters.json
 
 [trace]
 mode = "uniform_tokens"
+select_tokens = 16
 fraction = 0.05
 seed = 1
 
@@ -27,6 +28,8 @@ name = "rounds"               # "rounds"、"mqsim" 或 "hbfsim"
 
 [ext.system]
 gpu = "b200"
+attach = "cascade"
+kv_consume = "staged"
 overlap = "serial"
 ```
 
