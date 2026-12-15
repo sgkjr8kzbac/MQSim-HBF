@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 import hbf
+from hbf.device.config import PARAMETERS
 from hbf.ext.system.aic import default_tables_dir
 
 from hbf.ext.system.evaluate import evaluate
@@ -14,7 +15,7 @@ def probe_key(name, settings, binary):
     """Invalidate cached probes on parameter, driver, simulator, or AIC changes."""
     root = Path(__file__).resolve().parent
     tables = default_tables_dir()
-    files = [Path(binary), *sorted(Path(hbf.__file__).parent.rglob("*.py")),
+    files = [Path(binary), PARAMETERS, *sorted(Path(hbf.__file__).parent.rglob("*.py")),
              *sorted((root / "revised").glob("*.py")), Path(__file__),
              root / "kv-study-405b/performance/performance.py", root / "priority/measure.py",
              *sorted(tables.rglob("*.npz")), *sorted(tables.rglob("*.json"))]

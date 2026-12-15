@@ -16,7 +16,7 @@ def probe(rate, context, batch, fmt, keep=1.0, *, pilot=True):
     path = perf.WORK / perf.case_name(rate, context, batch, fmt, keep, pilot) / "experiment.json"
     if not path.exists():
         perf.run(rate, context, batch, fmt, keep, pilot=pilot, priority_metrics=True)
-    return json.loads(path.read_text())
+    return perf.read_experiment(path, perf.load("ocp-16x64", stacks=4))
 
 
 def hbm_limit(context, fmt):

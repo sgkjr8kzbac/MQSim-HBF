@@ -270,7 +270,7 @@ def _endurance_one(job):
     all_recs = [replace(r, arrival_s=r.arrival_s + i * span) for i in range(n_rep) for r in records]
     window_h = (all_recs[-1].arrival_s + 240.0) / 3600.0
     workload = workload_from_requests(all_recs, name=f"{label}-24x", retain_s=0, max_batch=2048, loop=False)
-    device = Device(topology="ocp-16x64", pages_per_block=256, capacity_gib=476)
+    device = Device(topology="ocp-16x64", pages_per_block=256)
     opts = SimOptions(
         hours=window_h, warmup_h=0, quantum_s=0.1, report_s=60,
         m5="off", stack_policy="striped", stacks=4, policy="packed", prefix_scope="global",

@@ -3,7 +3,6 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from functools import lru_cache
-import json
 import math
 from pathlib import Path
 import sys
@@ -36,10 +35,6 @@ class Profile:
                     selection_mode=self.selection)
 
 
-def read_json(path):
-    return json.loads(path.read_text())
-
-
 @lru_cache(maxsize=None)
 def batch_limit(profile):
     cfg = load(profile.topology, stacks=4, stack_interleave="page", aggregate_gb_s=profile.rate)
@@ -59,7 +54,7 @@ def batch_limit(profile):
 
 @lru_cache(maxsize=None)
 def probe(profile, batch, pilot=True, submit="refill", inflight=None, threshold=None, layers=()):
-    cfg = load(profile.topology)
+    cfg = load(profile.topology, stacks=4)
     key = perf.case_name(profile.rate, profile.context, batch, profile.fmt, profile.keep, pilot)
     if profile.topology != "ocp-16x64" or profile.grade != 2 or profile.read_ns is not None or profile.selection:
         mode = profile.selection or ("dense" if profile.keep == 1 else "sink_recent")
@@ -76,7 +71,7 @@ def probe(profile, batch, pilot=True, submit="refill", inflight=None, threshold=
                        pilot=pilot, priority_metrics=True, submit=submit, inflight_pages=inflight,
                        refill_pages=threshold, sample_layers=layers or None, **profile.options)
         assert out == path.parent
-    return read_json(path)
+    return perf.read_experiment(path, cfg)
 
 
 def find_boundaries(profile):

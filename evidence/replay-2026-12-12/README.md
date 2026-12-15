@@ -20,9 +20,11 @@
 | `endurance.csv`（待汇总） | 405B TP8，4+4，36 层权重放 HBF，每栈可用 476 GiB。固定 100 ms 步长。原速采用 1、4 和 24 轮请求，2 倍和 4 倍到达率各跑 1 轮，末尾排空 240 s。INT2 采用 group=128、fused=1，作为候选配置 |
 | [dsa-capacity.csv](dsa-capacity.csv) | V3 配置外挂 DSA，EP16 只分片路由专家，其余 BF16 权重复制。全局 top-2048 在 128K 中均匀无放回选取。仅读量期望值与每卡容量，未计额外索引器权重、跨卡通信和时延 |
 
-**容量与写入量口径。** HBF 的 2,048 GiB 为四栈标称容量，OCP 模型默认预留 7%，可寻址 1,904.64 GiB。驻留地址跨度还含页间对齐。寿命脚本的 host_tb 是本轮宿主 KV 写入。host_tb_per_day 用含排空的观察时长折算，host_tb_per_arrival_day 仅用请求到达时长。nand_tb 包括介质刷新等额外写入。短窗口最热段 P/E 对单次擦除敏感，不能直接推断真实服役年数。
+**容量与写入量口径。** HBF 的 2,048 GiB 为四栈标称容量，本次历史重放预留 7%，可寻址 1,904.64 GiB。驻留地址跨度还含页间对齐。寿命脚本的 host_tb 是本轮宿主 KV 写入。host_tb_per_day 用含排空的观察时长折算，host_tb_per_arrival_day 仅用请求到达时长。nand_tb 包括介质刷新等额外写入。短窗口最热段 P/E 对单次擦除敏感，不能直接推断真实服役年数。
 
 ## 复现
+
+如需逐项复现本目录的历史容量设置，请在提交 `8addaa1` 下运行以下命令。后续版本默认使用全部建模容量（`op_ratio=0`），四栈 `ocp-16x64` 共 2,048 GiB，寿命实验默认每栈 512 GiB。
 
 使用 Python 3.12、仓库依赖和固定版本的模拟后端。对应 ServeLoop 7d5d7a4b767d、HBFSim 8ab183cc5117，B200 AIC 表来自 6cd6f9686ab7 的 vLLM 0.24.0。Mooncake FAST’25 conversation 文件 SHA-256 为 `b8cbb061a85206d729d91cdc2981f43c9e0d99209dce588d3af5f7934408b9df`。
 

@@ -78,7 +78,8 @@ def main():
     parser.add_argument("--step-ms", type=float, default=100.0)
     parser.add_argument("--drain-s", type=float, default=240.0)
     parser.add_argument("--repeat", type=int, default=1)
-    parser.add_argument("--capacity-gib", type=float, default=476.0)
+    parser.add_argument("--capacity-gib", type=float, default=Device.capacity_gib,
+                        help="Usable GiB per HBF stack (default: %(default)s)")
     parser.add_argument("--weights", type=int, default=36)
     parser.add_argument("--slots", type=int, default=768)
     parser.add_argument("--wear", choices=("none", "dynamic", "remap", "ideal"), default="dynamic")
@@ -100,7 +101,6 @@ def main():
     )
     weights = {"weights": "split", "weight_hbf_layers": args.weights} if args.weights else {}
     split = resolve_weight_split(model, **weights)
-    # 512 raw blocks/bank and floor(512*(1-0.07))=476 allocatable blocks/bank.
     dev = Device(topology="ocp-16x64", pages_per_block=256, capacity_gib=args.capacity_gib)
     trace = args.trace.resolve()
     records = import_mooncake_jsonl(

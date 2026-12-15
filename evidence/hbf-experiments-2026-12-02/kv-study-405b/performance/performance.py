@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter
 from dataclasses import asdict, replace
+import json
 import math
 from pathlib import Path
 import os
@@ -74,6 +75,13 @@ def case_name(rate, ctx, batch, fmt, keep=1, pilot=False, subbatch=SUBBATCH):
     if subbatch != SUBBATCH:
         key += f"-sb{subbatch}"
     return f"pilot-{key}" if pilot else key
+
+
+def read_experiment(path, cfg):
+    result = json.loads(path.read_text())
+    if result.get("hbf_usable_pages") != cfg.total_capacity_pages:
+        raise ValueError(f"Cached HBF capacity differs in {path}. Use a fresh HBF_RESULTS_DIR.")
+    return result
 
 
 def uniform_page_chunks(cfg, layout, selected, fraction):

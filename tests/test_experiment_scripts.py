@@ -129,20 +129,30 @@ def test_knee_reports_incomplete_coverage_without_meeting_point(tmp_path):
     assert "incomplete" in format_markdown(cols, rows)
 
 
-def test_dsa_capacity_separates_nominal_and_usable_storage():
+def test_dsa_capacity_uses_full_hbf_by_default():
     from scripts.dsa_capacity import capacity_rows, expected_pages
 
     assert expected_pages(7, 7, 3) == 3
     assert expected_pages(7, 1, 3) == pytest.approx(1)
     rows = {(r["format"], r["index_tier"], r["batch"]): r for r in capacity_rows()}
-    bf = rows["mla", "hbf", 183]
-    assert bf["hbf_usable_gib"] < bf["hbf_page_gib"] <= bf["hbf_nominal_gib"]
-    assert not bf["capacity_feasible"] and bf["hbf_layout_span_gib"] is None
-    assert rows["mla", "hbf", 170]["capacity_feasible"]
-    assert not rows["mla", "hbf", 171]["capacity_feasible"]
-    assert rows["mla_fp8", "hbf", 187]["capacity_feasible"]
-    for fmt in ("mla", "mla_fp8"):
+    for fmt, limit in (("mla", 183), ("mla_fp8", 337)):
+        last = rows[fmt, "hbf", limit]
+        assert last["hbf_usable_gib"] == last["hbf_nominal_gib"] == 2048
+        assert last["capacity_feasible"] and last["hbf_layout_span_gib"] <= last["hbf_usable_gib"]
+        overflow = rows[fmt, "hbf", limit + 1]
+        assert not overflow["capacity_feasible"] and overflow["hbf_layout_span_gib"] is None
         assert rows[fmt, "hbm", 60]["capacity_feasible"]
         assert not rows[fmt, "hbm", 61]["hbm_fits"]
         assert rows[fmt, "hbm", 32]["index_hbf_mib_per_layer"] == 0
         assert rows[fmt, "hbf", 32]["index_hbf_mib_per_layer"] == pytest.approx(528.625)
+
+
+def test_dsa_capacity_with_explicit_overprovisioning(monkeypatch):
+    from functools import partial
+    from scripts import dsa_capacity
+
+    monkeypatch.setattr(dsa_capacity, "load", partial(dsa_capacity.load, op_ratio=0.07))
+    rows = {r["batch"]: r for r in dsa_capacity.capacity_rows()
+            if r["format"] == "mla" and r["index_tier"] == "hbf"}
+    assert rows[170]["capacity_feasible"] and not rows[171]["capacity_feasible"]
+    assert rows[183]["hbf_usable_gib"] < rows[183]["hbf_page_gib"] <= rows[183]["hbf_nominal_gib"]
