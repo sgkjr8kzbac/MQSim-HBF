@@ -133,7 +133,7 @@ def test_heterogeneous_stripes_spread_full_length_tensor_across_planes(workload,
 
 
 def test_long_stripes_fit_tight_capacity_and_keep_plane_balance():
-    cfg = load("ocp", stacks=8, blocks_per_plane=1, pages_per_block=8)
+    cfg = load("ocp", stacks=8, blocks_per_plane=1, pages_per_block=8, op_ratio=0.07)
     layout = StripedContiguous(cfg, Shape(3, 8, 128, 16 * 1024), base=13)
     assert cfg.total_capacity_pages == 60_416
     assert layout.span <= 53_171
@@ -189,7 +189,7 @@ def test_striped_contiguous_keeps_local_period_for_other_interleaves(interleave)
 def test_request_partition_capacity_rejects_spill_and_preserves_valid_mappings(allocation):
     from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout
 
-    cfg = load("ocp", stacks=2, stack_interleave="request", blocks_per_plane=1, pages_per_block=8)
+    cfg = load("ocp", stacks=2, stack_interleave="request", blocks_per_plane=1, pages_per_block=8, op_ratio=0.07)
     assert cfg.stack_capacity_pages == 7552
     spec = BatchSpec((BatchRequest(16),), allocation=allocation, stack_policy="per_request")
     with pytest.raises(ValueError, match="Partition 0 exceeds logical capacity"):

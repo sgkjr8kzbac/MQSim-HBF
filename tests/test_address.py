@@ -11,12 +11,12 @@ from hbf.frontend.pages import Batch, Request
 from hbf.backends.rounds.analysis import locate
 from hbf.device.address import (block_and_page, block_ids, block_page, device_lpa, device_lpas,
                                 host_lpa, host_lpas, join_stacks, place, split_stacks)
-from hbf.device.config import load
+from hbf.device.config import Config, load, xml_settings
 
 
 @pytest.mark.parametrize("topology", ["ocp", "ocp-8ch"])
 def test_ocp_tail_row_lbas_are_inside_device_capacity(topology):
-    cfg = load(topology)
+    cfg = load(topology, op_ratio=0.07)
     cap = cfg.stack_capacity_pages
     start = cap - cap % cfg.units
     assert start < cap
@@ -33,7 +33,7 @@ def test_ocp_tail_row_lbas_are_inside_device_capacity(topology):
 
 @pytest.mark.parametrize("topology", ["ocp", "2x2"])
 def test_row_interleave_tail_fits_each_local_stack(topology):
-    cfg = load(topology, stacks=3, stack_interleave="row")
+    cfg = load(topology, stacks=3, stack_interleave="row", op_ratio=0.07)
     cap = cfg.stack_capacity_pages
     start = cap - cap % cfg.units
     assert start < cap
@@ -199,13 +199,23 @@ def test_lifetime_die_partition_uses_preset_banks_per_die(tmp_path):
 
 def test_ocp_presets_have_512_gib_capacity():
     """R10 review fix: ocp, ocp-16x64, and ocp-16x32 all represent a 512 GiB HBF stack."""
+    from hbf.lifetime.geometry import Device
+
+    assert Config(16, 64).op_ratio == 0.0
     expected_bytes = 512 * 1024**3
     for preset in ("ocp", "ocp-16x64", "ocp-16x32"):
-        cfg = load(preset)
+        cfg = load(preset, stacks=4, stack_interleave="page")
         physical_bytes = cfg.units * cfg.blocks_per_plane * cfg.pages_per_block * cfg.page_bytes
         assert physical_bytes == expected_bytes, (
             f"{preset}: expected {expected_bytes} B (512 GiB), got {physical_bytes} B"
         )
+        assert cfg.op_ratio == xml_settings(cfg)["Overprovisioning_Ratio"] == 0.0
+        assert cfg.stack_capacity_pages * cfg.page_bytes == physical_bytes
+        assert cfg.stack_capacity_pages == Device(topology=preset).capacity_pages
+        assert cfg.total_capacity_pages * cfg.page_bytes == 2**41
+        assert cfg.lba(cfg.total_capacity_pages - 1) + cfg.spp == cfg.capacity_sectors
+        with pytest.raises(ValueError, match="logical capacity"):
+            cfg.lba(cfg.total_capacity_pages)
 
 
 def test_lifetime_device_topology_resolution_and_mismatch_guard():

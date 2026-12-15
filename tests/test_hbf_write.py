@@ -88,10 +88,10 @@ def test_hbfw1_static_mapping_matches_python_page_for_page(binary, tmp_path):
 
 def test_hbfw1_hbfw2_block_fill_erase_rewrite_and_full_span(binary, tmp_path):
     """T-HBFW1+2+3: fill a block, rewrite from page 0 (auto-erase), and fill entire logical span without GC."""
-    # Small device: 1x1x1x2, 8 blocks/plane, 4 pages/block -> 32 phys pages/plane, logical capacity = 93% * 64 = 59 pages
     cfg = load("16x64", channels=1, chips=1, dies=1, planes=2, blocks_per_plane=8, pages_per_block=4,
                aggregate_gb_s=64, plane_rule="independent", coalesce_ns=None, read_plane_ns=None)
     logical_pages = cfg.capacity_sectors // cfg.spp
+    assert logical_pages == 2 * 8 * 4
     batches = []
     t = 0
     # Pass 1: fill the entire logical layout span (sequentially within every block)

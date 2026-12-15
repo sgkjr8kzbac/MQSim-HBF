@@ -154,7 +154,7 @@ def test_row_interleaved_request_placement_with_partial_stack_row(partition):
     from hbf.frontend.kv.placement import BatchRequest, BatchSpec, PageTableLayout, check_write_order
     from hbf.frontend.kv.tensors import Shape
 
-    cfg = load("ocp", stacks=2, stack_interleave="row")
+    cfg = load("ocp", stacks=2, stack_interleave="row", op_ratio=0.07)
     assert cfg.stack_capacity_pages % cfg.units
     spec = BatchSpec((BatchRequest(32, 0),) * 2, allocation="packed", partition=partition,
                      stack_policy="per_request")

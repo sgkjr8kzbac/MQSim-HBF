@@ -41,7 +41,7 @@ class Config:
     read_ns: int = 4096
     program_ns: int = 100000
     erase_ns: int = 1000000
-    op_ratio: float = .07
+    op_ratio: float = 0.0
     gc_threshold: float = .05
     aggregate_gb_s: int = 1024
     transfer_rate: int = 1000

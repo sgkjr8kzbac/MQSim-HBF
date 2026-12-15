@@ -19,6 +19,7 @@ KNOWN_EXT_OWNERS = {
     "gpu_aic": "hbf.ext.system",
     "overlap": "hbf.ext.system",
     "kv_consume": "hbf.ext.system",
+    "kv_release": "hbf.ext.system",
     "timing": "hbf.ext.system",
     "attach": "hbf.ext.system",
     # hbf.ext.kv_terms

@@ -65,6 +65,8 @@ class Clock(StepClock):
                 "effective_hbm_gb_s": self.packaging.gpu.hbm_gb_s,
                 "base_die_sram_mib": self.packaging.base_die_sram_mib,
                 "ucie_grade": self.ucie_grade, "shared_link_gb_s": self.shared_link_gb_s}
+        if self.options.kv_release != "auto":
+            desc["kv_release"] = self.options.kv_release
         if self.weight_split.has_hbf_weights:
             desc.update({
                 "weights": self.options.weights,

@@ -6,7 +6,7 @@
   "read_ns": 4096,
   "program_ns": 100000,
   "erase_ns": 1000000,
-  "op_ratio": 0.07,
+  "op_ratio": 0.0,
   "gc_threshold": 0.05,
   "aggregate_gb_s": 1024,
   "transfer_rate": 1000,
@@ -86,7 +86,7 @@
     "pages_per_block": "assumption: 256 pages/block (OCP v0.7.0 section 11.5.1.8 hints 256/512/1024; SPLASH/FlashAccel use 192; docs/research/params.md)",
     "blocks_per_plane": "assumption: 512 blocks/plane (512 GiB physical capacity per stack; docs/research/params.md)",
     "aggregate_gb_s": "assumption: 1024 GB/s core-die aggregate (SPLASH; OCP v0.7.0 Table 4 host link grades are 384/1536/3072 GB/s; docs/research/params.md)",
-    "op_ratio": "assumption: 0.07 (MQSim SSD overprovisioning; OCP HBF has no host-visible OP or GC)",
+    "op_ratio": "assumption: 0.0 (expose the full modeled HBF capacity; set a nonzero ratio explicitly for OP experiments)",
     "pe_limits": "assumption: 1e4-1e6 P/E cycles swept in lifetime models (product specific; docs/research/params.md)"
   }
 }

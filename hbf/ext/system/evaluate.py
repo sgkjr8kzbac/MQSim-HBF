@@ -27,6 +27,7 @@ from .gpu import GpuSpec, load_gpu
 NS = 1e9
 MIB = 1024 * 1024
 KV_CONSUME = ("stream", "staged")
+KV_RELEASES = ("auto", "previous", "current", "query")
 SELECTIONS = ("static", "dynamic")
 TIMINGS = ("roofline", "aic")
 ATTACHS = ("cascade", "replace", "hbf_only")
@@ -86,6 +87,11 @@ class SystemOptions:
         False, section="ext.system", action="store_true",
         help="fail with an error when HBM (or hbf_only base-die SRAM) capacity is exceeded",
     )
+    kv_release: str = cli_option(
+        "auto", section="ext.system", choices=KV_RELEASES,
+        help="prefetch: earliest KV target availability (auto requires static selection, previous/current "
+             "layer start or after QKV projection). Explicit times assume exact targets at no selection cost.",
+    )
 
     def __post_init__(self):
         parse_overlap(self.overlap)
@@ -118,6 +124,12 @@ class SystemOptions:
             raise ValueError(f"shared_link_gb_s must be a positive finite number, got {self.shared_link_gb_s!r}")
         if type(self.strict_hbm_fit) is not bool:
             raise ValueError(f"strict_hbm_fit must be a bool, got {self.strict_hbm_fit!r}")
+        if self.kv_release not in KV_RELEASES:
+            raise ValueError(f"kv_release must be one of {', '.join(KV_RELEASES)}")
+        if self.kv_release != "auto" and self.mode != "prefetch":
+            raise ValueError("kv_release requires prefetch:<depth>")
+        if self.kv_release == "previous" and self.depth < 1:
+            raise ValueError("kv_release=previous requires at least one layer of prefetch")
 
     @property
     def mode(self):
@@ -587,7 +599,7 @@ def timeline(h, pre, attn, post, overlap="serial", staged=False):
     return (c_end[-1] if c_end else 0), sum(waits), waits
 
 
-def _prefetch_timeline(read, write, gpu_work, gpu_hbm, depth):
+def _prefetch_timeline(read, write, gpu_work, gpu_hbm, depth, kv_release="auto"):
     """Schedule pre/KV/post in order on a producer and a GPU sharing HBM.
 
     Each producer phase reads HBF, then performs its staging write. The GPU
@@ -603,10 +615,15 @@ def _prefetch_timeline(read, write, gpu_work, gpu_hbm, depth):
     last_read = None
     idle = 0.0
     producer = consumer = 0
+    # GPU phases are [QKV, attention, post]. For a KV producer at phase 3*l+1,
+    # consumer must reach 3*(l-1), 3*l or 3*l+1 before the target is known.
+    kv_lead = {"auto": None, "previous": 4, "current": 1, "query": 0}[kv_release]
     read_left, write_left, gpu_left = read[0], write[0], gpu_work[0]
     total = 0.0
     while consumer < count:
         can_read = producer < count and producer // 3 <= consumer // 3 + depth
+        if can_read and kv_lead is not None and producer % 3 == 1 and (read_left or write_left):
+            can_read = producer - consumer <= kv_lead
         can_compute = consumer < producer
         gpu_end = gpu_left if can_compute else math.inf
         spare = 1.0
@@ -648,7 +665,7 @@ def _prefetch_timeline(read, write, gpu_work, gpu_hbm, depth):
 
 def _scheduled_layers(read, write, gpu_work, gpu_hbm, options):
     if options.mode == "prefetch":
-        return _prefetch_timeline(read, write, gpu_work, gpu_hbm, options.depth)
+        return _prefetch_timeline(read, write, gpu_work, gpu_hbm, options.depth, options.kv_release)
     waits = [0.0] * (len(read) // 3)
     windows, idle = [], 0.0
     for i, (sense, stage, compute) in enumerate(zip(read, write, gpu_work)):
@@ -875,8 +892,9 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
     """
     raw_meta = dict(meta)
     meta = system_meta(meta)
-    if options.mode == "prefetch" and meta["selection"] != "static":
-        raise ValueError("Prefetching the next layer's KV needs a static (query-independent) selection; "
+    if options.mode == "prefetch" and options.kv_release == "auto" and meta["selection"] != "static":
+        raise ValueError("Prefetching the next layer's KV needs a static (query-independent) selection "
+                         "or an explicit kv_release assumption; "
                          f"selection is {meta['selection'] or 'not given'}")
     weight_split = resolve_weight_split(
         model, options.weights,
@@ -1189,6 +1207,8 @@ def evaluate(layer_rows, model, gpu, options, meta, *, event_layer_times=None):
                     (w_pre_est, w_pre_bound), (kv_est, kv_bound), merged = _traced_layer_phases(
                         row, est, event, has_kv, weight_lower, read_ns, meta["selection"],
                     )
+                    if merged and options.kv_release != "auto":
+                        raise ValueError("Explicit kv_release needs separate weight and KV timings")
                     if event is None and weight_stack_proxy:
                         # A single-stack proxy only observes stack 0, which may hold one
                         # fewer page than the busiest stack across a round boundary.
@@ -1509,8 +1529,13 @@ def assumptions(context):
     elif options.mode == "prefetch":
         d = options.depth
         lines.append(f"prefetch:{d}：第 l 层的 HBF 读最早在第 l−{d + 1} 层计算结束后开始（缓冲 {d + 1} 层），"
-                     "也不早于上一层完成暂存。每个 GPU 阶段以平均速率占用 HBM，预取写入使用同一带宽的余量。"
-                     "预取使用暂存模式，要求查询无关的稀疏选择。")
+                     "也不早于上一层完成暂存。每个 GPU 阶段以平均速率占用 HBM，预取写入使用同一带宽的余量。")
+        if options.kv_release == "auto":
+            lines.append("默认预取要求查询无关的稀疏选择。")
+        else:
+            release = {"previous": "上一层开始时（首层从当前步开始）", "current": "当前层开始时",
+                       "query": "当前层 QKV 投影完成后"}[options.kv_release]
+            lines.append(f"假设{release}已知确切的 KV 访问目标，忽略筛选成本和预测误差。")
     else:
         lines.append(f"ideal：按 kv_consume = {options.kv_consume} 汇总独立的 HBF、GPU 和 HBM 服务时间，"
                      "取其最大值作为各层耗时的乐观下界。")
@@ -1819,7 +1844,7 @@ def main(argv=None):
     parser.add_argument("--batch", type=int, help="compute batch B (default: meta.json)")
     parser.add_argument("--stacks", type=int, help="HBF stacks N (default: meta.json)")
     parser.add_argument("--selection", choices=SELECTIONS,
-                        help="static or dynamic page selection (default: meta.json); prefetch needs static")
+                        help="static or dynamic page selection (default: meta.json); dynamic prefetch needs --kv-release")
     add_options(parser, SystemOptions, defaults_to_none=True)
     add_options(parser, WeightOptions, defaults_to_none=True)
     parser.add_argument("--output", type=Path, help="output directory (default: RUN_DIR)")

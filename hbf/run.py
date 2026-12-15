@@ -239,6 +239,8 @@ def system_option_extras(options, weights=None, *, weights_in_trace=False):
     """
     w = options if weights is None else weights
     out = {}
+    if options.kv_release != "auto":
+        out["kv_release"] = options.kv_release
     if w.weights != "hbm":
         out["weights"] = w.weights
         if weights_in_trace:

@@ -149,7 +149,40 @@ def test_prefetch_rejected_for_dynamic_selection():
     assert evaluate(rows(), LLAMA, gpu(), SystemOptions("ideal"), META | {"selection": "dynamic"}).steps
 
 
+@pytest.mark.parametrize(('release', 'expected'), [
+    ('previous', [4, 0, 0]), ('current', [4, 4, 4]), ('query', [7, 7, 7]),
+])
+def test_kv_release_controls_when_reads_can_start(release, expected):
+    # Each layer needs 3 ns before Query, 5 ns to read, 2 ns to stage, then 8 ns of compute.
+    elapsed, wait, waits, gaps = _prefetch_timeline(
+        [0, 5, 0] * 3, [0, 2, 0] * 3, [3, 4, 4] * 3, [0] * 9, 1, release,
+    )
+    assert waits == expected
+    assert elapsed == 33 + wait == 33 + sum(expected)
+    assert sum(ns for _, ns in gaps) + 15 == elapsed
+
+
+def test_run_dynamic_prefetch_release_survives_system_replay(tmp_path):
+    from hbf.cli import main as run
+
+    out = tmp_path / 'sparse'
+    run(['run', '--analysis-only', '--model', LLAMA.name, '--context', '128', '--format', 'bf16',
+         '--mode', 'uniform_tokens', '--select-tokens', '1', '--fraction', '0.05',
+         '--overlap', 'prefetch:1', '--kv-release', 'query', '--output', str(out)])
+    system = json.loads((out / 'meta.json').read_text())['system']
+    assert system['selection'] == 'dynamic' and system['kv_release'] == 'query'
+    original = main([str(out)])
+    early = main([str(out), '--kv-release', 'previous'])
+    assert early.steps[0]['hbf_kv_transfer_bytes'] == original.steps[0]['hbf_kv_transfer_bytes']
+    assert early.steps[0]['tpot_hbf_est_ns'] < original.steps[0]['tpot_hbf_est_ns']
+    assert main([str(out)]).steps == early.steps
+
+
 def test_options_validation():
+    with pytest.raises(ValueError, match='prefetch'):
+        SystemOptions(kv_release='current')
+    with pytest.raises(ValueError, match='previous'):
+        SystemOptions('prefetch:0', kv_release='previous')
     assert parse_overlap("prefetch:2") == ("prefetch", 2)
     for text in ("prefetch", "prefetch:x", "overlap"):
         with pytest.raises(ValueError):

@@ -157,8 +157,8 @@ def build_run_parser(prog="python -m hbf run"):
     system.add_argument("--stacks", type=int, default=1, help="HBF stacks sharing the batch (default 1)")
     system.add_argument("--selection", choices=("auto", "static", "dynamic"), default="auto",
                         help="whether the pages a layer reads are known before its query (static: dense, "
-                             "sink_recent) or not (dynamic: uniform_* selections, imported traces); prefetch "
-                             "needs static")
+                             "sink_recent) or not (dynamic: uniform_* selections, imported traces); dynamic "
+                             "prefetch requires an explicit --kv-release assumption")
     add_options(system, WeightOptions)
     from .registry import REGISTRY
     sys_ev = REGISTRY.get_evaluator("system")
@@ -379,9 +379,9 @@ def configure(args):
                              and (args.mode in ("dense", "sink_recent") or args.select_static) else "dynamic")
             sys_vals = option_values(args, ev.SystemOptions) | option_values(args, WeightOptions)
             options = ev.SystemOptions(**sys_vals)
-            if options.mode == "prefetch" and selection != "static":
-                raise ValueError("Prefetching the next layer's KV needs a static selection (dense or sink_recent, "
-                                 "or --selection static)")
+            if options.mode == "prefetch" and options.kv_release == "auto" and selection != "static":
+                raise ValueError("Prefetching the next layer's KV needs a static selection or an explicit "
+                                 "--kv-release assumption")
             if 1 not in (args.plane_groups or (1,)):
                 raise ValueError("The system model needs plane group 1 (independent planes) in --plane-group")
             gpu_spec = ev.load_gpu(args.gpu or "b200")

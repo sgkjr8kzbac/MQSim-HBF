@@ -379,6 +379,8 @@ def run(directory, **config):
     if config.get("options") is not None:
         so = config["options"]
         opts_meta = {"overlap": so.overlap, "kv_consume": so.kv_consume}
+        if so.kv_release != "auto":
+            opts_meta["kv_release"] = so.kv_release
         if so.weights != "hbm":
             opts_meta["weights"] = so.weights
             if so.weight_hbf_frac is not None:

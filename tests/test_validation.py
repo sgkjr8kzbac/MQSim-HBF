@@ -343,7 +343,7 @@ def test_onfi_nondefault_command_requires_xml_timings():
 
 
 def test_last_page_uses_mqsim_capacity(binary, evidence):
-    cfg = micro(channels=16, chips=1, blocks_per_plane=125)
+    cfg = micro(channels=16, chips=1, blocks_per_plane=125, op_ratio=0.07)
     assert cfg.capacity_sectors == 3_809_264
     last_lpa = 476_157
     path = evidence / "t1-custom-capacity"

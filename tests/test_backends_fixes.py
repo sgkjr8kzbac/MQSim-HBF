@@ -66,7 +66,7 @@ def test_trace_for_stack_row_interleave_preserves_tail_row_resident():
     from hbf.frontend.addrtrace import AddressTrace, make_meta, trace_for_stack, validate
 
     cfg = Config(channels=1, chips=1, planes=4, stacks=2, stack_interleave="row",
-                 blocks_per_plane=2, pages_per_block=2)
+                 blocks_per_plane=2, pages_per_block=2, op_ratio=0.07)
     # Each stack has 14 pages = 3 full rows (12) + 2-page tail row; stack 1 tail is global [26, 28).
     chunk = page_chunk(cfg, 0, 0, np.array([26, 27], dtype=np.int64), "R", "kv")
     trace = AddressTrace(meta=make_meta(cfg, resident=((0, 28),)), chunks=[chunk])
