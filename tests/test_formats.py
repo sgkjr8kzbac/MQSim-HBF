@@ -198,7 +198,7 @@ def test_unvalidated_settings_are_flagged_and_rejected_early(tmp_path):
 
 
 # ---------------------------------------------------------------------------------------------
-# T-K1 page formats (docs/design/phase3-kv-terms.md section 3, K1): hand-computed values on ocp.
+# T-K1 page formats (K1): hand-computed values on ocp.
 
 def dense_pages(name, context, mode="dense", heads=1, q_heads=None, **generation):
     cfg = load("ocp")
@@ -337,7 +337,7 @@ def test_engines_agree_on_non_64b_aligned_formats(name, q_heads, mode):
 
 
 # ---------------------------------------------------------------------------------------------
-# T-K6 partial-dimension formats (docs/design/phase3-kv-terms.md section 3, K6).
+# T-K6 partial-dimension formats (K6).
 
 def test_loki_format_and_pages_at_32k():
     fmt, layout, pages, _ = dense_pages("loki:rank=32", 32768)

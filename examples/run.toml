@@ -1,0 +1,25 @@
+[device]
+topology = "ocp"              # 32 core 通道 × 2 die × 16 bank = 1,024 bank
+pages_per_block = 256         # 假设值，见 hbf/configs/parameters.json
+
+[trace]
+mode = "uniform_tokens"
+fraction = 0.05
+seed = 1
+
+[kv]
+model = "llama-3.1-8b"
+layout = "striped_contiguous"
+context = 8192
+format = "kivi2"
+
+[placement]
+batch = 8
+alloc = "packed"
+
+[backend]
+name = "rounds"               # "rounds"、"mqsim" 或 "hbfsim"
+
+[ext.system]
+gpu = "b200"
+overlap = "serial"

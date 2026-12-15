@@ -1,6 +1,6 @@
 """Selection realism and compacted storage density (phase 3, T-K5).
 
-Acceptance checks from docs/design/phase3-kv-terms.md section 3 (K5) on ocp (1,024 banks, 4 KiB pages).
+Selection acceptance checks (K5) on ocp (1,024 banks, 4 KiB pages).
 """
 import csv
 import json

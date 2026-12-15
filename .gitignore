@@ -1,6 +1,9 @@
 .build/
 .venv/
 runs/
+/results/
+/traces/
+/logs/
 __pycache__/
 .pytest_cache/
 *.egg-info/

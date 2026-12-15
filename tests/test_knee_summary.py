@@ -240,3 +240,12 @@ def test_knee_summary_excludes_hybrid_hbm_overflow(tmp_path):
     assert row["knee_status"] == "none_meet"
     assert row["knee_batch"] is None
     assert row["hbm_infeasible_batches"] == "4"
+
+
+def test_knee_reports_incomplete_coverage_without_meeting_point(tmp_path):
+    (tmp_path / "summary.csv").write_text(
+        "index,run,batch,seed,status,tpot_hbf_est_ns\n1,r1,1,1,ok,120000000\n2,r2,2,1,error,\n")
+    cols, rows = summarize_knee(tmp_path, 100)
+    assert rows[0]["knee_status"] == "none_meet"
+    assert rows[0]["coverage_complete"] is False
+    assert "incomplete" in format_markdown(cols, rows)

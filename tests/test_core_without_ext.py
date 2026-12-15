@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy
+
 ROOT = Path(__file__).resolve().parent.parent
 HBF_SRC = ROOT / "hbf"
 
@@ -34,10 +36,12 @@ def _copy_core_without_ext(tmp_path):
 
 def _run_core(pkg_root, args):
     env = os.environ.copy()
-    env["PYTHONPATH"] = str(pkg_root)
+    # Skip editable-install .pth hooks that can import hbf.ext from the original checkout.
+    numpy_root = Path(numpy.__file__).resolve().parents[1]
+    env["PYTHONPATH"] = os.pathsep.join((str(pkg_root), str(numpy_root)))
     env.pop("HBF_NO_EXT", None)
     return subprocess.run(
-        [sys.executable, *args],
+        [sys.executable, "-S", *args],
         cwd=str(pkg_root),
         env=env,
         capture_output=True,
