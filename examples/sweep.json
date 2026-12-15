@@ -3,7 +3,10 @@
     "device.topology": "ocp",
     "kv.model": "llama-3.1-8b",
     "kv.context": 1024,
-    "ext.system.gpu": "b200"
+    "trace.mode": "dense",
+    "ext.system.gpu": "b200",
+    "ext.system.attach": "cascade",
+    "ext.system.kv_consume": "staged"
   },
   "vary": {
     "kv.format": ["bf16", "fp8"],

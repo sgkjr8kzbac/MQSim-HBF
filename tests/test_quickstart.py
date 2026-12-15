@@ -42,9 +42,27 @@ def test_readme_quickstart_commands_execute_mqsim(tmp_path):
         assert proc.returncode == 0, f"Quick Start command #{idx} failed:\n{cmd}\nSTDERR:\n{proc.stderr}"
         assert (out / "config.json").is_file(), f"Missing config.json for {cmd}"
         assert (out / "meta.json").is_file(), f"Missing meta.json for {cmd}"
+        if "examples/run.toml" in tokens:
+            config = json.loads((out / "config.json").read_text())
+            assert config["ext"]["system"]["kv_consume"] == "staged"
         if tokens[3] == "check":
             check = json.loads((out / "check.json").read_text())
             assert check["steps"] and check["steps"][0]["mqsim_ns"] > 0
+
+
+def test_sweep_example_stages_kv_in_hbm(tmp_path):
+    from hbf.sweep import sweep
+
+    output = tmp_path / "sweep"
+    rows = sweep(str(ROOT / "examples/sweep.json"), output)
+    assert len(rows) == 6
+    for row in rows:
+        assert row["status"] == "ok"
+        run = output / "runs" / row["run"]
+        with (run / "system_steps.csv").open(newline="") as stream:
+            step = next(csv.DictReader(stream))
+        assert float(step["hbm_staging_write_bytes"]) > 0
+        assert float(step["hbm_staging_read_bytes"]) > 0
 
 
 def test_toml_and_json_configs_with_set_overrides_and_subcommands(tmp_path):
